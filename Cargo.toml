@@ -1,6 +1,23 @@
-[package]
-name = "agnes"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+resolver = "3"
+members = [
+    "crates/agnes-agent",
+    "crates/agnes-cli",
+    "crates/agnes-history",
+    "crates/agnes-message",
+    "crates/agnes-provider",
+    "crates/agnes-tool",
+    "crates/agnes-turn",
+]
 
-[dependencies]
+[workspace.dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+cold-string = "0.5.0"
+schemars = "1.2.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = "1.54.1"
+url = "2.5.8"

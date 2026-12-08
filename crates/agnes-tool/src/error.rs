@@ -1,0 +1,47 @@
+use agnes_message::Text;
+use thiserror::Error;
+
+/// Failures a tool can report to the model.
+#[derive(Debug, Error)]
+pub enum ToolError {
+    /// The model supplied arguments the tool cannot use.
+    #[error("invalid tool input: {message}")]
+    InvalidInput {
+        /// Description of the problem.
+        message: Text,
+    },
+    /// Reading or writing a file failed.
+    #[error("failed to access {path}: {message}")]
+    Io {
+        /// The path involved.
+        path: Text,
+        /// The underlying failure.
+        message: Text,
+    },
+    /// The requested content exceeds what the tool will return.
+    #[error("{path} is larger than the {limit} byte limit")]
+    TooLarge {
+        /// The path involved.
+        path: Text,
+        /// The byte limit that was exceeded.
+        limit: usize,
+    },
+}
+
+/// Errors returned while building a [`ToolRegistry`](crate::ToolRegistry).
+#[derive(Debug, Error)]
+pub enum RegistryError {
+    /// A tool reported a name that is not a valid
+    /// [`ToolName`](agnes_message::ToolName).
+    #[error("invalid tool name {name:?}: {source}")]
+    InvalidName {
+        /// The offending name.
+        name: Text,
+        /// Why validation failed.
+        #[source]
+        source: agnes_message::ToolNameError,
+    },
+    /// Two tools share the same name.
+    #[error("duplicate tool name `{0}`")]
+    Duplicate(agnes_message::ToolName),
+}

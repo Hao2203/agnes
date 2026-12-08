@@ -1,0 +1,17 @@
+[package]
+name = "agnes-turn"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agnes-history = { path = "../agnes-history" }
+agnes-message = { path = "../agnes-message" }
+agnes-provider = { path = "../agnes-provider" }
+agnes-tool = { path = "../agnes-tool" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }

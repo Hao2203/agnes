@@ -1,0 +1,10 @@
+[package]
+name = "agnes-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agnes-agent = { path = "../agnes-agent", features = ["anthropic"] }
+agnes-tool = { path = "../agnes-tool" }
+anyhow = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

@@ -1,0 +1,21 @@
+[package]
+name = "agnes-provider"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+anthropic = ["dep:reqwest", "dep:url"]
+
+[dependencies]
+agnes-message = { path = "../agnes-message" }
+async-trait = { workspace = true }
+cold-string = { workspace = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

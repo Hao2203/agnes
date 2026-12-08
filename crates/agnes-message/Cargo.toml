@@ -1,0 +1,10 @@
+[package]
+name = "agnes-message"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cold-string = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
