@@ -37,4 +37,10 @@ pub enum ProviderError {
         /// The decoding failure.
         message: Text,
     },
+    /// A streaming response failed or ended before the final event.
+    #[error("provider stream failed: {message}")]
+    Stream {
+        /// The failure reported by the stream or decoder.
+        message: Text,
+    },
 }

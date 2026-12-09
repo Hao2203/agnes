@@ -1,5 +1,8 @@
+use std::pin::Pin;
+
 use agnes_message::{ContentBlock, Context, Text, ToolSpec};
 use async_trait::async_trait;
+use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 
 use crate::{ModelId, ProviderError};
@@ -91,6 +94,34 @@ pub struct CompletionResponse {
     pub usage: Usage,
 }
 
+/// One event from a streaming completion.
+///
+/// On success a stream yields exactly one [`StreamEvent::Finished`] as its
+/// last item. Every other event means the backend is still making progress;
+/// consumers that watch for stalls should treat all variants alike. A stream
+/// may instead end with an error item when the backend fails mid-response.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    /// The backend made progress without completing any assistant text, such
+    /// as a keep-alive or a fragment of tool arguments.
+    Progress,
+    /// A fragment of assistant text.
+    ///
+    /// The fragments concatenate to the text blocks of the final response, in
+    /// order.
+    Delta(Text),
+    /// The completed response. This is always the last event.
+    Finished(CompletionResponse),
+}
+
+/// A boxed stream of [`StreamEvent`]s.
+///
+/// The lifetime is tied to the borrow passed to
+/// [`Provider::complete_stream`].
+pub type CompletionStream<'a> =
+    Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send + 'a>>;
+
 /// The kind of backend behind a [`Provider`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -114,6 +145,26 @@ pub trait Provider: Send + Sync {
         request: CompletionRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError>;
 
+    /// Requests one model completion as a stream of events.
+    ///
+    /// The default implementation calls [`Provider::complete`] and wraps the
+    /// whole response in a single [`StreamEvent::Finished`], so backends that
+    /// do not support streaming still work. Override it to report progress
+    /// while the model generates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError`] when the backend cannot start the response.
+    /// Failures after that point arrive as items in the returned stream.
+    async fn complete_stream<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Result<CompletionStream<'a>, ProviderError> {
+        Ok(Box::pin(stream::once(async move {
+            self.complete(request).await.map(StreamEvent::Finished)
+        })))
+    }
+
     /// The model this provider is configured for.
     fn model(&self) -> &ModelId;
 
@@ -131,6 +182,13 @@ where
         request: CompletionRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         (**self).complete(request).await
+    }
+
+    async fn complete_stream<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Result<CompletionStream<'a>, ProviderError> {
+        (**self).complete_stream(request).await
     }
 
     fn model(&self) -> &ModelId {
@@ -152,6 +210,13 @@ where
         request: CompletionRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         (**self).complete(request).await
+    }
+
+    async fn complete_stream<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Result<CompletionStream<'a>, ProviderError> {
+        (**self).complete_stream(request).await
     }
 
     fn model(&self) -> &ModelId {
@@ -193,7 +258,7 @@ impl ProviderFactory for std::sync::Arc<dyn Provider> {
 mod tests {
     use agnes_message::Context;
 
-    use crate::{CompletionRequest, MockProvider, Provider, ProviderKind, Usage};
+    use crate::{CompletionRequest, MockProvider, Provider, ProviderKind, StreamEvent, Usage};
 
     #[tokio::test]
     async fn a_boxed_provider_forwards_calls() {
@@ -231,6 +296,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.content.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_default_stream_wraps_the_complete_response() {
+        use futures_util::StreamExt;
+
+        let provider = MockProvider::new();
+        let mut events = provider
+            .complete_stream(CompletionRequest {
+                system: None,
+                messages: Context::empty(),
+                tools: &[],
+                max_tokens: 10,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(StreamEvent::Finished(_)))
+        ));
+        assert!(events.next().await.is_none());
     }
 
     #[test]

@@ -3,10 +3,13 @@
 
 use std::fmt;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use agnes_history::History;
 use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName};
-use agnes_provider::{CompletionRequest, Provider, ProviderError, StopReason, Usage};
+use agnes_provider::{
+    CompletionRequest, CompletionResponse, Provider, ProviderError, StopReason, StreamEvent, Usage,
+};
 use agnes_tool::ToolRegistry;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -86,6 +89,7 @@ impl TurnResult {
 pub struct TurnEngine {
     max_tokens: NonZeroU32,
     max_iterations: usize,
+    stall_timeout: Option<Duration>,
 }
 
 impl TurnEngine {
@@ -95,6 +99,7 @@ impl TurnEngine {
         Self {
             max_tokens,
             max_iterations: DEFAULT_MAX_ITERATIONS,
+            stall_timeout: None,
         }
     }
 
@@ -102,6 +107,24 @@ impl TurnEngine {
     #[must_use]
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
         self.max_iterations = max_iterations;
+        self
+    }
+
+    /// Aborts a provider response that makes no progress within `timeout`.
+    ///
+    /// Progress means any [`StreamEvent`] from
+    /// [`Provider::complete_stream`], either text or a keep-alive. The timer
+    /// restarts on every event, so it bounds the gap between events rather
+    /// than the whole response. A gap longer than `timeout` returns
+    /// [`TurnError::Stalled`].
+    ///
+    /// The default [`Provider::complete_stream`] implementation reports
+    /// progress only once the whole response is ready, so for providers that
+    /// do not stream this acts as a per-round-trip time limit. A zero timeout
+    /// stalls unless the next event is already available.
+    #[must_use]
+    pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.stall_timeout = Some(timeout);
         self
     }
 
@@ -117,6 +140,12 @@ impl TurnEngine {
         self.max_iterations
     }
 
+    /// The maximum gap between provider events, if one is enforced.
+    #[must_use]
+    pub fn stall_timeout(&self) -> Option<Duration> {
+        self.stall_timeout
+    }
+
     /// Runs one turn, appending every message to `history`.
     ///
     /// The loop stops when the model answers without requesting tools, when
@@ -125,8 +154,9 @@ impl TurnEngine {
     ///
     /// # Errors
     ///
-    /// Returns [`TurnError::Provider`] when the backend fails and
-    /// [`TurnError::TooManyIterations`] when the model keeps calling tools
+    /// Returns [`TurnError::Provider`] when the backend fails,
+    /// [`TurnError::Stalled`] when a streamed response stops making progress,
+    /// and [`TurnError::TooManyIterations`] when the model keeps calling tools
     /// without producing a final answer.
     pub async fn run<P>(
         &self,
@@ -177,7 +207,7 @@ impl TurnEngine {
                     max_tokens: self.max_tokens.get(),
                     output_schema,
                 };
-                provider.complete(request).await?
+                self.complete(provider, request).await?
             };
             usage += response.usage;
             let final_text = text_of(&response.content);
@@ -233,6 +263,39 @@ impl TurnEngine {
             limit: self.max_iterations,
         })
     }
+
+    async fn complete<P>(
+        &self,
+        provider: &P,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
+        use futures_util::StreamExt;
+
+        let mut events = provider.complete_stream(request).await?;
+        loop {
+            let next = match self.stall_timeout {
+                Some(timeout) => {
+                    tokio::time::timeout(timeout, events.next())
+                        .await
+                        .map_err(|_| TurnError::Stalled {
+                            after_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                        })?
+                }
+                None => events.next().await,
+            };
+            let Some(event) = next else {
+                return Err(TurnError::Provider(ProviderError::Stream {
+                    message: Text::from("stream ended without a final response"),
+                }));
+            };
+            if let StreamEvent::Finished(response) = event? {
+                return Ok(response);
+            }
+        }
+    }
 }
 
 /// Failures returned when parsing a structured turn result.
@@ -280,6 +343,12 @@ pub enum TurnError {
     /// The provider could not complete the request.
     #[error(transparent)]
     Provider(#[from] ProviderError),
+    /// A streamed response made no progress within the configured timeout.
+    #[error("provider stream made no progress for {after_ms} ms")]
+    Stalled {
+        /// The configured stall timeout in milliseconds.
+        after_ms: u64,
+    },
     /// The model kept requesting tools without finishing.
     #[error("gave up after {limit} model round trips without a final answer")]
     TooManyIterations {
@@ -292,13 +361,18 @@ pub enum TurnError {
 mod tests {
     use agnes_history::History;
     use agnes_message::{ContentBlock, Prompt, Text, ToolId, ToolName};
-    use agnes_provider::{CompletionResponse, MockProvider, StopReason, Usage};
+    use agnes_provider::{
+        CompletionRequest, CompletionResponse, CompletionStream, MockProvider, ModelId, Provider,
+        ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
+    };
 
     use agnes_tool::{Tool, ToolError};
     use async_trait::async_trait;
+    use futures_util::{StreamExt, stream};
     use serde_json::{Value, json};
 
     use std::num::NonZeroU32;
+    use std::time::Duration;
 
     use super::{ToolRegistry, TurnEngine, TurnError};
 
@@ -348,6 +422,132 @@ mod tests {
 
     fn engine(max_iterations: usize) -> TurnEngine {
         TurnEngine::new(NonZeroU32::new(100).unwrap()).with_max_iterations(max_iterations)
+    }
+
+    struct StallingProvider {
+        model: ModelId,
+    }
+
+    impl StallingProvider {
+        fn new() -> Self {
+            Self {
+                model: ModelId::try_from("stalling").expect("the test model id is valid"),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for StallingProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Stream {
+                message: Text::from("this provider only streams"),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _request: CompletionRequest<'a>,
+        ) -> Result<CompletionStream<'a>, ProviderError> {
+            let events = stream::iter([Ok::<_, ProviderError>(StreamEvent::Progress)])
+                .chain(stream::pending::<Result<StreamEvent, ProviderError>>());
+            Ok(Box::pin(events))
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    struct ProgressingProvider {
+        model: ModelId,
+    }
+
+    impl ProgressingProvider {
+        fn new() -> Self {
+            Self {
+                model: ModelId::try_from("progressing").expect("the test model id is valid"),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ProgressingProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Stream {
+                message: Text::from("this provider only streams"),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _request: CompletionRequest<'a>,
+        ) -> Result<CompletionStream<'a>, ProviderError> {
+            let response = text_response("done");
+            let events = stream::unfold(0_u8, move |step| {
+                let response = response.clone();
+                async move {
+                    match step {
+                        0..=2 => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            Some((Ok::<_, ProviderError>(StreamEvent::Progress), step + 1))
+                        }
+                        3 => Some((Ok(StreamEvent::Finished(response)), 4)),
+                        _ => None,
+                    }
+                }
+            });
+            Ok(Box::pin(events))
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    #[tokio::test]
+    async fn stall_detection_aborts_a_silent_stream() {
+        let provider = StallingProvider::new();
+        let tools = ToolRegistry::new(std::iter::empty::<Echo>()).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("say something").unwrap();
+
+        let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
+        let run = engine.run(&provider, &tools, &mut history, None, &prompt);
+        let error = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("stall detection should fire")
+            .expect_err("a silent stream should fail");
+        assert!(matches!(error, TurnError::Stalled { after_ms: 20 }));
+    }
+
+    #[tokio::test]
+    async fn progress_resets_the_stall_timer() {
+        let provider = ProgressingProvider::new();
+        let tools = ToolRegistry::new(std::iter::empty::<Echo>()).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("say something").unwrap();
+
+        let engine = engine(16).with_stall_timeout(Duration::from_millis(50));
+        let run = engine.run(&provider, &tools, &mut history, None, &prompt);
+        let result = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("the stream should finish")
+            .expect("each gap is shorter than the stall timeout");
+        assert_eq!(result.final_text.as_str(), "done");
     }
 
     #[tokio::test]

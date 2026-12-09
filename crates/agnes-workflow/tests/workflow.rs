@@ -4,14 +4,15 @@ use std::time::Duration;
 
 use agnes_agent::{AgentSpec, ContentBlock, Prompt, Role, Text};
 use agnes_provider::{
-    CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, ProviderFactory,
-    ProviderKind, StopReason, Usage,
+    CompletionRequest, CompletionResponse, CompletionStream, ModelId, Provider, ProviderError,
+    ProviderFactory, ProviderKind, StopReason, StreamEvent, Usage,
 };
 use agnes_workflow::{
     AgentCallError, AgentOpts, AgentStatus, TurnError, WorkflowContext, WorkflowError,
     WorkflowEvent, WorkflowLimits,
 };
 use async_trait::async_trait;
+use futures_util::{StreamExt, stream};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::Notify;
@@ -349,6 +350,112 @@ impl Provider for RejectProvider {
     }
 }
 
+struct StallOnceProvider {
+    model: ModelId,
+    calls: AtomicUsize,
+}
+
+impl StallOnceProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("stall-once").expect("the test model id is valid"),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Provider for StallOnceProvider {
+    async fn complete(
+        &self,
+        _request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        Err(ProviderError::Stream {
+            message: Text::from("this provider only streams"),
+        })
+    }
+
+    async fn complete_stream<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Result<CompletionStream<'a>, ProviderError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let events = stream::iter([Ok::<_, ProviderError>(StreamEvent::Progress)])
+                .chain(stream::pending::<Result<StreamEvent, ProviderError>>());
+            return Ok(Box::pin(events));
+        }
+        let response = text_response(prompt_text(&request), Usage::default());
+        Ok(Box::pin(stream::iter([Ok::<_, ProviderError>(
+            StreamEvent::Finished(response),
+        )])))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+struct SteadyProgressProvider {
+    model: ModelId,
+}
+
+impl SteadyProgressProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("steady").expect("the test model id is valid"),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for SteadyProgressProvider {
+    async fn complete(
+        &self,
+        _request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        Err(ProviderError::Stream {
+            message: Text::from("this provider only streams"),
+        })
+    }
+
+    async fn complete_stream<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Result<CompletionStream<'a>, ProviderError> {
+        let response = text_response(prompt_text(&request), Usage::default());
+        let events = stream::unfold(0_u8, move |step| {
+            let response = response.clone();
+            async move {
+                match step {
+                    0..=4 => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Some((Ok::<_, ProviderError>(StreamEvent::Progress), step + 1))
+                    }
+                    5 => Some((Ok(StreamEvent::Finished(response)), 6)),
+                    _ => None,
+                }
+            }
+        });
+        Ok(Box::pin(events))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
 struct RoutingFactory;
 
 impl ProviderFactory for RoutingFactory {
@@ -645,6 +752,68 @@ async fn a_timed_out_attempt_is_retried() {
     assert_eq!(stats.retries, 1);
     assert_eq!(stats.agents_completed, 1);
     assert_eq!(stats.agents_failed, 0);
+}
+
+#[tokio::test]
+async fn a_stalled_stream_is_retried() {
+    let provider = Arc::new(StallOnceProvider::new());
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default()
+            .with_max_attempts(2)
+            .with_retry_base_delay(Duration::from_millis(1))
+            .with_stall_timeout(Duration::from_millis(10)),
+    );
+
+    let value = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect("the second attempt should produce an answer");
+    assert_eq!(value, "hi");
+    assert_eq!(provider.calls(), 2);
+
+    let stats = context.stats();
+    assert_eq!(stats.retries, 1);
+    assert_eq!(stats.agents_completed, 1);
+}
+
+#[tokio::test]
+async fn an_unrecovered_stall_reports_the_stall_error() {
+    let provider = Arc::new(StallOnceProvider::new());
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default()
+            .with_max_attempts(1)
+            .with_stall_timeout(Duration::from_millis(10)),
+    );
+
+    let error = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect_err("the only attempt should stall");
+    assert!(matches!(
+        error,
+        AgentCallError::Turn(TurnError::Stalled { after_ms: 10 })
+    ));
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(context.stats().agents_failed, 1);
+}
+
+#[tokio::test]
+async fn steady_progress_does_not_trip_the_stall_timeout() {
+    let provider = Arc::new(SteadyProgressProvider::new());
+    let context = workflow(
+        provider,
+        WorkflowLimits::default()
+            .with_max_attempts(1)
+            .with_stall_timeout(Duration::from_millis(50)),
+    );
+
+    let value = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect("events arrive closer together than the stall timeout");
+    assert_eq!(value, "hi");
 }
 
 #[tokio::test]

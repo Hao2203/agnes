@@ -369,6 +369,7 @@ impl WorkflowContext {
                 return Err(error);
             }
         };
+        let spec = spec.with_stall_timeout(self.inner.limits.stall_timeout);
         let provider = self.inner.providers.for_model(model.as_ref());
         Ok((started, spec, provider))
     }
@@ -607,12 +608,13 @@ fn is_retryable(error: &AgentCallError) -> bool {
 }
 
 fn is_retryable_turn(error: &TurnError) -> bool {
-    let TurnError::Provider(error) = error else {
-        return false;
-    };
     match error {
-        ProviderError::Transport { .. } => true,
-        ProviderError::Status { status, .. } => *status == 429 || *status >= 500,
+        TurnError::Stalled { .. } => true,
+        TurnError::Provider(error) => match error {
+            ProviderError::Transport { .. } | ProviderError::Stream { .. } => true,
+            ProviderError::Status { status, .. } => *status == 429 || *status >= 500,
+            _ => false,
+        },
         _ => false,
     }
 }

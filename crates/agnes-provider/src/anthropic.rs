@@ -1,18 +1,22 @@
+use std::collections::VecDeque;
 use std::fmt;
+use std::pin::Pin;
 use std::time::Duration;
 
-use agnes_message::{ContentBlock, Message, Text, ToolSpec};
+use agnes_message::{ContentBlock, Message, Text, ToolId, ToolName, ToolSpec};
 use async_trait::async_trait;
-use reqwest::Client;
+use futures_util::StreamExt;
+use futures_util::stream::{self, Stream};
 use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::{Client, RequestBuilder, Response};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    ApiKey, CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, ProviderKind,
-    StopReason, Usage,
+    ApiKey, CompletionRequest, CompletionResponse, CompletionStream, ModelId, Provider,
+    ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
 };
 
 const ANTHROPIC_VERSION: &str = "2026-10-21";
@@ -114,6 +118,23 @@ impl AnthropicProvider {
             headers,
         })
     }
+
+    fn post(&self, body: &WireRequest<'_>) -> RequestBuilder {
+        let mut builder = self
+            .client
+            .post(self.endpoint.clone())
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(body);
+        for (name, value) in &self.headers {
+            builder = builder.header(name.clone(), value.clone());
+        }
+        match &self.auth {
+            Auth::ApiKey(key) => builder.header("x-api-key", key.expose_secret()),
+            Auth::Bearer(token) => builder
+                .header("authorization", format!("Bearer {}", token.expose_secret()))
+                .header("anthropic-beta", OAUTH_BETA),
+        }
+    }
 }
 
 fn build_endpoint(base_url: &str) -> Result<Url, ProviderError> {
@@ -141,6 +162,8 @@ struct WireRequest<'a> {
     tools: &'a [ToolSpec],
     #[serde(skip_serializing_if = "Option::is_none")]
     output_config: Option<OutputConfig<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -186,6 +209,351 @@ struct WireUsage {
     output_tokens: u32,
 }
 
+/// A content block while its deltas are still arriving.
+#[derive(Debug)]
+enum PartialBlock {
+    Text(String),
+    ToolUse {
+        id: String,
+        name: String,
+        input: String,
+    },
+    Raw(Value),
+}
+
+/// Assembles streamed Anthropic events into a [`CompletionResponse`].
+#[derive(Debug)]
+struct StreamAccumulator {
+    content: Vec<Option<PartialBlock>>,
+    stop_reason: StopReason,
+    usage: Usage,
+    completed: bool,
+}
+
+impl Default for StreamAccumulator {
+    fn default() -> Self {
+        Self {
+            content: Vec::new(),
+            stop_reason: StopReason::EndTurn,
+            usage: Usage::default(),
+            completed: false,
+        }
+    }
+}
+
+impl StreamAccumulator {
+    fn ingest_chunk(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        pending: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+    ) -> Result<(), ProviderError> {
+        normalize_crlf(buffer);
+        while let Some(end) = find_double_newline(buffer) {
+            let block: Vec<u8> = buffer.drain(..end + 2).collect();
+            let text = std::str::from_utf8(&block[..end])
+                .map_err(|error| malformed(format!("stream is not valid UTF-8: {error}")))?;
+            let Some(data) = parse_sse_data(text) else {
+                continue;
+            };
+            let payload: Value = serde_json::from_str(&data)
+                .map_err(|error| malformed(format!("could not decode stream event: {error}")))?;
+            self.ingest(&payload, pending)?;
+        }
+        Ok(())
+    }
+
+    fn ingest(
+        &mut self,
+        payload: &Value,
+        pending: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+    ) -> Result<(), ProviderError> {
+        match payload.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                if let Some(usage) = payload.pointer("/message/usage") {
+                    self.usage.input_tokens = token_count(usage.get("input_tokens"));
+                    self.usage.output_tokens = token_count(usage.get("output_tokens"));
+                }
+            }
+            Some("content_block_start") => self.start_block(payload, pending)?,
+            Some("content_block_delta") => self.apply_delta(payload, pending)?,
+            Some("message_delta") => {
+                if let Some(reason) = payload
+                    .pointer("/delta/stop_reason")
+                    .and_then(Value::as_str)
+                {
+                    self.stop_reason = StopReason::from_wire(reason);
+                }
+                if let Some(output) = payload.pointer("/usage/output_tokens") {
+                    self.usage.output_tokens = token_count(Some(output));
+                }
+                pending.push_back(Ok(StreamEvent::Progress));
+            }
+            Some("message_stop") => {
+                pending.push_back(Ok(StreamEvent::Finished(self.finish()?)));
+                self.completed = true;
+            }
+            Some("ping") => pending.push_back(Ok(StreamEvent::Progress)),
+            Some("error") => {
+                let message = payload
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the provider reported a stream error");
+                return Err(malformed(message));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn start_block(
+        &mut self,
+        payload: &Value,
+        pending: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+    ) -> Result<(), ProviderError> {
+        let index = event_index(payload)?;
+        let block = payload.get("content_block").cloned().unwrap_or(Value::Null);
+        let partial = match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let text = block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !text.is_empty() {
+                    pending.push_back(Ok(StreamEvent::Delta(Text::from(text.clone()))));
+                }
+                PartialBlock::Text(text)
+            }
+            Some("tool_use") => {
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| malformed("tool_use block is missing an `id`"))?
+                    .to_owned();
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| malformed("tool_use block is missing a `name`"))?
+                    .to_owned();
+                PartialBlock::ToolUse {
+                    id,
+                    name,
+                    input: String::new(),
+                }
+            }
+            _ => PartialBlock::Raw(block),
+        };
+        self.set_block(index, partial);
+        Ok(())
+    }
+
+    fn apply_delta(
+        &mut self,
+        payload: &Value,
+        pending: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+    ) -> Result<(), ProviderError> {
+        let index = event_index(payload)?;
+        let Some(delta) = payload.get("delta") else {
+            return Ok(());
+        };
+        match delta.get("type").and_then(Value::as_str) {
+            Some("text_delta") => {
+                let text = delta
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    pending.push_back(Ok(StreamEvent::Delta(Text::from(text))));
+                }
+                if let Some(PartialBlock::Text(buffer)) = self.block_mut(index) {
+                    buffer.push_str(text);
+                }
+            }
+            Some("input_json_delta") => {
+                let fragment = delta
+                    .get("partial_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(PartialBlock::ToolUse { input, .. }) = self.block_mut(index) {
+                    input.push_str(fragment);
+                }
+                pending.push_back(Ok(StreamEvent::Progress));
+            }
+            _ => pending.push_back(Ok(StreamEvent::Progress)),
+        }
+        Ok(())
+    }
+
+    fn set_block(&mut self, index: usize, block: PartialBlock) {
+        if self.content.len() <= index {
+            self.content.resize_with(index + 1, || None);
+        }
+        self.content[index] = Some(block);
+    }
+
+    fn block_mut(&mut self, index: usize) -> Option<&mut PartialBlock> {
+        self.content.get_mut(index).and_then(Option::as_mut)
+    }
+
+    fn finish(&mut self) -> Result<CompletionResponse, ProviderError> {
+        let partials = std::mem::take(&mut self.content);
+        let mut content = Vec::with_capacity(partials.len());
+        for partial in partials.into_iter().flatten() {
+            match partial {
+                PartialBlock::Text(text) => content.push(ContentBlock::Text {
+                    text: Text::from(text),
+                }),
+                PartialBlock::ToolUse { id, name, input } => {
+                    let input = if input.trim().is_empty() {
+                        Value::Object(serde_json::Map::default())
+                    } else {
+                        serde_json::from_str(&input).map_err(|error| {
+                            malformed(format!("tool input is not valid JSON: {error}"))
+                        })?
+                    };
+                    content.push(ContentBlock::ToolUse {
+                        id: ToolId::try_from(id.as_str()).map_err(|error| {
+                            malformed(format!("invalid tool id in stream: {error}"))
+                        })?,
+                        name: ToolName::try_from(name.as_str()).map_err(|error| {
+                            malformed(format!("invalid tool name in stream: {error}"))
+                        })?,
+                        input,
+                    });
+                }
+                PartialBlock::Raw(value) => content.push(ContentBlock::Raw(value)),
+            }
+        }
+        Ok(CompletionResponse {
+            content,
+            stop_reason: self.stop_reason.clone(),
+            usage: self.usage,
+        })
+    }
+}
+
+type ChunkStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send + 'static>>;
+
+struct StreamState {
+    chunks: ChunkStream,
+    buffer: Vec<u8>,
+    pending: VecDeque<Result<StreamEvent, ProviderError>>,
+    accumulator: StreamAccumulator,
+    terminated: bool,
+}
+
+/// Streams a response body, decoding server-sent events as they arrive.
+fn sse_stream<'a>(response: Response) -> CompletionStream<'a> {
+    let chunks: ChunkStream = Box::pin(
+        response
+            .bytes_stream()
+            .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+    );
+    let state = StreamState {
+        chunks,
+        buffer: Vec::new(),
+        pending: VecDeque::new(),
+        accumulator: StreamAccumulator::default(),
+        terminated: false,
+    };
+    Box::pin(stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(event) = state.pending.pop_front() {
+                return Some((event, state));
+            }
+            if state.terminated || state.accumulator.completed {
+                return None;
+            }
+            match state.chunks.next().await {
+                Some(Ok(chunk)) => {
+                    state.buffer.extend_from_slice(&chunk);
+                    if let Err(error) = state
+                        .accumulator
+                        .ingest_chunk(&mut state.buffer, &mut state.pending)
+                    {
+                        state.terminated = true;
+                        return Some((Err(error), state));
+                    }
+                }
+                Some(Err(error)) => {
+                    state.terminated = true;
+                    return Some((Err(transport_error(error)), state));
+                }
+                None => {
+                    state.terminated = true;
+                    if state.accumulator.completed {
+                        return None;
+                    }
+                    return Some((
+                        Err(ProviderError::Stream {
+                            message: Text::from("stream ended before `message_stop`"),
+                        }),
+                        state,
+                    ));
+                }
+            }
+        }
+    }))
+}
+
+fn event_index(payload: &Value) -> Result<usize, ProviderError> {
+    payload
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or_else(|| malformed("stream event is missing a valid `index`"))
+}
+
+fn token_count(value: Option<&Value>) -> u32 {
+    value
+        .and_then(Value::as_u64)
+        .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+fn normalize_crlf(buffer: &mut Vec<u8>) {
+    if !buffer.windows(2).any(|pair| pair == b"\r\n") {
+        return;
+    }
+    let mut read = 0;
+    let mut write = 0;
+    while read < buffer.len() {
+        if buffer[read] == b'\r' && buffer.get(read + 1) == Some(&b'\n') {
+            buffer[write] = b'\n';
+            read += 2;
+        } else {
+            buffer[write] = buffer[read];
+            read += 1;
+        }
+        write += 1;
+    }
+    buffer.truncate(write);
+}
+
+fn find_double_newline(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(2).position(|pair| pair == b"\n\n")
+}
+
+fn parse_sse_data(block: &str) -> Option<String> {
+    let mut data = String::new();
+    for line in block.lines() {
+        let Some(value) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        if !data.is_empty() {
+            data.push('\n');
+        }
+        data.push_str(value);
+    }
+    (!data.is_empty()).then_some(data)
+}
+
+fn malformed(message: impl Into<String>) -> ProviderError {
+    ProviderError::MalformedResponse {
+        message: Text::from(message.into()),
+    }
+}
+
 #[async_trait]
 impl Provider for AnthropicProvider {
     async fn complete(
@@ -199,23 +567,9 @@ impl Provider for AnthropicProvider {
             messages: request.messages.as_slice(),
             tools: request.tools,
             output_config: output_config(request.output_schema),
+            stream: None,
         };
-        let mut builder = self
-            .client
-            .post(self.endpoint.clone())
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body);
-        for (name, value) in &self.headers {
-            builder = builder.header(name.clone(), value.clone());
-        }
-        builder = match &self.auth {
-            Auth::ApiKey(key) => builder.header("x-api-key", key.expose_secret()),
-            Auth::Bearer(token) => builder
-                .header("authorization", format!("Bearer {}", token.expose_secret()))
-                .header("anthropic-beta", OAUTH_BETA),
-        };
-
-        let response = builder.send().await.map_err(transport_error)?;
+        let response = self.post(&body).send().await.map_err(transport_error)?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.map_err(transport_error)?;
@@ -242,6 +596,31 @@ impl Provider for AnthropicProvider {
                 output_tokens: wire.usage.output_tokens,
             },
         })
+    }
+
+    async fn complete_stream<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Result<CompletionStream<'a>, ProviderError> {
+        let body = WireRequest {
+            model: &self.model,
+            max_tokens: request.max_tokens,
+            system: request.system,
+            messages: request.messages.as_slice(),
+            tools: request.tools,
+            output_config: output_config(request.output_schema),
+            stream: Some(true),
+        };
+        let response = self.post(&body).send().await.map_err(transport_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.map_err(transport_error)?;
+            return Err(ProviderError::Status {
+                status: status.as_u16(),
+                body: Text::from(truncate(&body, MAX_ERROR_BODY)),
+            });
+        }
+        Ok(sse_stream(response))
     }
 
     fn model(&self) -> &ModelId {
@@ -276,12 +655,34 @@ fn truncate(value: &str, max: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use agnes_message::Text;
+    use std::collections::VecDeque;
+
+    use agnes_message::{ContentBlock, Text};
     use serde_json::json;
 
-    use crate::{ApiKey, ModelId, Provider, ProviderError, ProviderKind};
+    use crate::{
+        ApiKey, ModelId, Provider, ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
+    };
 
-    use super::{AnthropicProvider, output_config};
+    use super::{AnthropicProvider, StreamAccumulator, output_config};
+
+    /// Feeds `chunks` through the decoder and collects the emitted events.
+    fn drive(
+        accumulator: &mut StreamAccumulator,
+        chunks: &[&[u8]],
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        let mut buffer = Vec::new();
+        let mut pending = VecDeque::new();
+        for chunk in chunks {
+            buffer.extend_from_slice(chunk);
+            accumulator.ingest_chunk(&mut buffer, &mut pending)?;
+        }
+        pending.into_iter().collect()
+    }
+
+    fn chunked(sse: &str, size: usize) -> Vec<&[u8]> {
+        sse.as_bytes().chunks(size).collect()
+    }
 
     #[test]
     fn maps_a_schema_to_output_config() {
@@ -365,5 +766,120 @@ mod tests {
         let debug = format!("{provider:?}");
         assert!(!debug.contains("sk-secret"));
         assert!(!debug.contains("header-secret"));
+    }
+
+    #[test]
+    fn assembles_a_streamed_text_response() {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" world\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut accumulator = StreamAccumulator::default();
+
+        // Split mid-event so the decoder has to buffer partial blocks.
+        let events = drive(&mut accumulator, &chunked(sse, 17)).unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Delta(Text::from("Hello")),
+                StreamEvent::Delta(Text::from(" world")),
+                StreamEvent::Progress,
+                StreamEvent::Finished(crate::CompletionResponse {
+                    content: vec![ContentBlock::Text {
+                        text: Text::from("Hello world"),
+                    }],
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage {
+                        input_tokens: 25,
+                        output_tokens: 3,
+                    },
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn assembles_a_streamed_tool_call() {
+        let sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Paris\\\"}\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut accumulator = StreamAccumulator::default();
+
+        let events = drive(&mut accumulator, &chunked(sse, 11)).unwrap();
+        let Some(StreamEvent::Finished(response)) = events.last() else {
+            panic!("the stream should end with a response: {events:?}");
+        };
+        assert_eq!(response.stop_reason, StopReason::ToolUse);
+        assert_eq!(response.usage.input_tokens, 8);
+        assert_eq!(response.usage.output_tokens, 9);
+        assert_eq!(
+            response.content,
+            vec![ContentBlock::ToolUse {
+                id: "toolu_1".try_into().unwrap(),
+                name: "weather".try_into().unwrap(),
+                input: json!({"city": "Paris"}),
+            }]
+        );
+    }
+
+    #[test]
+    fn supports_crlf_line_endings() {
+        let sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\r\n\r\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\r\n\r\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\r\n\r\n",
+            "data: {\"type\":\"message_stop\"}\r\n\r\n",
+        );
+        let mut accumulator = StreamAccumulator::default();
+
+        let events = drive(&mut accumulator, &chunked(sse, 9)).unwrap();
+        assert!(matches!(events.last(), Some(StreamEvent::Finished(_))));
+    }
+
+    #[test]
+    fn reports_a_streamed_error_event() {
+        let sse = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n";
+        let mut accumulator = StreamAccumulator::default();
+
+        let error = drive(&mut accumulator, &chunked(sse, 5)).unwrap_err();
+        match error {
+            ProviderError::MalformedResponse { message } => {
+                assert_eq!(message.as_str(), "overloaded");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ignores_unknown_events_and_keep_alives() {
+        let sse = concat!(
+            "data: {\"type\":\"ping\"}\n\n",
+            "data: {\"type\":\"future_event\",\"value\":1}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut accumulator = StreamAccumulator::default();
+
+        let events = drive(&mut accumulator, &[sse.as_bytes()]).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], StreamEvent::Progress);
+        assert!(matches!(events[1], StreamEvent::Finished(_)));
     }
 }

@@ -10,6 +10,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agnes_history::History;
 use agnes_message::{Prompt, Text};
@@ -56,6 +57,7 @@ pub struct AgentSpec {
     skills: SkillSet,
     max_output: NonZeroU32,
     max_iterations: usize,
+    stall_timeout: Option<Duration>,
 }
 
 impl AgentSpec {
@@ -93,6 +95,25 @@ impl AgentSpec {
     #[must_use]
     pub fn max_iterations(&self) -> usize {
         self.max_iterations
+    }
+
+    /// The maximum gap between streamed provider events, if one is enforced.
+    ///
+    /// See [`TurnEngine::with_stall_timeout`] for the semantics.
+    #[must_use]
+    pub fn stall_timeout(&self) -> Option<Duration> {
+        self.stall_timeout
+    }
+
+    /// Returns a copy with a different stall timeout.
+    ///
+    /// `None` disables stall detection.
+    #[must_use]
+    pub fn with_stall_timeout(&self, stall_timeout: Option<Duration>) -> Self {
+        Self {
+            stall_timeout,
+            ..self.clone()
+        }
     }
 
     /// Returns a copy with a different base system prompt.
@@ -133,7 +154,11 @@ impl AgentSpec {
     }
 
     fn engine(&self) -> TurnEngine {
-        TurnEngine::new(self.max_output).with_max_iterations(self.max_iterations)
+        let engine = TurnEngine::new(self.max_output).with_max_iterations(self.max_iterations);
+        match self.stall_timeout {
+            Some(timeout) => engine.with_stall_timeout(timeout),
+            None => engine,
+        }
     }
 
     /// Runs one turn with a fresh history and returns that history.
@@ -310,6 +335,7 @@ pub struct AgentSpecBuilder {
     skills: SkillSet,
     max_output: u32,
     max_iterations: Option<usize>,
+    stall_timeout: Option<Duration>,
 }
 
 impl AgentSpecBuilder {
@@ -323,6 +349,7 @@ impl AgentSpecBuilder {
             skills: SkillSet::default(),
             max_output: DEFAULT_MAX_OUTPUT,
             max_iterations: None,
+            stall_timeout: None,
         }
     }
 
@@ -380,6 +407,13 @@ impl AgentSpecBuilder {
         self
     }
 
+    /// Sets the maximum gap between streamed provider events.
+    #[must_use]
+    pub fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
+        self.stall_timeout = Some(stall_timeout);
+        self
+    }
+
     /// Validates the configuration and builds the spec.
     ///
     /// # Errors
@@ -400,6 +434,7 @@ impl AgentSpecBuilder {
             skills: self.skills,
             max_output: max_tokens,
             max_iterations: self.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
+            stall_timeout: self.stall_timeout,
         })
     }
 }
@@ -418,6 +453,7 @@ impl fmt::Debug for AgentSpecBuilder {
             .field("skills", &self.skills)
             .field("max_output", &self.max_output)
             .field("max_iterations", &self.max_iterations)
+            .field("stall_timeout", &self.stall_timeout)
             .finish_non_exhaustive()
     }
 }

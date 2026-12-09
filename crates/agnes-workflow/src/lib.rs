@@ -36,9 +36,10 @@
 //! messages. Usage is aggregated in [`WorkflowContext::stats`], and calls can
 //! be observed through [`WorkflowContext::subscribe`] or stopped through
 //! [`WorkflowContext::cancel`]. Transient provider failures are retried with
-//! exponential backoff, and [`WorkflowLimits::agent_timeout`] bounds each
-//! attempt. A retry restarts the turn from a fresh history, so tools it already
-//! called may run again.
+//! exponential backoff, [`WorkflowLimits::agent_timeout`] bounds each attempt,
+//! and [`WorkflowLimits::stall_timeout`] aborts an attempt whose provider
+//! stream stops reporting progress. A retry restarts the turn from a fresh
+//! history, so tools it already called may run again.
 
 mod context;
 mod error;

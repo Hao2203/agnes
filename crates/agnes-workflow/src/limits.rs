@@ -49,6 +49,15 @@ pub struct WorkflowLimits {
     /// turn; it is not a progress-based stall detector. Zero is not
     /// special-cased: every attempt then times out immediately.
     pub agent_timeout: Option<Duration>,
+    /// Maximum gap between streamed provider events within one response.
+    ///
+    /// Unlike [`Self::agent_timeout`], the timer restarts on every event the
+    /// backend reports, so a response that keeps producing text or keep-alives
+    /// may run longer than this. A gap longer than the timeout aborts the
+    /// attempt with a stall error, which is retryable. Providers that do not
+    /// stream report progress only when the whole response is ready, so the
+    /// timeout then bounds each round trip.
+    pub stall_timeout: Option<Duration>,
 }
 
 impl WorkflowLimits {
@@ -100,6 +109,13 @@ impl WorkflowLimits {
         self.agent_timeout = Some(agent_timeout);
         self
     }
+
+    /// Sets the maximum gap between streamed provider events.
+    #[must_use]
+    pub fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
+        self.stall_timeout = Some(stall_timeout);
+        self
+    }
 }
 
 impl Default for WorkflowLimits {
@@ -112,6 +128,7 @@ impl Default for WorkflowLimits {
             max_attempts: 3,
             retry_base_delay: Duration::from_millis(200),
             agent_timeout: None,
+            stall_timeout: None,
         }
     }
 }

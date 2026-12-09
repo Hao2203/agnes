@@ -23,6 +23,6 @@ pub use error::ProviderError;
 pub use mock::MockProvider;
 pub use model_id::{ModelId, ModelIdError};
 pub use provider::{
-    CompletionRequest, CompletionResponse, Provider, ProviderFactory, ProviderKind, StopReason,
-    Usage,
+    CompletionRequest, CompletionResponse, CompletionStream, Provider, ProviderFactory,
+    ProviderKind, StopReason, StreamEvent, Usage,
 };

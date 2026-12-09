@@ -12,10 +12,12 @@ agnes-history = { path = "../agnes-history" }
 agnes-message = { path = "../agnes-message" }
 agnes-provider = { path = "../agnes-provider" }
 agnes-tool = { path = "../agnes-tool" }
+futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

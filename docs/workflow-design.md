@@ -544,7 +544,7 @@ pub struct WorkflowLimits {
 }
 ```
 
-> 注：以上数值是长期设计目标，不是 M1 的默认值。M1 当前实现为并发 4、无 run 级 agent/token 上限、`max_attempts` 3、`agent_timeout` 为 `None`，详见本节末尾的 M1 状态说明。
+> 注：以上数值是长期设计目标，不是 M1 的默认值。M1 当前实现为并发 4、无 run 级 agent/token 上限、`max_attempts` 3、`agent_timeout` 与 `stall_timeout` 均为 `None`，详见本节末尾的 M1 状态说明。
 
 - `pipeline` 用 `futures::stream::iter(items).map(...).buffered(limit)`：**保持顺序**且有界并发，不要求 `tokio::spawn`。
 - 同时用一个全局 `Arc<Semaphore>`（`max_concurrent_agents`）兜住 `tokio::join!` 或多阶段并行的情况。
@@ -590,7 +590,7 @@ pub struct RunControl {
   - 结构化输出不合法：带校正提示重试；
   - 停滞（超过 `agent_timeout` 无响应）：**从头重跑一个新会话**，最多 `max_attempts` 次。
 - 每次重试发 `AgentRetry` 事件，报告中记录 `attempts`。
-- 非流式阶段，"停滞"只能用整次超时近似；接入流式后改为"输出空闲超时"，并在收到 chunk 时重置计时。
+- 停滞已按"输出空闲超时"实现：`Provider::complete_stream` 把响应拆成 `StreamEvent`，`TurnEngine::with_stall_timeout` 对相邻事件的间隔计时，收到任意事件（文本增量、工具参数分片、keep-alive）即重置；间隔超过阈值返回 `TurnError::Stalled`。不覆盖 `complete_stream` 的后端只有一个 `Finished` 事件，因此该阈值退化为单次往返的墙钟上限。
 
 ### 7.4 结构化输出
 
@@ -782,7 +782,7 @@ pub enum PermissionMode {
 | crate | 改动 | 原因 |
 | --- | --- | --- |
 | `agnes-provider` | `impl Provider for Arc<P>`；新增 `ProviderFactory::for_model()` | 并发共享 provider、按调用选模型 |
-| `agnes-provider` | 后续：`complete_stream`、重试/退避辅助 | 进度、停滞检测、成本 |
+| `agnes-provider` | 已提供 `complete_stream`（默认包装 `complete`，Anthropic 走 SSE）；重试/退避在 `agnes-workflow` | 进度、停滞检测、成本 |
 | `agnes-turn` | `TurnResult` 增加 `usage`；增加 `CancellationToken` 版 `run_with_cancel` | 统计与取消 |
 | `agnes-turn` | 暴露接收**拥有型**状态的 `run_once(provider: Arc<dyn Provider>, tools: Arc<ToolRegistry>, history: History, ...)`；现有 `run_with_schema` 只需做所有权调整 | 子代理一次性执行；后台运行时 future 可 `spawn` |
 | `agnes-agent` | 新增 `AgentSpec`、`AgentProfile`、`AgentBuilder::from_spec`、`run_once` | 工作流按规格起子代理 |
@@ -886,7 +886,7 @@ M1 的关键验收：**中间结果不进入父上下文，只返回最终报告
 - **M1 已完成基础部分**：新 crate `agnes-workflow` 提供 `WorkflowContext`、`agent`/`agent_as`、有序 `pipeline`、全局并发信号量、run 级 agent 预算、pipeline 输入上限、`WorkflowEvent` 广播、`RunStats`。
 - **M1 取消与预算**：`cancel()` 同时拒绝新调用、取消排队中的调用，并 drop 尚未完成的 turn（连带丢弃 provider 请求；工具副作用可能只完成一部分）；同一轮已经返回结果的 turn 会保留。`max_total_tokens` 在调用准入和拿到并发槽位后各检查一次，超限返回 `TokenBudgetExceeded`；在途调用仍可能把总量推过上限，失败/取消调用的 usage 不计入。
 - **M1 重试与超时**：`max_attempts`（默认 3）只重试 transport、HTTP 429、HTTP 5xx 与 timeout；指数退避由 `retry_base_delay` 控制（上限 5s，另加按调用变化的抖动）且退避期间可被取消；`agent_timeout` 限制单次尝试的墙钟时间，超时返回 `AgentCallError::Timeout`。新增 `WorkflowEvent::AgentRetried` 与 `RunStats::retries`（只在退避完成后计数）。重试会从空历史重跑整个 turn，已执行工具的副作用可能重复。超时是挂起上界，不是基于流式进度的停滞检测。
-- **M1 尚未完成**：基于流式进度的停滞检测；之后进入 M2。
+- **M1 流式停滞检测**：`Provider::complete_stream` 返回 `StreamEvent` 流（`Delta`/`Progress`/`Finished`）；`AnthropicProvider` 用 SSE 增量解析文本、tool_use 参数与 usage。`WorkflowLimits::stall_timeout` 经 `AgentSpec::with_stall_timeout` 传入 `TurnEngine`，按事件间隔计时，超时映射为可重试的 `TurnError::Stalled`；不流式的 provider 仍走默认的单个 `Finished`。M1 至此完成，下一步进入 M2。
 - **M2 部分完成**：`AgentSpec` 可按调用派生 system prompt；`ProviderFactory` 已接入 `AgentOpts::with_model`，但除 mock 外的具体后端工厂尚未实现；`AgentProfile`、工具裁剪、结构化重试次数配置未做。
 
 ---

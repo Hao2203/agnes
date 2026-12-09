@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 
 use crate::{
-    CompletionRequest, CompletionResponse, MockProvider, ModelId, Provider, ProviderError,
-    ProviderKind,
+    CompletionRequest, CompletionResponse, CompletionStream, MockProvider, ModelId, Provider,
+    ProviderError, ProviderKind,
 };
 
 #[cfg(feature = "anthropic")]
@@ -35,6 +35,17 @@ impl Provider for ProviderBackend {
             Self::Mock(provider) => provider.complete(request).await,
             #[cfg(feature = "anthropic")]
             Self::Anthropic(provider) => provider.complete(request).await,
+        }
+    }
+
+    async fn complete_stream<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Result<CompletionStream<'a>, ProviderError> {
+        match self {
+            Self::Mock(provider) => provider.complete_stream(request).await,
+            #[cfg(feature = "anthropic")]
+            Self::Anthropic(provider) => provider.complete_stream(request).await,
         }
     }
 

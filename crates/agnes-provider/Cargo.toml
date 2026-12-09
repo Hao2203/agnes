@@ -15,6 +15,7 @@ anthropic = ["dep:reqwest", "dep:url"]
 agnes-message = { path = "../agnes-message" }
 async-trait = { workspace = true }
 cold-string = { workspace = true }
+futures-util = { workspace = true }
 reqwest = { workspace = true, optional = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
