@@ -1,38 +1,23 @@
+//! Provider selection from the process environment.
+
 use std::fmt;
 
 use agnes_message::Text;
+use agnes_provider::{
+    AnthropicProvider, ApiKey, ApiKeyError, MockProvider, ModelId, ModelIdError, ProviderBackend,
+    ProviderError,
+};
 use thiserror::Error;
 
-use crate::{MockProvider, Provider, ProviderError};
-
-#[cfg(feature = "anthropic")]
-use crate::{ApiKey, ApiKeyError, ModelId, ModelIdError};
-
-#[cfg(feature = "anthropic")]
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 
-/// How an Anthropic request authenticates.
-#[cfg(feature = "anthropic")]
-#[derive(Debug)]
-pub(crate) enum Auth {
-    /// `x-api-key` header.
-    ApiKey(ApiKey),
-    /// `Authorization: Bearer` header, used by OAuth tokens.
-    Bearer(ApiKey),
-}
-
-/// Selects and configures a [`Provider`].
-///
-/// The default configuration is the offline [`MockProvider`]. Use
-/// [`ProviderConfig::from_env`] to opt into the real Anthropic backend when
-/// credentials are present.
-pub struct ProviderConfig {
+/// Selects and configures a provider backend from the environment.
+pub(crate) struct ProviderConfig {
     inner: Inner,
 }
 
 enum Inner {
     Mock,
-    #[cfg(feature = "anthropic")]
     Anthropic {
         base_url: Text,
         model: ModelId,
@@ -41,13 +26,15 @@ enum Inner {
     },
 }
 
-impl ProviderConfig {
-    /// Returns the offline mock configuration.
-    #[must_use]
-    pub fn mock() -> Self {
-        Self { inner: Inner::Mock }
-    }
+/// How an Anthropic request authenticates.
+enum Auth {
+    /// `x-api-key` header.
+    ApiKey(ApiKey),
+    /// `Authorization: Bearer` header, used by OAuth tokens.
+    Bearer(ApiKey),
+}
 
+impl ProviderConfig {
     /// Reads configuration from the process environment.
     ///
     /// Recognised variables:
@@ -67,20 +54,12 @@ impl ProviderConfig {
     /// Returns [`ProviderConfigError`] for an unknown `AGNES_PROVIDER` value,
     /// explicitly requested Anthropic without credentials, or an invalid
     /// model id, key, or header line.
-    pub fn from_env() -> Result<Self, ProviderConfigError> {
+    pub(crate) fn from_env() -> Result<Self, ProviderConfigError> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
 
-    /// Like [`ProviderConfig::from_env`], but reads variables through
-    /// `lookup`. Useful in tests.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`ProviderConfig::from_env`].
-    pub fn from_lookup(
-        lookup: impl Fn(&str) -> Option<String>,
-    ) -> Result<Self, ProviderConfigError> {
-        let requested = lookup("AGNES_PROVIDER").and_then(non_empty);
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ProviderConfigError> {
+        let requested = lookup("AGNES_PROVIDER").as_deref().and_then(non_empty);
         if let Some(value) = requested.as_deref() {
             match value {
                 "mock" => return Ok(Self::mock()),
@@ -95,14 +74,19 @@ impl ProviderConfig {
         Self::from_anthropic(&lookup, requested.is_some())
     }
 
-    #[cfg(feature = "anthropic")]
+    fn mock() -> Self {
+        Self { inner: Inner::Mock }
+    }
+
     fn from_anthropic(
         lookup: &impl Fn(&str) -> Option<String>,
         force: bool,
     ) -> Result<Self, ProviderConfigError> {
         let auth = match (
-            lookup("ANTHROPIC_API_KEY").and_then(non_empty),
-            lookup("ANTHROPIC_AUTH_TOKEN").and_then(non_empty),
+            lookup("ANTHROPIC_API_KEY").as_deref().and_then(non_empty),
+            lookup("ANTHROPIC_AUTH_TOKEN")
+                .as_deref()
+                .and_then(non_empty),
         ) {
             (Some(key), _) => Some(Auth::ApiKey(
                 ApiKey::try_from(key).map_err(ProviderConfigError::InvalidKey)?,
@@ -120,11 +104,13 @@ impl ProviderConfig {
             };
         };
         let base_url = lookup("ANTHROPIC_BASE_URL")
+            .as_deref()
             .and_then(non_empty)
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
         let model_value = lookup("AGNES_MODEL")
+            .as_deref()
             .and_then(non_empty)
-            .or_else(|| lookup("ANTHROPIC_MODEL").and_then(non_empty))
+            .or_else(|| lookup("ANTHROPIC_MODEL").as_deref().and_then(non_empty))
             .unwrap_or_else(|| ModelId::DEFAULT.to_owned());
         let model = ModelId::try_from(model_value.as_str()).map_err(|source| {
             ProviderConfigError::InvalidModel {
@@ -146,49 +132,35 @@ impl ProviderConfig {
         })
     }
 
-    #[cfg(not(feature = "anthropic"))]
-    fn from_anthropic(
-        _lookup: &impl Fn(&str) -> Option<String>,
-        force: bool,
-    ) -> Result<Self, ProviderConfigError> {
-        if force {
-            Err(ProviderConfigError::MissingCredentials)
-        } else {
-            Ok(Self::mock())
-        }
-    }
-
     /// Builds the selected provider.
     ///
     /// # Errors
     ///
     /// Returns [`ProviderError`] when the Anthropic backend cannot be built,
     /// for example because its base URL or an extra header is invalid.
-    pub fn build(self) -> Result<Box<dyn Provider>, ProviderError> {
+    pub(crate) fn build(self) -> Result<ProviderBackend, ProviderError> {
         match self.inner {
-            Inner::Mock => Ok(Box::new(MockProvider::new())),
-            #[cfg(feature = "anthropic")]
+            Inner::Mock => Ok(ProviderBackend::Mock(MockProvider::new())),
             Inner::Anthropic {
                 base_url,
                 model,
                 auth,
                 headers,
             } => {
-                let provider = crate::anthropic::AnthropicProvider::new(
-                    base_url.as_str(),
-                    model,
-                    auth,
-                    headers,
-                )?;
-                Ok(Box::new(provider))
+                let provider = match auth {
+                    Auth::ApiKey(key) => {
+                        AnthropicProvider::with_api_key(base_url.as_str(), model, key, headers)?
+                    }
+                    Auth::Bearer(token) => AnthropicProvider::with_bearer_token(
+                        base_url.as_str(),
+                        model,
+                        token,
+                        headers,
+                    )?,
+                };
+                Ok(ProviderBackend::Anthropic(provider))
             }
         }
-    }
-}
-
-impl Default for ProviderConfig {
-    fn default() -> Self {
-        Self::mock()
     }
 }
 
@@ -196,7 +168,6 @@ impl fmt::Debug for ProviderConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
             Inner::Mock => formatter.write_str("ProviderConfig::Mock"),
-            #[cfg(feature = "anthropic")]
             Inner::Anthropic { model, .. } => formatter
                 .debug_struct("ProviderConfig::Anthropic")
                 .field("model", model)
@@ -205,7 +176,7 @@ impl fmt::Debug for ProviderConfig {
     }
 }
 
-fn non_empty(value: String) -> Option<String> {
+fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         None
@@ -214,7 +185,6 @@ fn non_empty(value: String) -> Option<String> {
     }
 }
 
-#[cfg(feature = "anthropic")]
 fn parse_headers(raw: &str) -> Result<Vec<(Text, Text)>, ProviderConfigError> {
     raw.lines()
         .map(str::trim)
@@ -232,7 +202,7 @@ fn parse_headers(raw: &str) -> Result<Vec<(Text, Text)>, ProviderConfigError> {
 
 /// Errors returned while configuring a provider.
 #[derive(Debug, Error)]
-pub enum ProviderConfigError {
+pub(crate) enum ProviderConfigError {
     /// `AGNES_PROVIDER` held an unsupported value.
     #[error("unknown AGNES_PROVIDER value {value:?}; expected `mock` or `anthropic`")]
     UnknownProvider {
@@ -243,7 +213,6 @@ pub enum ProviderConfigError {
     #[error("AGNES_PROVIDER=anthropic requires ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")]
     MissingCredentials,
     /// The configured model id was invalid.
-    #[cfg(feature = "anthropic")]
     #[error("invalid model id {value:?}: {source}")]
     InvalidModel {
         /// The offending value.
@@ -253,11 +222,9 @@ pub enum ProviderConfigError {
         source: ModelIdError,
     },
     /// The configured API key was invalid.
-    #[cfg(feature = "anthropic")]
     #[error("invalid api key: {0}")]
     InvalidKey(#[source] ApiKeyError),
     /// A custom header line was not `Name: value`.
-    #[cfg(feature = "anthropic")]
     #[error("invalid custom header line {value:?}")]
     InvalidHeaderLine {
         /// The offending line.
@@ -267,7 +234,7 @@ pub enum ProviderConfigError {
 
 #[cfg(test)]
 mod tests {
-    use crate::ProviderKind;
+    use agnes_provider::{Provider, ProviderKind};
 
     use super::{ProviderConfig, ProviderConfigError};
 
@@ -314,7 +281,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "anthropic")]
     #[test]
     fn api_key_selects_anthropic() {
         let config =
@@ -322,7 +288,6 @@ mod tests {
         assert_eq!(config.build().unwrap().kind(), ProviderKind::Anthropic);
     }
 
-    #[cfg(feature = "anthropic")]
     #[test]
     fn auth_token_selects_anthropic() {
         let config =
@@ -330,7 +295,6 @@ mod tests {
         assert_eq!(config.build().unwrap().kind(), ProviderKind::Anthropic);
     }
 
-    #[cfg(feature = "anthropic")]
     #[test]
     fn invalid_model_is_reported() {
         assert!(matches!(

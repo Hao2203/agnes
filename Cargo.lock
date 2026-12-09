@@ -25,10 +25,13 @@ name = "agnes-cli"
 version = "0.1.0"
 dependencies = [
  "agnes-agent",
+ "agnes-message",
+ "agnes-provider",
  "agnes-skill",
  "agnes-tool",
  "anyhow",
  "clap",
+ "thiserror",
  "tokio",
 ]
 
@@ -57,6 +60,7 @@ dependencies = [
  "async-trait",
  "cold-string",
  "reqwest",
+ "secrecy",
  "serde",
  "serde_json",
  "thiserror",
@@ -1189,6 +1193,15 @@ dependencies = [
  "quote",
  "serde_derive_internals",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]

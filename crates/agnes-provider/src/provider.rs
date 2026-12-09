@@ -76,6 +76,7 @@ pub struct CompletionResponse {
 
 /// The kind of backend behind a [`Provider`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProviderKind {
     /// The offline deterministic provider.
     Mock,
@@ -101,4 +102,49 @@ pub trait Provider: Send + Sync {
 
     /// The backend kind, useful for logging.
     fn kind(&self) -> ProviderKind;
+}
+
+#[async_trait]
+impl<P> Provider for Box<P>
+where
+    P: Provider + ?Sized,
+{
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        (**self).complete(request).await
+    }
+
+    fn model(&self) -> &ModelId {
+        (**self).model()
+    }
+
+    fn kind(&self) -> ProviderKind {
+        (**self).kind()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CompletionRequest, MockProvider, Provider, ProviderKind};
+
+    #[tokio::test]
+    async fn a_boxed_provider_forwards_calls() {
+        let provider: Box<dyn Provider> = Box::new(MockProvider::new());
+        assert_eq!(provider.kind(), ProviderKind::Mock);
+        assert_eq!(provider.model().as_str(), "mock");
+
+        let response = provider
+            .complete(CompletionRequest {
+                system: None,
+                messages: &[],
+                tools: &[],
+                max_tokens: 10,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.content.len(), 1);
+    }
 }

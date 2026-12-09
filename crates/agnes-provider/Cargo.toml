@@ -12,6 +12,7 @@ agnes-message = { path = "../agnes-message" }
 async-trait = { workspace = true }
 cold-string = { workspace = true }
 reqwest = { workspace = true, optional = true }
+secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

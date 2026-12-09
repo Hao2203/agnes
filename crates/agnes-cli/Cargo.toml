@@ -8,9 +8,12 @@ name = "agnes"
 path = "src/main.rs"
 
 [dependencies]
-agnes-agent = { path = "../agnes-agent", features = ["anthropic"] }
+agnes-agent = { path = "../agnes-agent" }
+agnes-message = { path = "../agnes-message" }
+agnes-provider = { path = "../agnes-provider", features = ["anthropic"] }
 agnes-skill = { path = "../agnes-skill" }
 agnes-tool = { path = "../agnes-tool" }
 anyhow = { workspace = true }
 clap = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

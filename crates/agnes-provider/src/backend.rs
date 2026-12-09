@@ -1,0 +1,70 @@
+//! A runtime-selected built-in provider backend.
+
+use async_trait::async_trait;
+
+use crate::{
+    CompletionRequest, CompletionResponse, MockProvider, ModelId, Provider, ProviderError,
+    ProviderKind,
+};
+
+#[cfg(feature = "anthropic")]
+use crate::AnthropicProvider;
+
+/// A built-in provider selected at runtime.
+///
+/// Use this when the backend comes from configuration rather than from the
+/// call site. Callers that already hold a specific provider should name its
+/// type directly instead.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ProviderBackend {
+    /// The offline deterministic provider.
+    Mock(MockProvider),
+    /// The Anthropic Messages API.
+    #[cfg(feature = "anthropic")]
+    Anthropic(AnthropicProvider),
+}
+
+#[async_trait]
+impl Provider for ProviderBackend {
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        match self {
+            Self::Mock(provider) => provider.complete(request).await,
+            #[cfg(feature = "anthropic")]
+            Self::Anthropic(provider) => provider.complete(request).await,
+        }
+    }
+
+    fn model(&self) -> &ModelId {
+        match self {
+            Self::Mock(provider) => provider.model(),
+            #[cfg(feature = "anthropic")]
+            Self::Anthropic(provider) => provider.model(),
+        }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        match self {
+            Self::Mock(provider) => provider.kind(),
+            #[cfg(feature = "anthropic")]
+            Self::Anthropic(provider) => provider.kind(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{MockProvider, Provider, ProviderKind};
+
+    use super::ProviderBackend;
+
+    #[test]
+    fn mock_backend_reports_the_mock_kind() {
+        let backend = ProviderBackend::Mock(MockProvider::new());
+        assert_eq!(backend.kind(), ProviderKind::Mock);
+        assert_eq!(backend.model().as_str(), "mock");
+    }
+}

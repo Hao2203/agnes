@@ -1,16 +1,17 @@
+use std::fmt;
 use std::time::Duration;
 
 use agnes_message::{ContentBlock, Message, Text, ToolSpec};
 use async_trait::async_trait;
 use reqwest::Client;
 use reqwest::header::{HeaderName, HeaderValue};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::config::Auth;
 use crate::{
-    CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, ProviderKind,
+    ApiKey, CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, ProviderKind,
     StopReason, Usage,
 };
 
@@ -19,8 +20,17 @@ const OAUTH_BETA: &str = "oauth-2025-04-20";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_ERROR_BODY: usize = 8_192;
 
+/// How an Anthropic request authenticates.
+#[derive(Debug)]
+enum Auth {
+    /// `x-api-key` header.
+    ApiKey(ApiKey),
+    /// `Authorization: Bearer` header, used by OAuth tokens.
+    Bearer(ApiKey),
+}
+
 /// The Anthropic Messages API backend.
-pub(crate) struct AnthropicProvider {
+pub struct AnthropicProvider {
     client: Client,
     endpoint: Url,
     model: ModelId,
@@ -28,8 +38,47 @@ pub(crate) struct AnthropicProvider {
     headers: Vec<(HeaderName, HeaderValue)>,
 }
 
+impl fmt::Debug for AnthropicProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicProvider")
+            .field("endpoint", &self.endpoint.host_str())
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AnthropicProvider {
-    pub(crate) fn new(
+    /// Builds a provider that authenticates with an `x-api-key` header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError`] when the base URL is invalid, a custom header
+    /// cannot be parsed, or the HTTP client cannot be built.
+    pub fn with_api_key(
+        base_url: &str,
+        model: ModelId,
+        key: ApiKey,
+        headers: Vec<(Text, Text)>,
+    ) -> Result<Self, ProviderError> {
+        Self::new(base_url, model, Auth::ApiKey(key), headers)
+    }
+
+    /// Builds a provider that authenticates with a bearer token.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`AnthropicProvider::with_api_key`].
+    pub fn with_bearer_token(
+        base_url: &str,
+        model: ModelId,
+        token: ApiKey,
+        headers: Vec<(Text, Text)>,
+    ) -> Result<Self, ProviderError> {
+        Self::new(base_url, model, Auth::Bearer(token), headers)
+    }
+
+    fn new(
         base_url: &str,
         model: ModelId,
         auth: Auth,
@@ -160,9 +209,9 @@ impl Provider for AnthropicProvider {
             builder = builder.header(name.clone(), value.clone());
         }
         builder = match &self.auth {
-            Auth::ApiKey(key) => builder.header("x-api-key", key.as_str()),
+            Auth::ApiKey(key) => builder.header("x-api-key", key.expose_secret()),
             Auth::Bearer(token) => builder
-                .header("authorization", format!("Bearer {}", token.as_str()))
+                .header("authorization", format!("Bearer {}", token.expose_secret()))
                 .header("anthropic-beta", OAUTH_BETA),
         };
 
@@ -184,8 +233,7 @@ impl Provider for AnthropicProvider {
         let stop_reason = wire
             .stop_reason
             .as_deref()
-            .map(StopReason::from_wire)
-            .unwrap_or(StopReason::EndTurn);
+            .map_or(StopReason::EndTurn, StopReason::from_wire);
         Ok(CompletionResponse {
             content: wire.content,
             stop_reason,
@@ -224,9 +272,12 @@ fn truncate(value: &str, max: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use agnes_message::Text;
     use serde_json::json;
 
-    use super::output_config;
+    use crate::{ApiKey, ModelId, Provider, ProviderError, ProviderKind};
+
+    use super::{AnthropicProvider, output_config};
 
     #[test]
     fn maps_a_schema_to_output_config() {
@@ -243,5 +294,72 @@ mod tests {
             json!({"format": {"type": "json_schema", "schema": schema}})
         );
         assert!(output_config(None).is_none());
+    }
+
+    fn model() -> ModelId {
+        ModelId::try_from("claude-opus-5-5").unwrap()
+    }
+
+    fn key() -> ApiKey {
+        ApiKey::try_from("sk-test").unwrap()
+    }
+
+    #[test]
+    fn builds_an_api_key_provider() {
+        let provider = AnthropicProvider::with_api_key(
+            "https://api.anthropic.com",
+            model(),
+            key(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(provider.kind(), ProviderKind::Anthropic);
+        assert_eq!(provider.model().as_str(), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn builds_a_bearer_provider() {
+        let provider = AnthropicProvider::with_bearer_token(
+            "https://api.anthropic.com",
+            model(),
+            key(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(provider.kind(), ProviderKind::Anthropic);
+    }
+
+    #[test]
+    fn rejects_a_non_http_base_url() {
+        let error =
+            AnthropicProvider::with_api_key("file:///etc/passwd", model(), key(), Vec::new())
+                .unwrap_err();
+        assert!(matches!(error, ProviderError::InvalidBaseUrl { .. }));
+    }
+
+    #[test]
+    fn rejects_an_invalid_header() {
+        let error = AnthropicProvider::with_api_key(
+            "https://api.anthropic.com",
+            model(),
+            key(),
+            vec![(Text::from("bad header"), Text::from("value"))],
+        )
+        .unwrap_err();
+        assert!(matches!(error, ProviderError::InvalidHeader { .. }));
+    }
+
+    #[test]
+    fn debug_never_prints_credentials() {
+        let provider = AnthropicProvider::with_api_key(
+            "https://api.anthropic.com",
+            model(),
+            ApiKey::try_from("sk-secret").unwrap(),
+            vec![(Text::from("x-extra"), Text::from("header-secret"))],
+        )
+        .unwrap();
+        let debug = format!("{provider:?}");
+        assert!(!debug.contains("sk-secret"));
+        assert!(!debug.contains("header-secret"));
     }
 }

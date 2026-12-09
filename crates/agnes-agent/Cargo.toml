@@ -3,10 +3,6 @@ name = "agnes-agent"
 version = "0.1.0"
 edition = "2024"
 
-[features]
-default = []
-anthropic = ["agnes-provider/anthropic"]
-
 [dependencies]
 agnes-history = { path = "../agnes-history" }
 agnes-message = { path = "../agnes-message" }

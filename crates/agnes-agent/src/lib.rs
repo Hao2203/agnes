@@ -18,17 +18,13 @@ use thiserror::Error;
 /// Token budget used when [`AgentBuilder::max_output`] is not called.
 pub const DEFAULT_MAX_OUTPUT: u32 = 1_024;
 
-enum ProviderChoice {
-    Config(ProviderConfig),
-    Instance(Box<dyn Provider>),
-}
-
 /// Configures and builds an [`Agent`].
 ///
-/// Defaults: the offline mock provider, no tools, empty history, a 1024-token
-/// output budget, and no system prompt.
-pub struct AgentBuilder {
-    provider: ProviderChoice,
+/// A provider is required; there is no default backend. The remaining
+/// defaults: no tools, empty history, a 1024-token output budget, and no
+/// system prompt.
+pub struct AgentBuilder<P> {
+    provider: P,
     tools: Vec<Arc<dyn Tool>>,
     history: History,
     max_output: u32,
@@ -36,33 +32,22 @@ pub struct AgentBuilder {
     skills: SkillSet,
 }
 
-impl Default for AgentBuilder {
-    fn default() -> Self {
+impl<P: Provider> AgentBuilder<P> {
+    /// Creates a builder around an already constructed provider.
+    ///
+    /// The provider may be a concrete type, an erased `Box<dyn Provider>`, or
+    /// `ProviderBackend` from `agnes-provider` when the backend is chosen at
+    /// runtime.
+    #[must_use]
+    pub fn new(provider: P) -> Self {
         Self {
-            provider: ProviderChoice::Config(ProviderConfig::default()),
+            provider,
             tools: Vec::new(),
             history: History::default(),
             max_output: DEFAULT_MAX_OUTPUT,
             system_prompt: None,
             skills: SkillSet::default(),
         }
-    }
-}
-
-impl AgentBuilder {
-    /// Selects the provider backend.
-    #[must_use]
-    pub fn with_provider(mut self, provider: ProviderConfig) -> Self {
-        self.provider = ProviderChoice::Config(provider);
-        self
-    }
-
-    /// Uses an already constructed provider, such as a scripted
-    /// [`MockProvider`].
-    #[must_use]
-    pub fn with_provider_instance(mut self, provider: impl Provider + 'static) -> Self {
-        self.provider = ProviderChoice::Instance(Box::new(provider));
-        self
     }
 
     /// Adds tools the model may call, in the given order.
@@ -115,23 +100,18 @@ impl AgentBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`BuildError`] when the output budget is zero, the provider
-    /// cannot be constructed, a tool name is invalid or duplicated, or the
-    /// composed system prompt is too long.
-    pub fn build(mut self) -> Result<Agent, BuildError> {
+    /// Returns [`BuildError`] when the output budget is zero, a tool name is
+    /// invalid or duplicated, or the composed system prompt is too long.
+    pub fn build(mut self) -> Result<Agent<P>, BuildError> {
         let max_tokens = NonZeroU32::new(self.max_output).ok_or(BuildError::InvalidMaxOutput)?;
         let system_prompt = composed_system_prompt(self.system_prompt.as_ref(), &self.skills)?;
-        let provider = match self.provider {
-            ProviderChoice::Config(config) => config.build()?,
-            ProviderChoice::Instance(provider) => provider,
-        };
         if !self.skills.is_empty() {
             self.tools
                 .push(Arc::new(skill_tool::SkillTool::new(self.skills.clone())) as Arc<dyn Tool>);
         }
         let tools = ToolRegistry::from_shared(self.tools)?;
         Ok(Agent {
-            provider,
+            provider: self.provider,
             tools,
             engine: TurnEngine::new(max_tokens),
             history: self.history,
@@ -162,8 +142,8 @@ fn composed_system_prompt(
 }
 
 /// A configured agent that remembers its conversation across turns.
-pub struct Agent {
-    provider: Box<dyn Provider>,
+pub struct Agent<P> {
+    provider: P,
     tools: ToolRegistry,
     engine: TurnEngine,
     history: History,
@@ -171,7 +151,7 @@ pub struct Agent {
     skills: SkillSet,
 }
 
-impl Agent {
+impl<P: Provider> Agent<P> {
     /// Runs one user turn, including any tool calls the model requests.
     ///
     /// Every message produced during the turn is appended to the agent's
@@ -184,7 +164,7 @@ impl Agent {
     pub async fn run_turn(&mut self, prompt: Prompt) -> Result<TurnResult, TurnError> {
         self.engine
             .run(
-                self.provider.as_ref(),
+                &self.provider,
                 &self.tools,
                 &mut self.history,
                 self.system_prompt.as_ref(),
@@ -255,7 +235,7 @@ impl Agent {
     ) -> Result<TurnResult, TurnError> {
         self.engine
             .run_with_schema(
-                self.provider.as_ref(),
+                &self.provider,
                 &self.tools,
                 &mut self.history,
                 self.system_prompt.as_ref(),
@@ -285,8 +265,8 @@ impl Agent {
 
     /// The active provider backend.
     #[must_use]
-    pub fn provider(&self) -> &dyn Provider {
-        self.provider.as_ref()
+    pub fn provider(&self) -> &P {
+        &self.provider
     }
 }
 
@@ -312,9 +292,6 @@ pub enum BuildError {
     /// The output token budget must be positive.
     #[error("max_output must be greater than zero")]
     InvalidMaxOutput,
-    /// The provider could not be constructed.
-    #[error(transparent)]
-    Provider(#[from] ProviderError),
     /// A tool name was invalid or duplicated.
     #[error(transparent)]
     Tools(#[from] RegistryError),
@@ -346,8 +323,8 @@ pub enum AgentError {
 pub use agnes_history::History;
 pub use agnes_message::{ContentBlock, Message, Prompt, PromptError, Role, Text, ToolId, ToolName};
 pub use agnes_provider::{
-    CompletionRequest, CompletionResponse, MockProvider, ModelId, Provider, ProviderConfig,
-    ProviderConfigError, ProviderError, ProviderKind, StopReason, Usage,
+    CompletionRequest, CompletionResponse, MockProvider, ModelId, Provider, ProviderError,
+    ProviderKind, StopReason, Usage,
 };
 pub use agnes_skill::SkillSet;
 pub use agnes_tool::{Read, RegistryError, Tool, ToolError, ToolRegistry};
@@ -451,9 +428,8 @@ mod tests {
         }
     }
 
-    fn structured_agent(provider: MockProvider) -> super::Agent {
-        AgentBuilder::default()
-            .with_provider_instance(provider)
+    fn structured_agent(provider: MockProvider) -> super::Agent<MockProvider> {
+        AgentBuilder::new(provider)
             .max_output(200)
             .build()
             .expect("the test agent builds")
@@ -462,14 +438,14 @@ mod tests {
     #[test]
     fn rejects_a_zero_output_budget() {
         assert!(matches!(
-            AgentBuilder::default().max_output(0).build(),
+            AgentBuilder::new(MockProvider::new()).max_output(0).build(),
             Err(BuildError::InvalidMaxOutput)
         ));
     }
 
     #[tokio::test]
     async fn mock_agent_echoes_and_remembers_the_conversation() {
-        let mut agent = AgentBuilder::default()
+        let mut agent = AgentBuilder::new(MockProvider::new())
             .max_output(100)
             .with_system_prompt(Prompt::try_from("be helpful").unwrap())
             .build()
@@ -483,6 +459,19 @@ mod tests {
         assert_eq!(result.final_text.as_str(), "你好");
         assert!(result.tool_calls.is_empty());
         assert_eq!(agent.history().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn accepts_a_boxed_provider() {
+        let provider: Box<dyn Provider> = Box::new(MockProvider::new());
+        let mut agent = AgentBuilder::new(provider).build().unwrap();
+
+        let result = agent
+            .run_turn(Prompt::try_from("你好").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(result.final_text.as_str(), "你好");
     }
 
     #[tokio::test]
@@ -589,8 +578,7 @@ mod tests {
     #[tokio::test]
     async fn appends_the_skill_catalog_to_the_system_prompt() {
         let recording = Recording::default();
-        let mut agent = AgentBuilder::default()
-            .with_provider_instance(recording.provider())
+        let mut agent = AgentBuilder::new(recording.provider())
             .with_system_prompt(Prompt::try_from("base prompt").unwrap())
             .with_skills(demo_skills())
             .build()
@@ -622,8 +610,7 @@ mod tests {
     #[tokio::test]
     async fn leaves_the_prompt_and_tools_alone_without_skills() {
         let recording = Recording::default();
-        let mut agent = AgentBuilder::default()
-            .with_provider_instance(recording.provider())
+        let mut agent = AgentBuilder::new(recording.provider())
             .with_system_prompt(Prompt::try_from("base prompt").unwrap())
             .build()
             .unwrap();
@@ -648,8 +635,7 @@ mod tests {
     #[tokio::test]
     async fn uses_the_catalog_as_the_whole_prompt_without_a_user_prompt() {
         let recording = Recording::default();
-        let mut agent = AgentBuilder::default()
-            .with_provider_instance(recording.provider())
+        let mut agent = AgentBuilder::new(recording.provider())
             .with_skills(demo_skills())
             .build()
             .unwrap();
@@ -668,7 +654,7 @@ mod tests {
     #[test]
     fn rejects_a_composed_prompt_that_is_too_long() {
         let prompt = Prompt::try_from("x".repeat(Prompt::MAX_LEN)).unwrap();
-        let error = match AgentBuilder::default()
+        let error = match AgentBuilder::new(MockProvider::new())
             .with_system_prompt(prompt)
             .with_skills(demo_skills())
             .build()
@@ -696,8 +682,7 @@ mod tests {
             },
             text_response("done", StopReason::EndTurn),
         ]);
-        let mut agent = AgentBuilder::default()
-            .with_provider_instance(provider)
+        let mut agent = AgentBuilder::new(provider)
             .with_skills(demo_skills())
             .build()
             .unwrap();

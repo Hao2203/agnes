@@ -114,14 +114,17 @@ impl TurnEngine {
     /// Returns [`TurnError::Provider`] when the backend fails and
     /// [`TurnError::TooManyIterations`] when the model keeps calling tools
     /// without producing a final answer.
-    pub async fn run(
+    pub async fn run<P>(
         &self,
-        provider: &dyn Provider,
+        provider: &P,
         tools: &ToolRegistry,
         history: &mut History,
         system: Option<&Prompt>,
         prompt: &Prompt,
-    ) -> Result<TurnResult, TurnError> {
+    ) -> Result<TurnResult, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
         self.run_with_schema(provider, tools, history, system, prompt, None)
             .await
     }
@@ -135,15 +138,18 @@ impl TurnEngine {
     /// # Errors
     ///
     /// Same as [`TurnEngine::run`].
-    pub async fn run_with_schema(
+    pub async fn run_with_schema<P>(
         &self,
-        provider: &dyn Provider,
+        provider: &P,
         tools: &ToolRegistry,
         history: &mut History,
         system: Option<&Prompt>,
         prompt: &Prompt,
         output_schema: Option<&Value>,
-    ) -> Result<TurnResult, TurnError> {
+    ) -> Result<TurnResult, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
         history.push_user_text(prompt.clone().into());
 
         let mut records = Vec::new();

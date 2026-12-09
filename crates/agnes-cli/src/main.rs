@@ -1,10 +1,13 @@
+mod provider;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use agnes_agent::{AgentBuilder, History, Prompt, ProviderConfig};
+use agnes_agent::{AgentBuilder, History, Prompt};
 use agnes_skill::SkillSet;
 use agnes_tool as tools;
 use clap::Parser;
+use provider::ProviderConfig;
 
 /// Command-line options for the Agnes agent.
 #[derive(Debug, Parser)]
@@ -22,8 +25,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let skills = resolve_skills(cli.skills)?;
 
-    let mut agent = AgentBuilder::default()
-        .with_provider(ProviderConfig::from_env()?)
+    let provider = ProviderConfig::from_env()?.build()?;
+    let mut agent = AgentBuilder::new(provider)
         .with_tools([tools::Read])
         .with_skills(skills)
         .with_history(History::default())
