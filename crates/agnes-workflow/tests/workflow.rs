@@ -403,6 +403,27 @@ async fn a_factory_can_route_calls_to_models() {
 }
 
 #[tokio::test]
+async fn cancelling_an_in_flight_call_drops_it() {
+    let provider = Arc::new(GateProvider::new());
+    let context = workflow(provider.clone(), WorkflowLimits::default());
+
+    let agent = context.agent(prompt("first"), AgentOpts::new());
+    let cancel = async {
+        provider.started.notified().await;
+        context.cancel();
+    };
+
+    let (result, ()) = tokio::join!(agent, cancel);
+    assert!(matches!(result, Err(AgentCallError::Cancelled)));
+
+    let stats = context.stats();
+    assert_eq!(stats.agents_started, 1);
+    assert_eq!(stats.agents_completed, 0);
+    assert_eq!(stats.agents_failed, 0);
+    assert_eq!(stats.agents_cancelled, 1);
+}
+
+#[tokio::test]
 async fn cancellation_rejects_new_calls() {
     let context = echo_context(WorkflowLimits::default());
     context.cancel();
@@ -443,6 +464,32 @@ async fn the_agent_budget_rejects_later_calls() {
     let stats = context.stats();
     assert_eq!(stats.agents_started, 1);
     assert_eq!(stats.agents_rejected, 1);
+}
+
+#[tokio::test]
+async fn the_token_budget_stops_new_calls() {
+    let context = echo_context(WorkflowLimits {
+        max_total_tokens: Some(5),
+        ..WorkflowLimits::default()
+    });
+    context
+        .agent(prompt("one"), AgentOpts::new())
+        .await
+        .expect("the first call fits the budget");
+    assert_eq!(context.stats().total_tokens(), 5);
+
+    let error = context
+        .agent(prompt("two"), AgentOpts::new())
+        .await
+        .expect_err("the budget is exhausted");
+    match error {
+        AgentCallError::Workflow(WorkflowError::TokenBudgetExceeded { limit, used }) => {
+            assert_eq!(limit, 5);
+            assert_eq!(used, 5);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(context.stats().agents_rejected, 1);
 }
 
 #[tokio::test]
@@ -500,7 +547,7 @@ async fn the_semaphore_bounds_in_flight_agents() {
 }
 
 #[tokio::test]
-async fn cancelling_while_queued_rejects_the_waiting_call() {
+async fn cancelling_stops_queued_and_running_calls() {
     let provider = Arc::new(GateProvider::new());
     let context = workflow(
         provider.clone(),
@@ -520,13 +567,13 @@ async fn cancelling_while_queued_rejects_the_waiting_call() {
     };
 
     let (first, second, ()) = tokio::join!(first, second, cancel);
-    assert_eq!(first.expect("the running call finishes"), "first");
+    assert!(matches!(first, Err(AgentCallError::Cancelled)));
     assert!(matches!(second, Err(AgentCallError::Cancelled)));
 
     let stats = context.stats();
     assert_eq!(stats.agents_started, 1);
-    assert_eq!(stats.agents_completed, 1);
-    assert_eq!(stats.agents_cancelled, 1);
+    assert_eq!(stats.agents_completed, 0);
+    assert_eq!(stats.agents_cancelled, 2);
 }
 
 #[tokio::test]

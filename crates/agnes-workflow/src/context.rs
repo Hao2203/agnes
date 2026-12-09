@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use agnes_agent::{AgentSpec, Prompt};
 use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
+use futures_util::FutureExt;
 use futures_util::stream::{self, StreamExt};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -77,15 +78,24 @@ pub struct RunStats {
     pub agents_completed: u64,
     /// Calls that started and then failed.
     pub agents_failed: u64,
-    /// Calls rejected because the run was cancelled.
+    /// Calls that ended without a result because the run was cancelled,
+    /// whether they were waiting for a slot or already running.
     pub agents_cancelled: u64,
     /// Calls rejected because the agent budget was exhausted.
     pub agents_rejected: u64,
     /// Usage reported by successful provider round trips.
     ///
-    /// Calls that failed mid-turn report no usage, so this is a lower bound on
-    /// the tokens the backend actually processed.
+    /// Calls that failed or were cancelled mid-turn report no usage, so this
+    /// is a lower bound on the tokens the backend actually processed.
     pub usage: Usage,
+}
+
+impl RunStats {
+    /// Total tokens (input plus output) reported by completed calls.
+    #[must_use]
+    pub fn total_tokens(&self) -> u64 {
+        u64::from(self.usage.input_tokens) + u64::from(self.usage.output_tokens)
+    }
 }
 
 /// A shared workflow run.
@@ -179,8 +189,10 @@ impl WorkflowContext {
     /// Marks the run as cancelled.
     ///
     /// Calls waiting for a concurrency slot fail with
-    /// [`AgentCallError::Cancelled`], and later calls are rejected. Calls that
-    /// are already talking to the provider run to completion.
+    /// [`AgentCallError::Cancelled`], later calls are rejected, and in-flight
+    /// turns are dropped along with their pending provider requests. A tool
+    /// that is already running is interrupted and may leave partial side
+    /// effects.
     pub fn cancel(&self) {
         self.inner.cancelled.send_replace(true);
     }
@@ -217,17 +229,17 @@ impl WorkflowContext {
     /// # Errors
     ///
     /// Returns [`AgentCallError::Cancelled`] when the run is cancelled before
-    /// the call starts, [`AgentCallError::Workflow`] when a run-wide limit
+    /// or during the call, [`AgentCallError::Workflow`] when a run-wide limit
     /// rejects the call, and [`AgentCallError::Turn`] when the provider or the
     /// tool loop fails.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
         let (started, spec, provider) = self.begin(opts).await?;
-        let outcome = spec
-            .run_once(provider.as_ref(), prompt)
-            .await
-            .map(|run| (run.result.final_text.as_str().to_owned(), run.result.usage))
-            .map_err(AgentCallError::from);
-        self.settle(&started, outcome)
+        let turn = spec.run_once(provider.as_ref(), prompt).map(|result| {
+            result
+                .map(|run| (run.result.final_text.as_str().to_owned(), run.result.usage))
+                .map_err(AgentCallError::from)
+        });
+        self.run_turn(&started, turn).await
     }
 
     /// Runs one structured agent against a fresh history.
@@ -245,12 +257,14 @@ impl WorkflowContext {
         T: DeserializeOwned + JsonSchema,
     {
         let (started, spec, provider) = self.begin(opts).await?;
-        let outcome = spec
+        let turn = spec
             .run_once_as::<T, _>(provider.as_ref(), prompt)
-            .await
-            .map(|run| (run.value, run.result.usage))
-            .map_err(AgentCallError::from);
-        self.settle(&started, outcome)
+            .map(|result| {
+                result
+                    .map(|run| (run.value, run.result.usage))
+                    .map_err(AgentCallError::from)
+            });
+        self.run_turn(&started, turn).await
     }
 
     /// Fans `items` out through `run`, returning results in input order.
@@ -341,6 +355,19 @@ impl WorkflowContext {
         Ok((started, spec, provider))
     }
 
+    async fn run_turn<T>(
+        &self,
+        started: &Started,
+        turn: impl Future<Output = Result<(T, Usage), AgentCallError>>,
+    ) -> Result<T, AgentCallError> {
+        let outcome = tokio::select! {
+            biased;
+            () = self.cancelled() => Err(AgentCallError::Cancelled),
+            result = turn => result,
+        };
+        self.settle(started, outcome)
+    }
+
     fn settle<T>(
         &self,
         started: &Started,
@@ -352,12 +379,12 @@ impl WorkflowContext {
                 Ok(value)
             }
             Err(error) => {
-                self.finish(
-                    started,
-                    AgentStatus::Failed,
-                    Usage::default(),
-                    Some(error.to_string()),
-                );
+                let status = if matches!(&error, AgentCallError::Cancelled) {
+                    AgentStatus::Cancelled
+                } else {
+                    AgentStatus::Failed
+                };
+                self.finish(started, status, Usage::default(), Some(error.to_string()));
                 Err(error)
             }
         }
@@ -367,6 +394,13 @@ impl WorkflowContext {
         if self.is_cancelled() {
             self.stats_mut().agents_cancelled += 1;
             return Err(AgentCallError::Cancelled);
+        }
+        if let Some(limit) = self.inner.limits.max_total_tokens {
+            let used = self.stats().total_tokens();
+            if used >= limit {
+                self.stats_mut().agents_rejected += 1;
+                return Err(WorkflowError::TokenBudgetExceeded { limit, used }.into());
+            }
         }
         let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(limit) = self.inner.limits.max_agents {

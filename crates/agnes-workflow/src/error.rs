@@ -24,6 +24,14 @@ pub enum WorkflowError {
     /// The requested pipeline concurrency was zero.
     #[error("pipeline concurrency must be at least 1")]
     InvalidConcurrency,
+    /// The run-wide token budget is exhausted.
+    #[error("workflow token budget of {limit} is exhausted ({used} used)")]
+    TokenBudgetExceeded {
+        /// The configured total-token limit.
+        limit: u64,
+        /// Tokens accounted for when the call was rejected.
+        used: u64,
+    },
 }
 
 /// The failure of one agent call.
@@ -33,8 +41,8 @@ pub enum WorkflowError {
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum AgentCallError {
-    /// The run was cancelled before the agent could start.
-    #[error("workflow run was cancelled before the agent started")]
+    /// The run was cancelled before or during the call.
+    #[error("workflow run was cancelled")]
     Cancelled,
     /// The provider or the tool loop failed.
     #[error(transparent)]
