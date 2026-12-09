@@ -33,15 +33,21 @@ pub struct WorkflowLimits {
     ///
     /// Only transient failures are retried: transport errors, HTTP 429, HTTP
     /// 5xx, and timeouts. A value of zero is treated as one.
+    ///
+    /// A retry reruns the whole turn from a fresh history, so tool calls that
+    /// already ran can run again and repeat their side effects. The call keeps
+    /// its concurrency slot during the backoff.
     pub max_attempts: u32,
     /// Base delay for exponential retry backoff.
     ///
-    /// Attempt `n` waits `retry_base_delay * 2^(n-1)`, capped at five seconds.
+    /// Attempt `n` waits `retry_base_delay * 2^(n-1)`, capped at five seconds,
+    /// reduced by up to 20% of jitter that varies per call.
     pub retry_base_delay: Duration,
     /// Maximum wall-clock time for one attempt, if any.
     ///
     /// A timed-out attempt is dropped and can be retried. This bounds a stuck
-    /// turn; it is not a progress-based stall detector.
+    /// turn; it is not a progress-based stall detector. Zero is not
+    /// special-cased: every attempt then times out immediately.
     pub agent_timeout: Option<Duration>,
 }
 

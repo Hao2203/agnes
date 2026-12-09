@@ -544,6 +544,8 @@ pub struct WorkflowLimits {
 }
 ```
 
+> 注：以上数值是长期设计目标，不是 M1 的默认值。M1 当前实现为并发 4、无 run 级 agent/token 上限、`max_attempts` 3、`agent_timeout` 为 `None`，详见本节末尾的 M1 状态说明。
+
 - `pipeline` 用 `futures::stream::iter(items).map(...).buffered(limit)`：**保持顺序**且有界并发，不要求 `tokio::spawn`。
 - 同时用一个全局 `Arc<Semaphore>`（`max_concurrent_agents`）兜住 `tokio::join!` 或多阶段并行的情况。
 - 超过 `max_items_per_fanout` 在启动前报错，而不是静默截断。
@@ -883,7 +885,7 @@ M1 的关键验收：**中间结果不进入父上下文，只返回最终报告
 - **M0 已完成**：`TurnResult.usage`、`impl Provider for Arc<P>`、`History` 为唯一日志且 `Context` 是其视图、`AgentSpec` + 不借用历史的 `run_once`/`run_once_as`。
 - **M1 已完成基础部分**：新 crate `agnes-workflow` 提供 `WorkflowContext`、`agent`/`agent_as`、有序 `pipeline`、全局并发信号量、run 级 agent 预算、pipeline 输入上限、`WorkflowEvent` 广播、`RunStats`。
 - **M1 取消与预算**：`cancel()` 同时拒绝新调用、取消排队中的调用，并 drop 尚未完成的 turn（连带丢弃 provider 请求；工具副作用可能只完成一部分）；同一轮已经返回结果的 turn 会保留。`max_total_tokens` 在调用准入和拿到并发槽位后各检查一次，超限返回 `TokenBudgetExceeded`；在途调用仍可能把总量推过上限，失败/取消调用的 usage 不计入。
-- **M1 重试与超时**：`max_attempts`（默认 3）只重试 transport、HTTP 429、HTTP 5xx 与 timeout；指数退避由 `retry_base_delay` 控制（上限 5s）；`agent_timeout` 限制单次尝试的墙钟时间，超时返回 `AgentCallError::Timeout`。新增 `WorkflowEvent::AgentRetried` 与 `RunStats::retries`。超时是挂起上界，不是基于流式进度的停滞检测。
+- **M1 重试与超时**：`max_attempts`（默认 3）只重试 transport、HTTP 429、HTTP 5xx 与 timeout；指数退避由 `retry_base_delay` 控制（上限 5s，另加按调用变化的抖动）且退避期间可被取消；`agent_timeout` 限制单次尝试的墙钟时间，超时返回 `AgentCallError::Timeout`。新增 `WorkflowEvent::AgentRetried` 与 `RunStats::retries`（只在退避完成后计数）。重试会从空历史重跑整个 turn，已执行工具的副作用可能重复。超时是挂起上界，不是基于流式进度的停滞检测。
 - **M1 尚未完成**：基于流式进度的停滞检测；之后进入 M2。
 - **M2 部分完成**：`AgentSpec` 可按调用派生 system prompt；`ProviderFactory` 已接入 `AgentOpts::with_model`，但除 mock 外的具体后端工厂尚未实现；`AgentProfile`、工具裁剪、结构化重试次数配置未做。
 

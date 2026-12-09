@@ -232,8 +232,14 @@ impl WorkflowContext {
     ///
     /// Returns [`AgentCallError::Cancelled`] when the run is cancelled before
     /// or during the call, [`AgentCallError::Workflow`] when a run-wide limit
-    /// rejects the call, and [`AgentCallError::Turn`] when the provider or the
-    /// tool loop fails.
+    /// rejects the call, [`AgentCallError::Config`] when a per-call system
+    /// prompt is invalid, [`AgentCallError::Timeout`] when every attempt
+    /// exceeded [`WorkflowLimits::agent_timeout`], and
+    /// [`AgentCallError::Turn`] when the provider or the tool loop fails.
+    ///
+    /// Transient failures are retried up to [`WorkflowLimits::max_attempts`];
+    /// the returned error is the last attempt's failure. A retry reruns the
+    /// whole turn from a fresh history, so tools may run more than once.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
         let (started, spec, provider) = self.begin(opts).await?;
         let turn = || {
@@ -377,9 +383,8 @@ impl WorkflowContext {
         Fut: Future<Output = Result<(T, Usage), AgentCallError>>,
     {
         let max_attempts = self.inner.limits.max_attempts.max(1);
-        let mut attempt = 0;
+        let mut attempt = 1;
         loop {
-            attempt += 1;
             let outcome = tokio::select! {
                 biased;
                 result = self.with_timeout(make_turn()) => result,
@@ -388,11 +393,15 @@ impl WorkflowContext {
             match outcome {
                 Ok(value) => return self.settle(started, Ok(value)),
                 Err(error) if attempt < max_attempts && is_retryable(&error) => {
-                    let delay = self.retry_delay(attempt);
+                    let delay = self.retry_delay(started.seq, attempt);
                     self.record_retry(started, attempt, delay, &error);
                     if self.sleep(delay).await.is_err() {
                         return self.settle(started, Err(AgentCallError::Cancelled));
                     }
+                    // Counted only once the backoff completes, so a retry
+                    // interrupted by cancellation is not reported as run.
+                    self.stats_mut().retries += 1;
+                    attempt += 1;
                 }
                 Err(error) => return self.settle(started, Err(error)),
             }
@@ -421,14 +430,23 @@ impl WorkflowContext {
         }
     }
 
-    fn retry_delay(&self, attempt: u32) -> Duration {
+    fn retry_delay(&self, seq: u64, attempt: u32) -> Duration {
         const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
         let factor = 1_u32 << attempt.saturating_sub(1).min(16);
-        self.inner
+        let base = self
+            .inner
             .limits
             .retry_base_delay
             .saturating_mul(factor)
-            .min(MAX_RETRY_DELAY)
+            .min(MAX_RETRY_DELAY);
+        if base.is_zero() {
+            return base;
+        }
+        // Spread concurrent calls so a throttled fan-out does not retry in
+        // lockstep. Derived from the run-wide sequence number, so it needs no
+        // RNG and stays deterministic for tests.
+        let jitter = 0.8 + f64::from((seq % 21) as u32) / 100.0;
+        base.mul_f64(jitter)
     }
 
     fn record_retry(
@@ -438,7 +456,6 @@ impl WorkflowContext {
         delay: Duration,
         error: &AgentCallError,
     ) {
-        self.stats_mut().retries += 1;
         let _ = self.inner.events.send(WorkflowEvent::AgentRetried {
             seq: started.seq,
             label: started.label.clone(),

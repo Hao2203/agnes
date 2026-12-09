@@ -219,14 +219,20 @@ struct FlakyProvider {
     model: ModelId,
     remaining_failures: AtomicUsize,
     calls: AtomicUsize,
+    success_text: Option<String>,
 }
 
 impl FlakyProvider {
     fn new(failures: usize) -> Self {
+        Self::returning(failures, None)
+    }
+
+    fn returning(failures: usize, success_text: Option<&str>) -> Self {
         Self {
             model: ModelId::try_from("flaky").expect("the test model id is valid"),
             remaining_failures: AtomicUsize::new(failures),
             calls: AtomicUsize::new(0),
+            success_text: success_text.map(str::to_owned),
         }
     }
 
@@ -247,6 +253,49 @@ impl Provider for FlakyProvider {
             return Err(ProviderError::Transport {
                 message: Text::from("flaky"),
             });
+        }
+        let value = self
+            .success_text
+            .clone()
+            .unwrap_or_else(|| prompt_text(&request));
+        Ok(text_response(value, Usage::default()))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+struct SlowOnceProvider {
+    model: ModelId,
+    calls: AtomicUsize,
+}
+
+impl SlowOnceProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("slow-once").expect("the test model id is valid"),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Provider for SlowOnceProvider {
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok(text_response(prompt_text(&request), Usage::default()))
     }
@@ -572,6 +621,82 @@ async fn each_attempt_has_a_timeout() {
         other => panic!("unexpected error: {other:?}"),
     }
     assert_eq!(context.stats().agents_failed, 1);
+}
+
+#[tokio::test]
+async fn a_timed_out_attempt_is_retried() {
+    let provider = Arc::new(SlowOnceProvider::new());
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default()
+            .with_max_attempts(2)
+            .with_retry_base_delay(Duration::from_millis(1))
+            .with_agent_timeout(Duration::from_millis(1)),
+    );
+
+    let value = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect("the second attempt should finish in time");
+    assert_eq!(value, "hi");
+    assert_eq!(provider.calls(), 2);
+
+    let stats = context.stats();
+    assert_eq!(stats.retries, 1);
+    assert_eq!(stats.agents_completed, 1);
+    assert_eq!(stats.agents_failed, 0);
+}
+
+#[tokio::test]
+async fn agent_as_retries_transient_failures() {
+    let provider = Arc::new(FlakyProvider::returning(1, Some(r#"{"city":"Paris"}"#)));
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default().with_retry_base_delay(Duration::from_millis(1)),
+    );
+
+    let weather: Weather = context
+        .agent_as(prompt("weather"), AgentOpts::new())
+        .await
+        .expect("the retry should produce valid output");
+    assert_eq!(
+        weather,
+        Weather {
+            city: "Paris".to_owned(),
+        }
+    );
+    assert_eq!(provider.calls(), 2);
+    assert_eq!(context.stats().retries, 1);
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_retry_backoff() {
+    let provider = Arc::new(FlakyProvider::new(1));
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default().with_retry_base_delay(Duration::from_secs(60)),
+    );
+    let mut events = context.subscribe();
+    let call = {
+        let context = context.clone();
+        tokio::spawn(async move { context.agent(prompt("hi"), AgentOpts::new()).await })
+    };
+
+    loop {
+        match events.recv().await {
+            Ok(WorkflowEvent::AgentRetried { .. }) => break,
+            Ok(_) => {}
+            Err(error) => panic!("event channel failed: {error}"),
+        }
+    }
+    context.cancel();
+
+    let result = call.await.expect("the call task should not panic");
+    assert!(matches!(result, Err(AgentCallError::Cancelled)));
+    assert_eq!(provider.calls(), 1);
+    let stats = context.stats();
+    assert_eq!(stats.retries, 0);
+    assert_eq!(stats.agents_cancelled, 1);
 }
 
 #[tokio::test]

@@ -29,7 +29,8 @@ pub enum WorkflowEvent {
         /// Phase names from outermost to innermost.
         phase: Vec<String>,
     },
-    /// An attempt failed with a retryable error and will run again.
+    /// An attempt failed with a retryable error and another attempt is
+    /// scheduled after the reported backoff.
     AgentRetried {
         /// Run-wide sequence number matching [`Self::AgentStarted`].
         seq: u64,
@@ -57,7 +58,8 @@ pub enum WorkflowEvent {
         /// Token usage of a completed call; zero when the call failed or was
         /// cancelled.
         usage: Usage,
-        /// Wall-clock time spent inside the agent, excluding queueing.
+        /// Wall-clock time from the first attempt through the last, including
+        /// retry backoff but excluding queueing.
         duration_ms: u64,
         /// Rendered error when `status` is not [`AgentStatus::Completed`].
         error: Option<String>,
