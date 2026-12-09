@@ -5,6 +5,7 @@
 //! answer to a JSON Schema generated from a Rust type.
 
 mod schema;
+mod skill_tool;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -32,6 +33,7 @@ pub struct AgentBuilder {
     history: History,
     max_output: u32,
     system_prompt: Option<Prompt>,
+    skills: SkillSet,
 }
 
 impl Default for AgentBuilder {
@@ -42,6 +44,7 @@ impl Default for AgentBuilder {
             history: History::default(),
             max_output: DEFAULT_MAX_OUTPUT,
             system_prompt: None,
+            skills: SkillSet::default(),
         }
     }
 }
@@ -98,27 +101,64 @@ impl AgentBuilder {
         self
     }
 
+    /// Provides skills the model can load on demand.
+    ///
+    /// When the set is non-empty, the system prompt gains a catalog and a
+    /// `Skill` tool is registered. Skills are frozen when the agent is built.
+    #[must_use]
+    pub fn with_skills(mut self, skills: SkillSet) -> Self {
+        self.skills = skills;
+        self
+    }
+
     /// Validates the configuration and builds the agent.
     ///
     /// # Errors
     ///
     /// Returns [`BuildError`] when the output budget is zero, the provider
-    /// cannot be constructed, or a tool name is invalid or duplicated.
-    pub fn build(self) -> Result<Agent, BuildError> {
+    /// cannot be constructed, a tool name is invalid or duplicated, or the
+    /// composed system prompt is too long.
+    pub fn build(mut self) -> Result<Agent, BuildError> {
         let max_tokens = NonZeroU32::new(self.max_output).ok_or(BuildError::InvalidMaxOutput)?;
+        let system_prompt = composed_system_prompt(self.system_prompt.as_ref(), &self.skills)?;
         let provider = match self.provider {
             ProviderChoice::Config(config) => config.build()?,
             ProviderChoice::Instance(provider) => provider,
         };
+        if !self.skills.is_empty() {
+            self.tools
+                .push(Arc::new(skill_tool::SkillTool::new(self.skills.clone())) as Arc<dyn Tool>);
+        }
         let tools = ToolRegistry::from_shared(self.tools)?;
         Ok(Agent {
             provider,
             tools,
             engine: TurnEngine::new(max_tokens),
             history: self.history,
-            system_prompt: self.system_prompt,
+            system_prompt,
+            skills: self.skills,
         })
     }
+}
+
+fn composed_system_prompt(
+    base: Option<&Prompt>,
+    skills: &SkillSet,
+) -> Result<Option<Prompt>, BuildError> {
+    let Some(catalog) = skill_tool::catalog(skills) else {
+        return Ok(base.cloned());
+    };
+    let prompt = match base {
+        Some(base) => {
+            let mut text = String::with_capacity(base.as_str().len() + 2 + catalog.as_str().len());
+            text.push_str(base.as_str());
+            text.push_str("\n\n");
+            text.push_str(catalog.as_str());
+            Prompt::try_from(text)?
+        }
+        None => Prompt::try_from(catalog.as_str())?,
+    };
+    Ok(Some(prompt))
 }
 
 /// A configured agent that remembers its conversation across turns.
@@ -128,6 +168,7 @@ pub struct Agent {
     engine: TurnEngine,
     history: History,
     system_prompt: Option<Prompt>,
+    skills: SkillSet,
 }
 
 impl Agent {
@@ -236,6 +277,12 @@ impl Agent {
         &self.tools
     }
 
+    /// The skills registered with this agent.
+    #[must_use]
+    pub fn skills(&self) -> &SkillSet {
+        &self.skills
+    }
+
     /// The active provider backend.
     #[must_use]
     pub fn provider(&self) -> &dyn Provider {
@@ -271,6 +318,9 @@ pub enum BuildError {
     /// A tool name was invalid or duplicated.
     #[error(transparent)]
     Tools(#[from] RegistryError),
+    /// The composed system prompt exceeded [`Prompt::MAX_LEN`].
+    #[error(transparent)]
+    SystemPrompt(#[from] PromptError),
 }
 
 /// Failures returned by the structured turn methods.
@@ -299,6 +349,7 @@ pub use agnes_provider::{
     CompletionRequest, CompletionResponse, MockProvider, ModelId, Provider, ProviderConfig,
     ProviderConfigError, ProviderError, ProviderKind, StopReason, Usage,
 };
+pub use agnes_skill::SkillSet;
 pub use agnes_tool::{Read, RegistryError, Tool, ToolError, ToolRegistry};
 pub use agnes_turn::{
     StructuredOutputError, ToolCall, ToolCallRecord, TurnEngine, TurnError, TurnResult,
@@ -306,8 +357,15 @@ pub use agnes_turn::{
 
 #[cfg(test)]
 mod tests {
-    use agnes_message::{ContentBlock, Prompt, Text};
-    use agnes_provider::{CompletionResponse, StopReason, Usage};
+    use std::sync::{Arc, Mutex};
+
+    use agnes_message::{ContentBlock, Prompt, PromptError, Text, ToolId, ToolName};
+    use agnes_provider::{
+        CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, ProviderKind,
+        StopReason, Usage,
+    };
+    use agnes_skill::{Skill, SkillSet};
+    use async_trait::async_trait;
     use schemars::JsonSchema;
     use serde::Deserialize;
 
@@ -319,6 +377,68 @@ mod tests {
     struct Weather {
         city: String,
         temperature_c: f64,
+    }
+
+    #[derive(Clone, Default)]
+    struct Recording {
+        systems: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl Recording {
+        fn provider(&self) -> RecordingProvider {
+            RecordingProvider {
+                systems: Arc::clone(&self.systems),
+                model: ModelId::try_from("mock").unwrap(),
+            }
+        }
+
+        fn systems(&self) -> Vec<Option<String>> {
+            self.systems
+                .lock()
+                .expect("recording is not poisoned")
+                .clone()
+        }
+    }
+
+    struct RecordingProvider {
+        systems: Arc<Mutex<Vec<Option<String>>>>,
+        model: ModelId,
+    }
+
+    #[async_trait]
+    impl Provider for RecordingProvider {
+        async fn complete(
+            &self,
+            request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            self.systems
+                .lock()
+                .expect("recording is not poisoned")
+                .push(request.system.map(str::to_owned));
+            Ok(CompletionResponse {
+                content: vec![ContentBlock::Text {
+                    text: Text::from("ok"),
+                }],
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            })
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    fn demo_skill() -> Skill {
+        Skill::from_markdown("---\nname: demo\ndescription: Does things.\n---\nBody.").unwrap()
+    }
+
+    fn demo_skills() -> SkillSet {
+        SkillSet::new([demo_skill()]).unwrap()
     }
 
     fn text_response(value: &str, stop_reason: StopReason) -> CompletionResponse {
@@ -464,5 +584,135 @@ mod tests {
             .unwrap();
 
         assert_eq!(out.value.city, "广州");
+    }
+
+    #[tokio::test]
+    async fn appends_the_skill_catalog_to_the_system_prompt() {
+        let recording = Recording::default();
+        let mut agent = AgentBuilder::default()
+            .with_provider_instance(recording.provider())
+            .with_system_prompt(Prompt::try_from("base prompt").unwrap())
+            .with_skills(demo_skills())
+            .build()
+            .unwrap();
+
+        agent
+            .run_turn(Prompt::try_from("hi").unwrap())
+            .await
+            .unwrap();
+
+        let systems = recording.systems();
+        assert_eq!(systems.len(), 1);
+        assert_eq!(
+            systems[0].as_deref(),
+            Some(
+                "base prompt\n\n# Skills\n\nWhen a task matches one of these skills, call the `Skill` tool with its name to load the full instructions.\n\n- demo: Does things."
+            )
+        );
+        assert!(
+            agent
+                .tools()
+                .specs()
+                .iter()
+                .any(|spec| spec.name.as_str() == "Skill")
+        );
+        assert_eq!(agent.skills().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn leaves_the_prompt_and_tools_alone_without_skills() {
+        let recording = Recording::default();
+        let mut agent = AgentBuilder::default()
+            .with_provider_instance(recording.provider())
+            .with_system_prompt(Prompt::try_from("base prompt").unwrap())
+            .build()
+            .unwrap();
+
+        agent
+            .run_turn(Prompt::try_from("hi").unwrap())
+            .await
+            .unwrap();
+
+        let systems = recording.systems();
+        assert_eq!(systems[0].as_deref(), Some("base prompt"));
+        assert!(
+            !agent
+                .tools()
+                .specs()
+                .iter()
+                .any(|spec| spec.name.as_str() == "Skill")
+        );
+        assert!(agent.skills().is_empty());
+    }
+
+    #[tokio::test]
+    async fn uses_the_catalog_as_the_whole_prompt_without_a_user_prompt() {
+        let recording = Recording::default();
+        let mut agent = AgentBuilder::default()
+            .with_provider_instance(recording.provider())
+            .with_skills(demo_skills())
+            .build()
+            .unwrap();
+
+        agent
+            .run_turn(Prompt::try_from("hi").unwrap())
+            .await
+            .unwrap();
+
+        let systems = recording.systems();
+        let system = systems[0].as_deref().unwrap();
+        assert!(system.starts_with("# Skills\n\n"));
+        assert!(system.ends_with("- demo: Does things."));
+    }
+
+    #[test]
+    fn rejects_a_composed_prompt_that_is_too_long() {
+        let prompt = Prompt::try_from("x".repeat(Prompt::MAX_LEN)).unwrap();
+        let error = match AgentBuilder::default()
+            .with_system_prompt(prompt)
+            .with_skills(demo_skills())
+            .build()
+        {
+            Ok(_) => panic!("the composed system prompt should exceed the limit"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            BuildError::SystemPrompt(PromptError::TooLong { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn loads_a_skill_through_the_tool_loop() {
+        let provider = MockProvider::with_responses([
+            CompletionResponse {
+                content: vec![ContentBlock::ToolUse {
+                    id: ToolId::try_from("call_1").unwrap(),
+                    name: ToolName::try_from("Skill").unwrap(),
+                    input: serde_json::json!({"name": "demo"}),
+                }],
+                stop_reason: StopReason::ToolUse,
+                usage: Usage::default(),
+            },
+            text_response("done", StopReason::EndTurn),
+        ]);
+        let mut agent = AgentBuilder::default()
+            .with_provider_instance(provider)
+            .with_skills(demo_skills())
+            .build()
+            .unwrap();
+
+        let result = agent
+            .run_turn(Prompt::try_from("use demo").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(result.final_text.as_str(), "done");
+        assert_eq!(result.tool_calls.len(), 1);
+        assert!(!result.tool_calls[0].is_error);
+        let output = result.tool_calls[0].output.as_str();
+        assert!(output.contains("Skill loaded: demo"));
+        assert!(output.contains("This skill has no supporting directory."));
+        assert!(output.contains("Body."));
     }
 }

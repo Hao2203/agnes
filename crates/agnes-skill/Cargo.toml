@@ -1,0 +1,11 @@
+[package]
+name = "agnes-skill"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agnes-message = { path = "../agnes-message" }
+cold-string = { workspace = true }
+serde = { workspace = true }
+serde_yaml_ng = { workspace = true }
+thiserror = { workspace = true }

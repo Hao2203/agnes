@@ -11,12 +11,13 @@ pub enum ToolError {
         message: Text,
     },
     /// Reading or writing a file failed.
-    #[error("failed to access {path}: {message}")]
+    #[error("failed to access {path}: {source}")]
     Io {
         /// The path involved.
         path: Text,
         /// The underlying failure.
-        message: Text,
+        #[source]
+        source: std::io::Error,
     },
     /// The requested content exceeds what the tool will return.
     #[error("{path} is larger than the {limit} byte limit")]

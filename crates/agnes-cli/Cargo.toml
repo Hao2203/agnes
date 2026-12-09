@@ -3,8 +3,14 @@ name = "agnes-cli"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "agnes"
+path = "src/main.rs"
+
 [dependencies]
 agnes-agent = { path = "../agnes-agent", features = ["anthropic"] }
+agnes-skill = { path = "../agnes-skill" }
 agnes-tool = { path = "../agnes-tool" }
 anyhow = { workspace = true }
+clap = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

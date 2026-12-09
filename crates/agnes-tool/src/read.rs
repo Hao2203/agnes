@@ -85,7 +85,7 @@ impl Tool for Read {
 
         let metadata = tokio::fs::metadata(&path)
             .await
-            .map_err(|error| io_error(&display_path, &error))?;
+            .map_err(|error| io_error(&display_path, error))?;
         if metadata.len() > MAX_BYTES as u64 {
             return Err(ToolError::TooLarge {
                 path: display_path,
@@ -94,7 +94,7 @@ impl Tool for Read {
         }
         let bytes = tokio::fs::read(&path)
             .await
-            .map_err(|error| io_error(&display_path, &error))?;
+            .map_err(|error| io_error(&display_path, error))?;
         let content = String::from_utf8(bytes).map_err(|error| ToolError::InvalidInput {
             message: Text::from(format!("{display_path} is not valid UTF-8: {error}")),
         })?;
@@ -119,10 +119,10 @@ impl Tool for Read {
     }
 }
 
-fn io_error(path: &Text, error: &std::io::Error) -> ToolError {
+fn io_error(path: &Text, error: std::io::Error) -> ToolError {
     ToolError::Io {
         path: path.clone(),
-        message: Text::from(error.to_string()),
+        source: error,
     }
 }
 
