@@ -81,7 +81,7 @@ impl Skill {
         let bytes = fs::read(&skill_file).map_err(|error| io_error(&skill_file, error))?;
         let content = String::from_utf8(bytes).map_err(|error| SkillError::NotUtf8 {
             location: file_location.clone(),
-            message: Text::from(error.to_string()),
+            source: error.into(),
         })?;
         Self::parse(&content, &file_location, fallback_name, root)
     }

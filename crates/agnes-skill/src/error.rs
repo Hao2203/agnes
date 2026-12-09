@@ -17,12 +17,13 @@ pub enum SkillError {
         source: std::io::Error,
     },
     /// The skill file was not valid UTF-8.
-    #[error("{location} is not valid UTF-8: {message}")]
+    #[error("{location} is not valid UTF-8: {source}")]
     NotUtf8 {
         /// Path or source label involved.
         location: Text,
         /// The decoding failure.
-        message: Text,
+        #[source]
+        source: anyhow::Error,
     },
     /// The path was neither a file nor a directory.
     #[error("{location} is not a file or directory")]
@@ -49,12 +50,13 @@ pub enum SkillError {
         location: Text,
     },
     /// The frontmatter was not valid YAML for the expected fields.
-    #[error("invalid frontmatter in {location}: {message}")]
+    #[error("invalid frontmatter in {location}: {source}")]
     MalformedFrontmatter {
         /// Path or source label involved.
         location: Text,
         /// The deserialization failure.
-        message: Text,
+        #[source]
+        source: anyhow::Error,
     },
     /// The frontmatter omitted a `name` and no path name was available.
     #[error("missing name in {location}")]

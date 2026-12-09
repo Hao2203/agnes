@@ -56,9 +56,9 @@ pub(crate) fn parse(raw: &str, location: &Text) -> Result<Parsed, SkillError> {
     let frontmatter: Frontmatter = if yaml.trim().is_empty() {
         Frontmatter::default()
     } else {
-        serde_yaml_ng::from_str(&yaml).map_err(|error| SkillError::MalformedFrontmatter {
+        yaml_serde::from_str(&yaml).map_err(|error| SkillError::MalformedFrontmatter {
             location: location.clone(),
-            message: Text::from(error.to_string()),
+            source: error.into(),
         })?
     };
 
