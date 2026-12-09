@@ -100,7 +100,7 @@ impl Provider for MockProvider {
         &self,
         request: CompletionRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
-        Ok(self.next_response(request.messages))
+        Ok(self.next_response(request.messages.as_slice()))
     }
 
     fn model(&self) -> &ModelId {
@@ -114,7 +114,7 @@ impl Provider for MockProvider {
 
 #[cfg(test)]
 mod tests {
-    use agnes_message::{ContentBlock, Message, Role, Text};
+    use agnes_message::{ContentBlock, Context, Message, Role, Text};
 
     use crate::{CompletionRequest, CompletionResponse, Provider, StopReason, Usage};
 
@@ -132,7 +132,7 @@ mod tests {
     fn request(messages: &[Message]) -> CompletionRequest<'_> {
         CompletionRequest {
             system: None,
-            messages,
+            messages: Context::new(messages),
             tools: &[],
             max_tokens: 100,
             output_schema: None,

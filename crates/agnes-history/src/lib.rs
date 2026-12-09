@@ -1,9 +1,27 @@
 //! An in-memory conversation history shared by agent runs.
 //!
+//! The history is the append-only log. [`History::context`] returns a
+//! read-only [`Context`] view of the messages a provider should see, so
+//! callers can pass a stable snapshot without handing out mutable access to
+//! the log.
+//!
 //! The history stores provider-agnostic [`Message`] values and never depends
 //! on a provider crate.
 
-use agnes_message::{ContentBlock, Message, Role, Text};
+use agnes_message::{ContentBlock, Context, Message, Role, Text};
+
+/// A position in a [`History`], used to view only the messages appended after
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Marker(usize);
+
+impl Marker {
+    /// The number of messages that preceded this marker when it was created.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
 
 /// An ordered, growing list of conversation messages.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,6 +57,29 @@ impl History {
         });
     }
 
+    /// Returns a read-only view of the whole history.
+    #[must_use]
+    pub fn context(&self) -> Context<'_> {
+        Context::new(&self.messages)
+    }
+
+    /// Returns a view of the messages appended after `marker`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `marker` points past the end of this history, which happens
+    /// when it was taken from a longer history.
+    #[must_use]
+    pub fn context_from(&self, marker: Marker) -> Context<'_> {
+        Context::new(&self.messages[marker.index()..])
+    }
+
+    /// Marks the current end of the history.
+    #[must_use]
+    pub fn mark(&self) -> Marker {
+        Marker(self.messages.len())
+    }
+
     /// Returns the messages, oldest first.
     #[must_use]
     pub fn messages(&self) -> &[Message] {
@@ -65,5 +106,60 @@ impl History {
     /// Removes every message.
     pub fn clear(&mut self) {
         self.messages.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agnes_message::{ContentBlock, Role, Text};
+
+    use super::History;
+
+    fn text_of(message: &agnes_message::Message) -> &str {
+        match &message.content[0] {
+            ContentBlock::Text { text } => text.as_str(),
+            other => panic!("unexpected block: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_tracks_appended_messages() {
+        let mut history = History::new();
+        assert!(history.context().is_empty());
+
+        history.push_user_text(Text::from("one"));
+        history.push_assistant_text(Text::from("two"));
+
+        assert_eq!(history.context().len(), 2);
+        assert_eq!(text_of(&history.context().as_slice()[0]), "one");
+        assert_eq!(text_of(&history.context().as_slice()[1]), "two");
+    }
+
+    #[test]
+    fn marker_views_only_the_suffix() {
+        let mut history = History::new();
+        history.push_user_text(Text::from("before"));
+
+        let marker = history.mark();
+        assert_eq!(marker.index(), 1);
+
+        history.push_assistant_text(Text::from("after"));
+
+        let suffix = history.context_from(marker);
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(text_of(&suffix.as_slice()[0]), "after");
+        assert_eq!(history.context().len(), 2);
+    }
+
+    #[test]
+    fn a_fresh_marker_views_everything_appended_next() {
+        let mut history = History::new();
+        let marker = history.mark();
+        history.push_user_text(Text::from("first"));
+
+        let suffix = history.context_from(marker);
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(text_of(&suffix.as_slice()[0]), "first");
+        assert_eq!(suffix.as_slice()[0].role, Role::User);
     }
 }

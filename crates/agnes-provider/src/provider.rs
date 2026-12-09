@@ -1,4 +1,4 @@
-use agnes_message::{ContentBlock, Message, Text, ToolSpec};
+use agnes_message::{ContentBlock, Context, Text, ToolSpec};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -12,8 +12,8 @@ use crate::{ModelId, ProviderError};
 pub struct CompletionRequest<'a> {
     /// Optional system prompt.
     pub system: Option<&'a str>,
-    /// Conversation history, oldest message first.
-    pub messages: &'a [Message],
+    /// Conversation context, oldest message first.
+    pub messages: Context<'a>,
     /// Tools the model may call.
     pub tools: &'a [ToolSpec],
     /// Upper bound on generated tokens.
@@ -61,6 +61,23 @@ pub struct Usage {
     pub input_tokens: u32,
     /// Tokens produced by the model.
     pub output_tokens: u32,
+}
+
+impl Usage {
+    /// Adds two usage records, saturating at the integer limits.
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+        }
+    }
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Self) {
+        *self = (*self).saturating_add(other);
+    }
 }
 
 /// What a provider returned for one [`CompletionRequest`].
@@ -125,9 +142,32 @@ where
     }
 }
 
+#[async_trait]
+impl<P> Provider for std::sync::Arc<P>
+where
+    P: Provider + ?Sized,
+{
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        (**self).complete(request).await
+    }
+
+    fn model(&self) -> &ModelId {
+        (**self).model()
+    }
+
+    fn kind(&self) -> ProviderKind {
+        (**self).kind()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::{CompletionRequest, MockProvider, Provider, ProviderKind};
+    use agnes_message::Context;
+
+    use crate::{CompletionRequest, MockProvider, Provider, ProviderKind, Usage};
 
     #[tokio::test]
     async fn a_boxed_provider_forwards_calls() {
@@ -138,7 +178,7 @@ mod tests {
         let response = provider
             .complete(CompletionRequest {
                 system: None,
-                messages: &[],
+                messages: Context::empty(),
                 tools: &[],
                 max_tokens: 10,
                 output_schema: None,
@@ -146,5 +186,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.content.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_arc_provider_forwards_calls() {
+        let provider: std::sync::Arc<dyn Provider> = std::sync::Arc::new(MockProvider::new());
+        assert_eq!(provider.kind(), ProviderKind::Mock);
+        assert_eq!(provider.model().as_str(), "mock");
+
+        let response = provider
+            .complete(CompletionRequest {
+                system: None,
+                messages: Context::empty(),
+                tools: &[],
+                max_tokens: 10,
+                output_schema: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.content.len(), 1);
+    }
+
+    #[test]
+    fn usage_adds_saturating() {
+        let total = Usage {
+            input_tokens: u32::MAX,
+            output_tokens: 1,
+        }
+        .saturating_add(Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+        });
+        assert_eq!(
+            total,
+            Usage {
+                input_tokens: u32::MAX,
+                output_tokens: 2,
+            }
+        );
     }
 }

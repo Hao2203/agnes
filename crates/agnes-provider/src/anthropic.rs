@@ -196,7 +196,7 @@ impl Provider for AnthropicProvider {
             model: &self.model,
             max_tokens: request.max_tokens,
             system: request.system,
-            messages: request.messages,
+            messages: request.messages.as_slice(),
             tools: request.tools,
             output_config: output_config(request.output_schema),
         };

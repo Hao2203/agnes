@@ -9,6 +9,7 @@
 //! `&str`, and `Display`.
 
 mod content_block;
+mod context;
 mod message;
 mod prompt;
 mod role;
@@ -18,6 +19,7 @@ mod tool_name;
 mod tool_spec;
 
 pub use content_block::ContentBlock;
+pub use context::Context;
 pub use message::Message;
 pub use prompt::{Prompt, PromptError};
 pub use role::Role;

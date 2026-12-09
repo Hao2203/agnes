@@ -6,10 +6,9 @@
 
 mod schema;
 mod skill_tool;
+mod spec;
 
 use std::fmt;
-use std::num::NonZeroU32;
-use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -26,22 +25,16 @@ pub const DEFAULT_MAX_OUTPUT: u32 = 1_024;
 /// system prompt.
 pub struct AgentBuilder<P> {
     provider: P,
-    tools: Vec<Arc<dyn Tool>>,
+    spec: AgentSpecBuilder,
     history: History,
-    max_output: u32,
-    system_prompt: Option<Prompt>,
-    skills: SkillSet,
 }
 
 impl<P> fmt::Debug for AgentBuilder<P> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AgentBuilder")
-            .field("tool_count", &self.tools.len())
+            .field("spec", &self.spec)
             .field("history", &self.history)
-            .field("max_output", &self.max_output)
-            .field("system_prompt", &self.system_prompt)
-            .field("skills", &self.skills)
             .finish_non_exhaustive()
     }
 }
@@ -49,18 +42,15 @@ impl<P> fmt::Debug for AgentBuilder<P> {
 impl<P: Provider> AgentBuilder<P> {
     /// Creates a builder around an already constructed provider.
     ///
-    /// The provider may be a concrete type, an erased `Box<dyn Provider>`, or
-    /// `ProviderBackend` from `agnes-provider` when the backend is chosen at
-    /// runtime.
+    /// The provider may be a concrete type, an erased `Box<dyn Provider>`, an
+    /// `Arc<dyn Provider>`, or `ProviderBackend` from `agnes-provider` when the
+    /// backend is chosen at runtime.
     #[must_use]
     pub fn new(provider: P) -> Self {
         Self {
             provider,
-            tools: Vec::new(),
+            spec: AgentSpecBuilder::new(),
             history: History::default(),
-            max_output: DEFAULT_MAX_OUTPUT,
-            system_prompt: None,
-            skills: SkillSet::default(),
         }
     }
 
@@ -71,11 +61,7 @@ impl<P: Provider> AgentBuilder<P> {
         I: IntoIterator<Item = T>,
         T: Tool + 'static,
     {
-        self.tools.extend(
-            tools
-                .into_iter()
-                .map(|tool| Arc::new(tool) as Arc<dyn Tool>),
-        );
+        self.spec = self.spec.with_tools(tools);
         self
     }
 
@@ -89,14 +75,14 @@ impl<P: Provider> AgentBuilder<P> {
     /// Sets the per-response output token budget.
     #[must_use]
     pub fn max_output(mut self, max_output: u32) -> Self {
-        self.max_output = max_output;
+        self.spec = self.spec.max_output(max_output);
         self
     }
 
     /// Sets the system prompt sent with every request.
     #[must_use]
     pub fn with_system_prompt(mut self, prompt: Prompt) -> Self {
-        self.system_prompt = Some(prompt);
+        self.spec = self.spec.with_system_prompt(prompt);
         self
     }
 
@@ -106,7 +92,7 @@ impl<P: Provider> AgentBuilder<P> {
     /// `Skill` tool is registered. Skills are frozen when the agent is built.
     #[must_use]
     pub fn with_skills(mut self, skills: SkillSet) -> Self {
-        self.skills = skills;
+        self.spec = self.spec.with_skills(skills);
         self
     }
 
@@ -116,21 +102,12 @@ impl<P: Provider> AgentBuilder<P> {
     ///
     /// Returns [`BuildError`] when the output budget is zero, a tool name is
     /// invalid or duplicated, or the composed system prompt is too long.
-    pub fn build(mut self) -> Result<Agent<P>, BuildError> {
-        let max_tokens = NonZeroU32::new(self.max_output).ok_or(BuildError::InvalidMaxOutput)?;
-        let system_prompt = composed_system_prompt(self.system_prompt.as_ref(), &self.skills)?;
-        if !self.skills.is_empty() {
-            self.tools
-                .push(Arc::new(skill_tool::SkillTool::new(self.skills.clone())) as Arc<dyn Tool>);
-        }
-        let tools = ToolRegistry::from_shared(self.tools)?;
+    pub fn build(self) -> Result<Agent<P>, BuildError> {
+        let spec = self.spec.build()?;
         Ok(Agent {
             provider: self.provider,
-            tools,
-            engine: TurnEngine::new(max_tokens),
+            spec,
             history: self.history,
-            system_prompt,
-            skills: self.skills,
         })
     }
 }
@@ -158,22 +135,16 @@ fn composed_system_prompt(
 /// A configured agent that remembers its conversation across turns.
 pub struct Agent<P> {
     provider: P,
-    tools: ToolRegistry,
-    engine: TurnEngine,
+    spec: AgentSpec,
     history: History,
-    system_prompt: Option<Prompt>,
-    skills: SkillSet,
 }
 
 impl<P> fmt::Debug for Agent<P> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Agent")
-            .field("tools", &self.tools)
-            .field("engine", &self.engine)
+            .field("spec", &self.spec)
             .field("history", &self.history)
-            .field("system_prompt", &self.system_prompt)
-            .field("skills", &self.skills)
             .finish_non_exhaustive()
     }
 }
@@ -189,14 +160,8 @@ impl<P: Provider> Agent<P> {
     /// Returns [`TurnError`] when the provider fails or the model never stops
     /// calling tools.
     pub async fn run_turn(&mut self, prompt: Prompt) -> Result<TurnResult, TurnError> {
-        self.engine
-            .run(
-                &self.provider,
-                &self.tools,
-                &mut self.history,
-                self.system_prompt.as_ref(),
-                &prompt,
-            )
+        self.spec
+            .run_with_history(&self.provider, &mut self.history, prompt)
             .await
     }
 
@@ -216,20 +181,9 @@ impl<P: Provider> Agent<P> {
     where
         T: DeserializeOwned + JsonSchema,
     {
-        let schema = schema::for_type::<T>().map_err(|error| AgentError::Schema {
-            message: Text::from(error.to_string()),
-        })?;
-        let result = self.run_structured(prompt, &schema).await?;
-        match result.parse::<T>() {
-            Ok(value) => Ok(StructuredTurn { value, result }),
-            Err(StructuredOutputError::InvalidJson { message }) => {
-                let repair = repair_prompt(message.as_str())?;
-                let result = self.run_structured(repair, &schema).await?;
-                let value = result.parse::<T>()?;
-                Ok(StructuredTurn { value, result })
-            }
-            Err(error) => Err(error.into()),
-        }
+        self.spec
+            .run_as_with_history(&self.provider, &mut self.history, prompt)
+            .await
     }
 
     /// Runs one turn with a caller-supplied schema and parses the final answer
@@ -248,27 +202,8 @@ impl<P: Provider> Agent<P> {
     where
         T: DeserializeOwned,
     {
-        let mut schema = schema;
-        schema::sanitize(&mut schema);
-        let result = self.run_structured(prompt, &schema).await?;
-        let value = result.parse::<T>()?;
-        Ok(StructuredTurn { value, result })
-    }
-
-    async fn run_structured(
-        &mut self,
-        prompt: Prompt,
-        schema: &Value,
-    ) -> Result<TurnResult, TurnError> {
-        self.engine
-            .run_with_schema(
-                &self.provider,
-                &self.tools,
-                &mut self.history,
-                self.system_prompt.as_ref(),
-                &prompt,
-                Some(schema),
-            )
+        self.spec
+            .run_with_schema_into_history(&self.provider, &mut self.history, prompt, schema)
             .await
     }
 
@@ -281,13 +216,19 @@ impl<P: Provider> Agent<P> {
     /// The registered tools.
     #[must_use]
     pub fn tools(&self) -> &ToolRegistry {
-        &self.tools
+        self.spec.tools()
     }
 
     /// The skills registered with this agent.
     #[must_use]
     pub fn skills(&self) -> &SkillSet {
-        &self.skills
+        self.spec.skills()
+    }
+
+    /// The provider-independent configuration.
+    #[must_use]
+    pub fn spec(&self) -> &AgentSpec {
+        &self.spec
     }
 
     /// The active provider backend.
@@ -360,6 +301,7 @@ pub use agnes_tool::{Read, RegistryError, Tool, ToolError, ToolRegistry};
 pub use agnes_turn::{
     StructuredOutputError, ToolCall, ToolCallRecord, TurnEngine, TurnError, TurnResult,
 };
+pub use spec::{AgentRun, AgentSpec, AgentSpecBuilder, StructuredAgentRun};
 
 #[cfg(test)]
 mod tests {
@@ -376,7 +318,8 @@ mod tests {
     use serde::Deserialize;
 
     use super::{
-        AgentBuilder, AgentError, BuildError, MockProvider, StructuredOutputError, StructuredTurn,
+        AgentBuilder, AgentError, AgentSpec, BuildError, MockProvider, StructuredAgentRun,
+        StructuredOutputError, StructuredTurn,
     };
 
     #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
@@ -727,5 +670,66 @@ mod tests {
         assert!(output.contains("Skill loaded: demo"));
         assert!(output.contains("This skill has no supporting directory."));
         assert!(output.contains("Body."));
+    }
+
+    #[tokio::test]
+    async fn run_once_uses_a_fresh_history_for_each_call() {
+        let provider = MockProvider::new();
+        let spec = AgentSpec::builder()
+            .max_output(100)
+            .build()
+            .expect("the spec builds");
+
+        let first = spec
+            .run_once(&provider, Prompt::try_from("first").unwrap())
+            .await
+            .unwrap();
+        let second = spec
+            .run_once(&provider, Prompt::try_from("second").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(first.result.final_text.as_str(), "first");
+        assert_eq!(first.history.len(), 2);
+        assert_eq!(second.result.final_text.as_str(), "second");
+        assert_eq!(second.history.len(), 2);
+        assert_eq!(first.history, {
+            let mut history = agnes_history::History::new();
+            history.push_user_text(Text::from("first"));
+            history.push_assistant_text(Text::from("first"));
+            history
+        });
+    }
+
+    #[tokio::test]
+    async fn run_once_accepts_an_arc_provider() {
+        let provider: std::sync::Arc<dyn Provider> = std::sync::Arc::new(MockProvider::new());
+        let spec = AgentSpec::builder().max_output(100).build().unwrap();
+
+        let run = spec
+            .run_once(&provider, Prompt::try_from("shared").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(run.result.final_text.as_str(), "shared");
+        assert_eq!(run.history.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_once_as_returns_the_value_and_the_isolated_history() {
+        let provider = MockProvider::with_responses([text_response(
+            r#"{"city":"北京","temperature_c":21.5}"#,
+            StopReason::EndTurn,
+        )]);
+        let spec = AgentSpec::builder().max_output(200).build().unwrap();
+
+        let run: StructuredAgentRun<Weather> = spec
+            .run_once_as(&provider, Prompt::try_from("北京天气").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(run.value.city, "北京");
+        assert_eq!(run.result.usage, Usage::default());
+        assert_eq!(run.history.len(), 2);
     }
 }

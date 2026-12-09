@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 
 use agnes_history::History;
 use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName};
-use agnes_provider::{CompletionRequest, Provider, ProviderError, StopReason};
+use agnes_provider::{CompletionRequest, Provider, ProviderError, StopReason, Usage};
 use agnes_tool::ToolRegistry;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -48,6 +48,8 @@ pub struct TurnResult {
     pub tool_calls: Vec<ToolCallRecord>,
     /// Why the final response stopped.
     pub stop_reason: StopReason,
+    /// Token usage summed over every provider round trip in the turn.
+    pub usage: Usage,
 }
 
 impl fmt::Display for TurnResult {
@@ -103,6 +105,18 @@ impl TurnEngine {
         self
     }
 
+    /// The per-response output token budget.
+    #[must_use]
+    pub fn max_tokens(&self) -> u32 {
+        self.max_tokens.get()
+    }
+
+    /// The round-trip cap.
+    #[must_use]
+    pub fn max_iterations(&self) -> usize {
+        self.max_iterations
+    }
+
     /// Runs one turn, appending every message to `history`.
     ///
     /// The loop stops when the model answers without requesting tools, when
@@ -153,15 +167,19 @@ impl TurnEngine {
         history.push_user_text(prompt.clone().into());
 
         let mut records = Vec::new();
+        let mut usage = Usage::default();
         for _ in 0..self.max_iterations {
-            let request = CompletionRequest {
-                system: system.map(Prompt::as_str),
-                messages: history.messages(),
-                tools: tools.specs(),
-                max_tokens: self.max_tokens.get(),
-                output_schema,
+            let response = {
+                let request = CompletionRequest {
+                    system: system.map(Prompt::as_str),
+                    messages: history.context(),
+                    tools: tools.specs(),
+                    max_tokens: self.max_tokens.get(),
+                    output_schema,
+                };
+                provider.complete(request).await?
             };
-            let response = provider.complete(request).await?;
+            usage += response.usage;
             let final_text = text_of(&response.content);
             let calls: Vec<ToolCall> = response
                 .content
@@ -185,6 +203,7 @@ impl TurnEngine {
                     final_text,
                     tool_calls: records,
                     stop_reason: response.stop_reason,
+                    usage,
                 });
             }
 
@@ -274,6 +293,7 @@ mod tests {
     use agnes_history::History;
     use agnes_message::{ContentBlock, Prompt, Text, ToolId, ToolName};
     use agnes_provider::{CompletionResponse, MockProvider, StopReason, Usage};
+
     use agnes_tool::{Tool, ToolError};
     use async_trait::async_trait;
     use serde_json::{Value, json};
@@ -361,6 +381,38 @@ mod tests {
             }
             other => panic!("unexpected block: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn sums_usage_across_provider_round_trips() {
+        let mut first = tool_use_response("call_1", "Echo", json!({"value": "hi"}));
+        first.usage = Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+        };
+        let mut second = text_response("done");
+        second.usage = Usage {
+            input_tokens: 5,
+            output_tokens: 3,
+        };
+
+        let provider = MockProvider::with_responses([first, second]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("please echo").unwrap();
+
+        let result = engine(16)
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.usage,
+            Usage {
+                input_tokens: 15,
+                output_tokens: 5,
+            }
+        );
     }
 
     #[tokio::test]
