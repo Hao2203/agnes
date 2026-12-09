@@ -49,9 +49,9 @@ fn resolve_skills_with(
     lookup: impl Fn(&str) -> Option<OsString>,
 ) -> anyhow::Result<SkillSet> {
     let directories = if flags.is_empty() {
-        lookup("AGNES_SKILLS_DIRS")
-            .map(|raw| std::env::split_paths(&raw).collect::<Vec<PathBuf>>())
-            .unwrap_or_default()
+        lookup("AGNES_SKILLS_DIRS").map_or_else(Vec::new, |raw| {
+            std::env::split_paths(&raw).collect::<Vec<PathBuf>>()
+        })
     } else {
         flags
     };
@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn parses_no_skills() {
         let cli = Cli::try_parse_from(["agnes"]).unwrap();
-        assert!(cli.skills.is_empty());
+        assert_eq!(cli.skills.len(), 0);
     }
 
     #[test]

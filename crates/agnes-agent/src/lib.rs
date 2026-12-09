@@ -7,6 +7,7 @@
 mod schema;
 mod skill_tool;
 
+use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -30,6 +31,19 @@ pub struct AgentBuilder<P> {
     max_output: u32,
     system_prompt: Option<Prompt>,
     skills: SkillSet,
+}
+
+impl<P> fmt::Debug for AgentBuilder<P> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentBuilder")
+            .field("tool_count", &self.tools.len())
+            .field("history", &self.history)
+            .field("max_output", &self.max_output)
+            .field("system_prompt", &self.system_prompt)
+            .field("skills", &self.skills)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: Provider> AgentBuilder<P> {
@@ -149,6 +163,19 @@ pub struct Agent<P> {
     history: History,
     system_prompt: Option<Prompt>,
     skills: SkillSet,
+}
+
+impl<P> fmt::Debug for Agent<P> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Agent")
+            .field("tools", &self.tools)
+            .field("engine", &self.engine)
+            .field("history", &self.history)
+            .field("system_prompt", &self.system_prompt)
+            .field("skills", &self.skills)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: Provider> Agent<P> {
@@ -271,7 +298,7 @@ impl<P: Provider> Agent<P> {
 }
 
 /// A structured turn's parsed value together with its transcript.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StructuredTurn<T> {
     /// The value parsed from the final model response.
     pub value: T,
@@ -287,6 +314,7 @@ fn repair_prompt(problem: &str) -> Result<Prompt, AgentError> {
 }
 
 /// Failures returned by [`AgentBuilder::build`].
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum BuildError {
     /// The output token budget must be positive.
@@ -301,6 +329,7 @@ pub enum BuildError {
 }
 
 /// Failures returned by the structured turn methods.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum AgentError {
     /// The turn itself failed.
@@ -457,7 +486,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.final_text.as_str(), "你好");
-        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.tool_calls.len(), 0);
         assert_eq!(agent.history().len(), 2);
     }
 
@@ -654,13 +683,12 @@ mod tests {
     #[test]
     fn rejects_a_composed_prompt_that_is_too_long() {
         let prompt = Prompt::try_from("x".repeat(Prompt::MAX_LEN)).unwrap();
-        let error = match AgentBuilder::new(MockProvider::new())
+        let Err(error) = AgentBuilder::new(MockProvider::new())
             .with_system_prompt(prompt)
             .with_skills(demo_skills())
             .build()
-        {
-            Ok(_) => panic!("the composed system prompt should exceed the limit"),
-            Err(error) => error,
+        else {
+            panic!("the composed system prompt should exceed the limit");
         };
         assert!(matches!(
             error,

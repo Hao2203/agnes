@@ -23,6 +23,11 @@ pub struct MockProvider {
 
 impl MockProvider {
     /// Creates a provider that echoes the last user message.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the compiled-in mock model name fails validation, which
+    /// cannot happen for the constant used here.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -33,6 +38,11 @@ impl MockProvider {
 
     /// Creates a provider that plays back `responses` before falling back to
     /// echoing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the compiled-in mock model name fails validation, which
+    /// cannot happen for the constant used here.
     #[must_use]
     pub fn with_responses(responses: impl IntoIterator<Item = CompletionResponse>) -> Self {
         Self {
@@ -61,8 +71,7 @@ fn echo(messages: &[Message]) -> CompletionResponse {
         .iter()
         .rev()
         .find(|message| message.role == Role::User)
-        .map(join_text)
-        .unwrap_or_default();
+        .map_or_else(Text::default, join_text);
     let text = if text.is_empty() {
         Text::from("(mock provider received no text)")
     } else {

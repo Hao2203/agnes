@@ -34,6 +34,15 @@ enum Auth {
     Bearer(ApiKey),
 }
 
+/// Why the Anthropic backend is being considered.
+#[derive(Clone, Copy)]
+enum AnthropicRequest {
+    /// Credentials were found but no backend was named explicitly.
+    Implicit,
+    /// The user set `AGNES_PROVIDER=anthropic`.
+    Explicit,
+}
+
 impl ProviderConfig {
     /// Reads configuration from the process environment.
     ///
@@ -71,7 +80,12 @@ impl ProviderConfig {
                 }
             }
         }
-        Self::from_anthropic(&lookup, requested.is_some())
+        let request = if requested.is_some() {
+            AnthropicRequest::Explicit
+        } else {
+            AnthropicRequest::Implicit
+        };
+        Self::from_anthropic(&lookup, request)
     }
 
     fn mock() -> Self {
@@ -80,7 +94,7 @@ impl ProviderConfig {
 
     fn from_anthropic(
         lookup: &impl Fn(&str) -> Option<String>,
-        force: bool,
+        request: AnthropicRequest,
     ) -> Result<Self, ProviderConfigError> {
         let auth = match (
             lookup("ANTHROPIC_API_KEY").as_deref().and_then(non_empty),
@@ -97,10 +111,9 @@ impl ProviderConfig {
             (None, None) => None,
         };
         let Some(auth) = auth else {
-            return if force {
-                Err(ProviderConfigError::MissingCredentials)
-            } else {
-                Ok(Self::mock())
+            return match request {
+                AnthropicRequest::Explicit => Err(ProviderConfigError::MissingCredentials),
+                AnthropicRequest::Implicit => Ok(Self::mock()),
             };
         };
         let base_url = lookup("ANTHROPIC_BASE_URL")

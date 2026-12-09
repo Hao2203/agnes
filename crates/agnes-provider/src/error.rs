@@ -2,6 +2,7 @@ use agnes_message::Text;
 use thiserror::Error;
 
 /// Failures reported by a [`Provider`](crate::Provider).
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ProviderError {
     /// The provider answered with a non-success HTTP status.

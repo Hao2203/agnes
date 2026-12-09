@@ -189,16 +189,17 @@ impl TurnEngine {
             }
 
             let mut result_blocks = Vec::with_capacity(calls.len());
-            for call in &calls {
-                let (output, is_error) = execute(tools, call).await;
+            for call in calls {
+                let ToolCall { id, name, input } = call;
+                let (output, is_error) = execute(tools, &name, input.clone()).await;
                 records.push(ToolCallRecord {
-                    name: call.name.clone(),
-                    input: call.input.clone(),
+                    name,
+                    input,
                     output: output.clone(),
                     is_error,
                 });
                 result_blocks.push(ContentBlock::ToolResult {
-                    tool_use_id: call.id.clone(),
+                    tool_use_id: id,
                     content: output,
                     is_error,
                 });
@@ -216,6 +217,7 @@ impl TurnEngine {
 }
 
 /// Failures returned when parsing a structured turn result.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum StructuredOutputError {
     /// The model declined the request.
@@ -232,11 +234,11 @@ pub enum StructuredOutputError {
     },
 }
 
-async fn execute(tools: &ToolRegistry, call: &ToolCall) -> (Text, bool) {
-    let Some(tool) = tools.get(&call.name) else {
-        return (Text::from(format!("unknown tool `{}`", call.name)), true);
+async fn execute(tools: &ToolRegistry, name: &ToolName, input: Value) -> (Text, bool) {
+    let Some(tool) = tools.get(name) else {
+        return (Text::from(format!("unknown tool `{name}`")), true);
     };
-    match tool.call(call.input.clone()).await {
+    match tool.call(input).await {
         Ok(output) => (output, false),
         Err(error) => (Text::from(error.to_string()), true),
     }
@@ -253,6 +255,7 @@ fn text_of(content: &[ContentBlock]) -> Text {
 }
 
 /// Failures that abort a turn.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum TurnError {
     /// The provider could not complete the request.

@@ -1,0 +1,15 @@
+# Clippy configuration for the workspace.
+#
+# Lint *levels* live in the root `Cargo.toml` under `[workspace.lints]`; this
+# file only tunes clippy's behavior and is discovered automatically from the
+# workspace root. See <https://doc.rust-lang.org/clippy/configuration.html>.
+
+# A `bool` parameter is unreadable at the call site (`report(true)`) and cannot
+# grow a third mode. Use a two-variant enum or two methods instead.
+max-fn-params-bools = 0
+
+# Enable these if `clippy::unwrap_used` / `expect_used` / print lints are ever
+# turned on; tests may panic and print freely.
+# allow-unwrap-in-tests = true
+# allow-expect-in-tests = true
+# allow-print-in-tests = true

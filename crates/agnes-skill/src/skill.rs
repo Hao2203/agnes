@@ -55,12 +55,7 @@ impl Skill {
                 return Err(SkillError::MissingSkillFile { location });
             }
             let root = absolute(path)?;
-            (
-                skill_file,
-                file_metadata,
-                path_name(path, false),
-                Some(root),
-            )
+            (skill_file, file_metadata, directory_name(path), Some(root))
         } else if metadata.is_file() {
             let root = absolute(path)?.parent().map(Path::to_path_buf);
             let fallback_name = match path.file_name().and_then(|name| name.to_str()) {
@@ -69,7 +64,7 @@ impl Skill {
                     .and_then(Path::file_name)
                     .and_then(|name| name.to_str())
                     .map(str::to_owned),
-                _ => path_name(path, true),
+                _ => file_stem(path),
             };
             (path.to_path_buf(), metadata, fallback_name, root)
         } else {
@@ -117,37 +112,32 @@ impl Skill {
         root: Option<PathBuf>,
     ) -> Result<Self, SkillError> {
         let parsed = frontmatter::parse(raw, location)?;
-        let name = match parsed.name {
-            Some(declared) => {
-                let name = SkillName::try_from(declared.as_str()).map_err(|source| {
-                    SkillError::InvalidName {
-                        name: Text::from(declared),
-                        source,
-                    }
-                })?;
-                if let Some(fallback) = fallback_name
-                    && name.as_str() != fallback
-                {
-                    return Err(SkillError::NameMismatch {
-                        declared: name,
-                        directory: Text::from(fallback),
-                    });
+        let name = if let Some(declared) = parsed.name {
+            let name = SkillName::try_from(declared.as_str()).map_err(|source| {
+                SkillError::InvalidName {
+                    name: Text::from(declared),
+                    source,
                 }
-                name
+            })?;
+            if let Some(fallback) = fallback_name
+                && name.as_str() != fallback
+            {
+                return Err(SkillError::NameMismatch {
+                    declared: name,
+                    directory: Text::from(fallback),
+                });
             }
-            None => {
-                let Some(fallback) = fallback_name else {
-                    return Err(SkillError::MissingName {
-                        location: location.clone(),
-                    });
-                };
-                SkillName::try_from(fallback.as_str()).map_err(|source| {
-                    SkillError::InvalidName {
-                        name: Text::from(fallback),
-                        source,
-                    }
-                })?
-            }
+            name
+        } else {
+            let Some(fallback) = fallback_name else {
+                return Err(SkillError::MissingName {
+                    location: location.clone(),
+                });
+            };
+            SkillName::try_from(fallback.as_str()).map_err(|source| SkillError::InvalidName {
+                name: Text::from(fallback),
+                source,
+            })?
         };
         Ok(Self {
             name,
@@ -190,13 +180,16 @@ impl FromStr for Skill {
     }
 }
 
-fn path_name(path: &Path, stem: bool) -> Option<String> {
-    let name = if stem {
-        path.file_stem()
-    } else {
-        path.file_name()
-    }?;
-    name.to_str().map(str::to_owned)
+fn directory_name(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+fn file_stem(path: &Path) -> Option<String> {
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, SkillError> {

@@ -175,9 +175,7 @@ mod tests {
     fn write_skill(root: &Path, directory: &str, frontmatter_name: Option<&str>) {
         let skill_dir = root.join(directory);
         std::fs::create_dir_all(&skill_dir).unwrap();
-        let name = frontmatter_name
-            .map(|name| format!("name: {name}\n"))
-            .unwrap_or_default();
+        let name = frontmatter_name.map_or_else(String::new, |name| format!("name: {name}\n"));
         std::fs::write(
             skill_dir.join("SKILL.md"),
             format!("---\n{name}description: {directory} skill.\n---\nBody of {directory}.\n"),

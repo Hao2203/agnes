@@ -106,7 +106,7 @@ impl fmt::Debug for ToolRegistry {
         formatter
             .debug_struct("ToolRegistry")
             .field("tools", &names)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

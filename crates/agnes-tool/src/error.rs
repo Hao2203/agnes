@@ -2,6 +2,7 @@ use agnes_message::Text;
 use thiserror::Error;
 
 /// Failures a tool can report to the model.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ToolError {
     /// The model supplied arguments the tool cannot use.
@@ -30,6 +31,7 @@ pub enum ToolError {
 }
 
 /// Errors returned while building a [`ToolRegistry`](crate::ToolRegistry).
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum RegistryError {
     /// A tool reported a name that is not a valid

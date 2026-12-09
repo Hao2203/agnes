@@ -253,6 +253,10 @@ impl Provider for AnthropicProvider {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "passed to `Result::map_err`, which supplies the error by value"
+)]
 fn transport_error(error: reqwest::Error) -> ProviderError {
     ProviderError::Transport {
         message: Text::from(error.to_string()),
