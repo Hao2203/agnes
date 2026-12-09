@@ -14,11 +14,11 @@ pub enum WorkflowError {
         requested: u64,
     },
     /// A fan-out was given more items than the run allows.
-    #[error("pipeline received {count} items, above the limit of {limit}")]
+    #[error("pipeline received at least {count} items, above the limit of {limit}")]
     TooManyItems {
         /// The configured item limit.
         limit: usize,
-        /// Number of items supplied.
+        /// Number of items observed, capped at `limit + 1`.
         count: usize,
     },
     /// The requested pipeline concurrency was zero.
@@ -45,7 +45,7 @@ pub enum AgentCallError {
     /// A per-call system prompt override was invalid.
     #[error(transparent)]
     Config(#[from] BuildError),
-    /// The repair prompt could not be built.
+    /// A prompt could not be built, typically via `?` in a workflow closure.
     #[error(transparent)]
     Prompt(#[from] PromptError),
     /// The call was rejected by a workflow limit.

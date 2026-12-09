@@ -12,23 +12,23 @@
 //! # use agnes_provider::MockProvider;
 //! # use agnes_workflow::{AgentOpts, WorkflowContext, WorkflowLimits};
 //! # #[tokio::main(flavor = "current_thread")]
-//! # async fn main() {
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let context = WorkflowContext::new(
 //!     Arc::new(MockProvider::new()),
-//!     AgentSpec::builder().build().unwrap(),
+//!     AgentSpec::builder().build()?,
 //!     WorkflowLimits::default(),
 //! );
 //!
 //! let results = context
 //!     .pipeline(["a", "b"], 2, |context, value| async move {
 //!         context
-//!             .agent(Prompt::try_from(value).unwrap(), AgentOpts::new())
+//!             .agent(Prompt::try_from(value)?, AgentOpts::new())
 //!             .await
 //!     })
-//!     .await
-//!     .unwrap();
+//!     .await?;
 //!
 //! assert_eq!(results.len(), 2);
+//! # Ok(())
 //! # }
 //! ```
 //!

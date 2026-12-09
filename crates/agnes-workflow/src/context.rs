@@ -1,7 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agnes_agent::{AgentSpec, Prompt};
@@ -117,21 +117,13 @@ struct Started {
     _permit: OwnedSemaphorePermit,
 }
 
-struct FixedFactory {
-    provider: Arc<dyn Provider>,
-}
-
-impl ProviderFactory for FixedFactory {
-    fn for_model(&self, _model: Option<&ModelId>) -> Arc<dyn Provider> {
-        Arc::clone(&self.provider)
-    }
-}
-
 impl WorkflowContext {
     /// Creates a run that shares one provider and one agent spec.
+    ///
+    /// The fixed provider ignores [`AgentOpts::with_model`].
     #[must_use]
     pub fn new(provider: Arc<dyn Provider>, spec: AgentSpec, limits: WorkflowLimits) -> Self {
-        Self::with_factory(Arc::new(FixedFactory { provider }), spec, limits)
+        Self::with_factory(Arc::new(provider), spec, limits)
     }
 
     /// Creates a run whose provider is chosen per call.
@@ -229,43 +221,13 @@ impl WorkflowContext {
     /// rejects the call, and [`AgentCallError::Turn`] when the provider or the
     /// tool loop fails.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
-        let AgentOpts {
-            label,
-            model,
-            system,
-        } = opts;
-        let started = self.start(label).await?;
-        let spec = match self.apply_system(system) {
-            Ok(spec) => spec,
-            Err(error) => {
-                let error = AgentCallError::from(error);
-                self.finish(
-                    &started,
-                    AgentStatus::Failed,
-                    Usage::default(),
-                    Some(error.to_string()),
-                );
-                return Err(error);
-            }
-        };
-        let provider = self.inner.providers.for_model(model.as_ref());
-
-        match spec.run_once(provider.as_ref(), prompt).await {
-            Ok(run) => {
-                self.finish(&started, AgentStatus::Completed, run.result.usage, None);
-                Ok(run.result.final_text.as_str().to_owned())
-            }
-            Err(error) => {
-                let error = AgentCallError::from(error);
-                self.finish(
-                    &started,
-                    AgentStatus::Failed,
-                    Usage::default(),
-                    Some(error.to_string()),
-                );
-                Err(error)
-            }
-        }
+        let (started, spec, provider) = self.begin(opts).await?;
+        let outcome = spec
+            .run_once(provider.as_ref(), prompt)
+            .await
+            .map(|run| (run.result.final_text.as_str().to_owned(), run.result.usage))
+            .map_err(AgentCallError::from);
+        self.settle(&started, outcome)
     }
 
     /// Runs one structured agent against a fresh history.
@@ -282,43 +244,13 @@ impl WorkflowContext {
     where
         T: DeserializeOwned + JsonSchema,
     {
-        let AgentOpts {
-            label,
-            model,
-            system,
-        } = opts;
-        let started = self.start(label).await?;
-        let spec = match self.apply_system(system) {
-            Ok(spec) => spec,
-            Err(error) => {
-                let error = AgentCallError::from(error);
-                self.finish(
-                    &started,
-                    AgentStatus::Failed,
-                    Usage::default(),
-                    Some(error.to_string()),
-                );
-                return Err(error);
-            }
-        };
-        let provider = self.inner.providers.for_model(model.as_ref());
-
-        match spec.run_once_as::<T, _>(provider.as_ref(), prompt).await {
-            Ok(run) => {
-                self.finish(&started, AgentStatus::Completed, run.result.usage, None);
-                Ok(run.value)
-            }
-            Err(error) => {
-                let error = AgentCallError::from(error);
-                self.finish(
-                    &started,
-                    AgentStatus::Failed,
-                    Usage::default(),
-                    Some(error.to_string()),
-                );
-                Err(error)
-            }
-        }
+        let (started, spec, provider) = self.begin(opts).await?;
+        let outcome = spec
+            .run_once_as::<T, _>(provider.as_ref(), prompt)
+            .await
+            .map(|run| (run.value, run.result.usage))
+            .map_err(AgentCallError::from);
+        self.settle(&started, outcome)
     }
 
     /// Fans `items` out through `run`, returning results in input order.
@@ -336,28 +268,32 @@ impl WorkflowContext {
         &self,
         items: I,
         concurrency: usize,
-        run: F,
+        mut run: F,
     ) -> Result<Vec<Result<T, AgentCallError>>, WorkflowError>
     where
         I: IntoIterator,
         I::IntoIter: Send,
         I::Item: Send,
         T: Send,
-        F: Fn(WorkflowContext, I::Item) -> Fut + Send,
+        F: FnMut(WorkflowContext, I::Item) -> Fut + Send,
         Fut: Future<Output = Result<T, AgentCallError>> + Send,
     {
         if concurrency == 0 {
             return Err(WorkflowError::InvalidConcurrency);
         }
-        let items: Vec<I::Item> = items.into_iter().collect();
-        if let Some(limit) = self.inner.limits.max_pipeline_items {
-            if items.len() > limit {
-                return Err(WorkflowError::TooManyItems {
-                    limit,
-                    count: items.len(),
-                });
+        let items: Vec<I::Item> = match self.inner.limits.max_pipeline_items {
+            Some(limit) => {
+                let kept: Vec<I::Item> = items.into_iter().take(limit.saturating_add(1)).collect();
+                if kept.len() > limit {
+                    return Err(WorkflowError::TooManyItems {
+                        limit,
+                        count: kept.len(),
+                    });
+                }
+                kept
             }
-        }
+            None => items.into_iter().collect(),
+        };
 
         let context = self.clone();
         let results = stream::iter(items)
@@ -375,6 +311,55 @@ impl WorkflowContext {
         match system {
             SystemOverride::Inherit => Ok(self.inner.spec.clone()),
             SystemOverride::Set(prompt) => self.inner.spec.with_system_prompt(prompt.as_ref()),
+        }
+    }
+
+    async fn begin(
+        &self,
+        opts: AgentOpts,
+    ) -> Result<(Started, AgentSpec, Arc<dyn Provider>), AgentCallError> {
+        let AgentOpts {
+            label,
+            model,
+            system,
+        } = opts;
+        let started = self.start(label).await?;
+        let spec = match self.apply_system(system) {
+            Ok(spec) => spec,
+            Err(error) => {
+                let error = AgentCallError::from(error);
+                self.finish(
+                    &started,
+                    AgentStatus::Failed,
+                    Usage::default(),
+                    Some(error.to_string()),
+                );
+                return Err(error);
+            }
+        };
+        let provider = self.inner.providers.for_model(model.as_ref());
+        Ok((started, spec, provider))
+    }
+
+    fn settle<T>(
+        &self,
+        started: &Started,
+        outcome: Result<(T, Usage), AgentCallError>,
+    ) -> Result<T, AgentCallError> {
+        match outcome {
+            Ok((value, usage)) => {
+                self.finish(started, AgentStatus::Completed, usage, None);
+                Ok(value)
+            }
+            Err(error) => {
+                self.finish(
+                    started,
+                    AgentStatus::Failed,
+                    Usage::default(),
+                    Some(error.to_string()),
+                );
+                Err(error)
+            }
         }
     }
 
@@ -468,7 +453,7 @@ impl WorkflowContext {
         self.inner
             .stats
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("stats are updated only in non-panicking critical sections")
     }
 }
 

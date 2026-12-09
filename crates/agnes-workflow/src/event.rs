@@ -1,6 +1,7 @@
 use agnes_provider::Usage;
 
 /// How an agent call ended.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentStatus {
     /// The agent produced a final answer.

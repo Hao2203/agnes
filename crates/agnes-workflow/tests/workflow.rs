@@ -14,6 +14,7 @@ use agnes_workflow::{
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tokio::sync::Notify;
 
 fn spec() -> AgentSpec {
     AgentSpec::builder()
@@ -149,6 +150,62 @@ impl Provider for SlowProvider {
 
     fn kind(&self) -> ProviderKind {
         ProviderKind::Mock
+    }
+}
+
+struct GateProvider {
+    model: ModelId,
+    started: Notify,
+    release: Notify,
+}
+
+impl GateProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("gate").expect("the test model id is valid"),
+            started: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for GateProvider {
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(text_response(prompt_text(&request), Usage::default()))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+struct CountingIter {
+    next: usize,
+    end: usize,
+    pulled: Arc<AtomicUsize>,
+}
+
+impl Iterator for CountingIter {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return None;
+        }
+        self.pulled.fetch_add(1, Ordering::SeqCst);
+        let value = self.next;
+        self.next += 1;
+        Some(value)
     }
 }
 
@@ -440,4 +497,63 @@ async fn the_semaphore_bounds_in_flight_agents() {
 
     assert!(results.iter().all(Result::is_ok));
     assert_eq!(provider.peak(), 2);
+}
+
+#[tokio::test]
+async fn cancelling_while_queued_rejects_the_waiting_call() {
+    let provider = Arc::new(GateProvider::new());
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits {
+            max_concurrent_agents: 1,
+            ..WorkflowLimits::default()
+        },
+    );
+
+    let first = context.agent(prompt("first"), AgentOpts::new());
+    let second = context.agent(prompt("second"), AgentOpts::new());
+    let cancel = async {
+        provider.started.notified().await;
+        tokio::task::yield_now().await;
+        context.cancel();
+        provider.release.notify_one();
+    };
+
+    let (first, second, ()) = tokio::join!(first, second, cancel);
+    assert_eq!(first.expect("the running call finishes"), "first");
+    assert!(matches!(second, Err(AgentCallError::Cancelled)));
+
+    let stats = context.stats();
+    assert_eq!(stats.agents_started, 1);
+    assert_eq!(stats.agents_completed, 1);
+    assert_eq!(stats.agents_cancelled, 1);
+}
+
+#[tokio::test]
+async fn pipeline_stops_reading_after_the_limit() {
+    let context = echo_context(WorkflowLimits {
+        max_pipeline_items: Some(2),
+        ..WorkflowLimits::default()
+    });
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let items = CountingIter {
+        next: 0,
+        end: 1_000,
+        pulled: Arc::clone(&pulled),
+    };
+
+    let error = context
+        .pipeline(items, 2, |context, value| async move {
+            context
+                .agent(prompt(&value.to_string()), AgentOpts::new())
+                .await
+        })
+        .await
+        .expect_err("the input is too large");
+
+    assert!(matches!(
+        error,
+        WorkflowError::TooManyItems { limit: 2, count: 3 }
+    ));
+    assert_eq!(pulled.load(Ordering::SeqCst), 3);
 }
