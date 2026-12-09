@@ -1,0 +1,55 @@
+use agnes_provider::Usage;
+
+/// How an agent call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStatus {
+    /// The agent produced a final answer.
+    Completed,
+    /// The agent failed before producing an answer.
+    Failed,
+    /// The call was rejected because the run was cancelled.
+    Cancelled,
+}
+
+/// An observation emitted while a workflow runs.
+///
+/// Events are delivered through a broadcast channel: subscribers only see
+/// events emitted after they called [`crate::WorkflowContext::subscribe`], and
+/// slow subscribers may miss older events when the channel is full.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkflowEvent {
+    /// An agent acquired a concurrency slot and is about to call the provider.
+    AgentStarted {
+        /// Run-wide sequence number, starting at one.
+        seq: u64,
+        /// Human-readable label for the call.
+        label: String,
+        /// Phase names from outermost to innermost.
+        phase: Vec<String>,
+    },
+    /// An agent finished, successfully or not.
+    AgentFinished {
+        /// Run-wide sequence number matching [`Self::AgentStarted`].
+        seq: u64,
+        /// Human-readable label for the call.
+        label: String,
+        /// Phase names from outermost to innermost.
+        phase: Vec<String>,
+        /// How the call ended.
+        status: AgentStatus,
+        /// Token usage of a completed call; zero when the call failed.
+        usage: Usage,
+        /// Wall-clock time spent inside the agent, excluding queueing.
+        duration_ms: u64,
+        /// Rendered error when `status` is not [`AgentStatus::Completed`].
+        error: Option<String>,
+    },
+    /// A free-form message attached to the current phase.
+    Log {
+        /// Phase names from outermost to innermost.
+        phase: Vec<String>,
+        /// The message.
+        message: String,
+    },
+}

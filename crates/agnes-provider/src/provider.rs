@@ -163,6 +163,32 @@ where
     }
 }
 
+/// Creates provider handles for individual calls.
+///
+/// A workflow uses a factory when different calls may target different
+/// models. An `Arc<P>` where `P: Provider` is itself a factory that always
+/// returns the same provider and ignores the requested model; backends that
+/// can be rebuilt for another model implement this trait directly.
+pub trait ProviderFactory: Send + Sync {
+    /// Returns a provider for `model`, or the factory's default when `None`.
+    fn for_model(&self, model: Option<&ModelId>) -> std::sync::Arc<dyn Provider>;
+}
+
+impl<P> ProviderFactory for std::sync::Arc<P>
+where
+    P: Provider + 'static,
+{
+    fn for_model(&self, _model: Option<&ModelId>) -> std::sync::Arc<dyn Provider> {
+        <std::sync::Arc<P> as Clone>::clone(self) as std::sync::Arc<dyn Provider>
+    }
+}
+
+impl ProviderFactory for std::sync::Arc<dyn Provider> {
+    fn for_model(&self, _model: Option<&ModelId>) -> std::sync::Arc<dyn Provider> {
+        std::sync::Arc::clone(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use agnes_message::Context;

@@ -1,0 +1,443 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use agnes_agent::{AgentSpec, ContentBlock, Prompt, Role, Text};
+use agnes_provider::{
+    CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, ProviderFactory,
+    ProviderKind, StopReason, Usage,
+};
+use agnes_workflow::{
+    AgentCallError, AgentOpts, AgentStatus, WorkflowContext, WorkflowError, WorkflowEvent,
+    WorkflowLimits,
+};
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+fn spec() -> AgentSpec {
+    AgentSpec::builder()
+        .build()
+        .expect("the test spec is valid")
+}
+
+fn workflow(provider: Arc<dyn Provider>, limits: WorkflowLimits) -> WorkflowContext {
+    WorkflowContext::new(provider, spec(), limits)
+}
+
+fn echo_context(limits: WorkflowLimits) -> WorkflowContext {
+    workflow(Arc::new(EchoProvider::new()), limits)
+}
+
+fn prompt(value: &str) -> Prompt {
+    Prompt::try_from(value).expect("the test prompt is valid")
+}
+
+struct EchoProvider {
+    model: ModelId,
+    usage: Usage,
+}
+
+impl EchoProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("echo").expect("the test model id is valid"),
+            usage: Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for EchoProvider {
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let value = prompt_text(&request);
+        if value == "fail" {
+            return Err(ProviderError::Transport {
+                message: Text::from("boom"),
+            });
+        }
+        Ok(text_response(value, self.usage))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+struct WeatherProvider {
+    model: ModelId,
+}
+
+impl WeatherProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("weather").expect("the test model id is valid"),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for WeatherProvider {
+    async fn complete(
+        &self,
+        _request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        Ok(text_response(
+            r#"{"city":"Paris"}"#,
+            Usage {
+                input_tokens: 5,
+                output_tokens: 2,
+            },
+        ))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+struct SlowProvider {
+    model: ModelId,
+    current: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl SlowProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("slow").expect("the test model id is valid"),
+            current: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Provider for SlowProvider {
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let current = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(current, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.current.fetch_sub(1, Ordering::SeqCst);
+        Ok(text_response(prompt_text(&request), Usage::default()))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+struct RoutingFactory;
+
+impl ProviderFactory for RoutingFactory {
+    fn for_model(&self, model: Option<&ModelId>) -> Arc<dyn Provider> {
+        let model = model.cloned().unwrap_or_else(|| {
+            ModelId::try_from("default").expect("the default model id is valid")
+        });
+        Arc::new(NamedProvider { model })
+    }
+}
+
+struct NamedProvider {
+    model: ModelId,
+}
+
+#[async_trait]
+impl Provider for NamedProvider {
+    async fn complete(
+        &self,
+        _request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        Ok(text_response(self.model.as_str(), Usage::default()))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+fn prompt_text(request: &CompletionRequest<'_>) -> String {
+    request
+        .messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == Role::User)
+        .find_map(|message| {
+            message.content.iter().find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str().to_owned()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn text_response(value: impl Into<String>, usage: Usage) -> CompletionResponse {
+    CompletionResponse {
+        content: vec![ContentBlock::Text {
+            text: Text::from(value.into()),
+        }],
+        stop_reason: StopReason::EndTurn,
+        usage,
+    }
+}
+
+#[tokio::test]
+async fn pipeline_preserves_order_and_isolates_failures() {
+    let context = echo_context(WorkflowLimits::default());
+    let results = context
+        .pipeline(["one", "fail", "three"], 3, |context, value| async move {
+            context.agent(prompt(value), AgentOpts::new()).await
+        })
+        .await
+        .expect("the pipeline itself should succeed");
+
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].as_ref().expect("one succeeds"), "one");
+    assert!(matches!(&results[1], Err(AgentCallError::Turn(_))));
+    assert_eq!(results[2].as_ref().expect("three succeeds"), "three");
+
+    let stats = context.stats();
+    assert_eq!(stats.agents_started, 3);
+    assert_eq!(stats.agents_completed, 2);
+    assert_eq!(stats.agents_failed, 1);
+    assert_eq!(stats.agents_cancelled, 0);
+    assert_eq!(stats.agents_rejected, 0);
+    assert_eq!(
+        stats.usage,
+        Usage {
+            input_tokens: 6,
+            output_tokens: 4,
+        }
+    );
+}
+
+#[tokio::test]
+async fn events_carry_labels_phases_and_statuses() {
+    let context = echo_context(WorkflowLimits::default());
+    let mut events = context.subscribe();
+    let review = context.phase("review");
+    review.log("starting");
+
+    let value = review
+        .agent(prompt("hi"), AgentOpts::new().with_label("greeter"))
+        .await
+        .expect("the agent should answer");
+    assert_eq!(value, "hi");
+
+    match events.recv().await.expect("the log event is buffered") {
+        WorkflowEvent::Log { phase, message } => {
+            assert_eq!(phase, ["review"]);
+            assert_eq!(message, "starting");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    match events.recv().await.expect("the start event is buffered") {
+        WorkflowEvent::AgentStarted { seq, label, phase } => {
+            assert_eq!(seq, 1);
+            assert_eq!(label, "greeter");
+            assert_eq!(phase, ["review"]);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    match events.recv().await.expect("the finish event is buffered") {
+        WorkflowEvent::AgentFinished {
+            seq,
+            label,
+            phase,
+            status,
+            usage,
+            error,
+            ..
+        } => {
+            assert_eq!(seq, 1);
+            assert_eq!(label, "greeter");
+            assert_eq!(phase, ["review"]);
+            assert_eq!(status, AgentStatus::Completed);
+            assert_eq!(
+                usage,
+                Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                }
+            );
+            assert!(error.is_none());
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+struct Weather {
+    city: String,
+}
+
+#[tokio::test]
+async fn agent_as_returns_the_parsed_value() {
+    let context = workflow(Arc::new(WeatherProvider::new()), WorkflowLimits::default());
+    let weather: Weather = context
+        .agent_as(prompt("weather"), AgentOpts::new())
+        .await
+        .expect("the model should produce valid JSON");
+
+    assert_eq!(
+        weather,
+        Weather {
+            city: "Paris".to_owned(),
+        }
+    );
+    assert_eq!(context.stats().agents_completed, 1);
+    assert_eq!(
+        context.stats().usage,
+        Usage {
+            input_tokens: 5,
+            output_tokens: 2,
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_factory_can_route_calls_to_models() {
+    let context =
+        WorkflowContext::with_factory(Arc::new(RoutingFactory), spec(), WorkflowLimits::default());
+
+    let model = ModelId::try_from("small").expect("the test model id is valid");
+    let value = context
+        .agent(prompt("hi"), AgentOpts::new().with_model(model))
+        .await
+        .expect("the routed agent should answer");
+    assert_eq!(value, "small");
+
+    let value = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect("the default agent should answer");
+    assert_eq!(value, "default");
+}
+
+#[tokio::test]
+async fn cancellation_rejects_new_calls() {
+    let context = echo_context(WorkflowLimits::default());
+    context.cancel();
+    assert!(context.is_cancelled());
+
+    let error = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect_err("a cancelled run must reject the call");
+    assert!(matches!(error, AgentCallError::Cancelled));
+    let stats = context.stats();
+    assert_eq!(stats.agents_started, 0);
+    assert_eq!(stats.agents_cancelled, 1);
+}
+
+#[tokio::test]
+async fn the_agent_budget_rejects_later_calls() {
+    let context = echo_context(WorkflowLimits {
+        max_agents: Some(1),
+        ..WorkflowLimits::default()
+    });
+    context
+        .agent(prompt("one"), AgentOpts::new())
+        .await
+        .expect("the first call fits the budget");
+
+    let error = context
+        .agent(prompt("two"), AgentOpts::new())
+        .await
+        .expect_err("the second call exceeds the budget");
+    match error {
+        AgentCallError::Workflow(WorkflowError::AgentBudgetExceeded { limit, requested }) => {
+            assert_eq!(limit, 1);
+            assert_eq!(requested, 2);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let stats = context.stats();
+    assert_eq!(stats.agents_started, 1);
+    assert_eq!(stats.agents_rejected, 1);
+}
+
+#[tokio::test]
+async fn pipeline_enforces_its_limits() {
+    let context = echo_context(WorkflowLimits {
+        max_pipeline_items: Some(2),
+        ..WorkflowLimits::default()
+    });
+
+    let error = context
+        .pipeline(["a", "b", "c"], 2, |context, value| async move {
+            context.agent(prompt(value), AgentOpts::new()).await
+        })
+        .await
+        .expect_err("three items exceed the limit");
+    match error {
+        WorkflowError::TooManyItems { limit, count } => {
+            assert_eq!(limit, 2);
+            assert_eq!(count, 3);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let error = context
+        .pipeline(["a"], 0, |context, value| async move {
+            context.agent(prompt(value), AgentOpts::new()).await
+        })
+        .await
+        .expect_err("zero concurrency is invalid");
+    assert!(matches!(error, WorkflowError::InvalidConcurrency));
+}
+
+#[tokio::test]
+async fn the_semaphore_bounds_in_flight_agents() {
+    let provider = Arc::new(SlowProvider::new());
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits {
+            max_concurrent_agents: 2,
+            ..WorkflowLimits::default()
+        },
+    );
+
+    let results = context
+        .pipeline(0..6, 6, |context, value| async move {
+            context
+                .agent(prompt(&value.to_string()), AgentOpts::new())
+                .await
+        })
+        .await
+        .expect("the pipeline itself should succeed");
+
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(provider.peak(), 2);
+}

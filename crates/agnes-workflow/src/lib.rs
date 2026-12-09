@@ -1,0 +1,53 @@
+//! Orchestrates many isolated subagents from Rust code.
+//!
+//! A [`WorkflowContext`] pairs a provider (or a provider factory) with an
+//! [`AgentSpec`] and runs each [`WorkflowContext::agent`] call against a fresh
+//! history. Fan-out goes
+//! through [`WorkflowContext::pipeline`], which preserves input order while
+//! running a bounded number of calls at once.
+//!
+//! ```
+//! # use std::sync::Arc;
+//! # use agnes_agent::{AgentSpec, Prompt};
+//! # use agnes_provider::MockProvider;
+//! # use agnes_workflow::{AgentOpts, WorkflowContext, WorkflowLimits};
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! let context = WorkflowContext::new(
+//!     Arc::new(MockProvider::new()),
+//!     AgentSpec::builder().build().unwrap(),
+//!     WorkflowLimits::default(),
+//! );
+//!
+//! let results = context
+//!     .pipeline(["a", "b"], 2, |context, value| async move {
+//!         context
+//!             .agent(Prompt::try_from(value).unwrap(), AgentOpts::new())
+//!             .await
+//!     })
+//!     .await
+//!     .unwrap();
+//!
+//! assert_eq!(results.len(), 2);
+//! # }
+//! ```
+//!
+//! Every call gets its own history, so subagents cannot see each other's
+//! messages. Usage is aggregated in [`WorkflowContext::stats`], and calls can
+//! be observed through [`WorkflowContext::subscribe`] or stopped through
+//! [`WorkflowContext::cancel`].
+
+mod context;
+mod error;
+mod event;
+mod limits;
+
+pub use agnes_agent::{
+    AgentError, AgentRun, AgentSpec, BuildError, Prompt, PromptError, StructuredAgentRun,
+    TurnError, TurnResult,
+};
+pub use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
+pub use context::{AgentOpts, RunStats, WorkflowContext};
+pub use error::{AgentCallError, WorkflowError};
+pub use event::{AgentStatus, WorkflowEvent};
+pub use limits::WorkflowLimits;

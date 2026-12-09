@@ -16,7 +16,9 @@ use agnes_message::{Prompt, Text};
 use agnes_provider::Provider;
 use agnes_skill::SkillSet;
 use agnes_tool::{Tool, ToolRegistry};
-use agnes_turn::{StructuredOutputError, TurnEngine, TurnError, TurnResult};
+use agnes_turn::{
+    DEFAULT_MAX_ITERATIONS, StructuredOutputError, TurnEngine, TurnError, TurnResult,
+};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -52,7 +54,8 @@ pub struct AgentSpec {
     system_prompt: Option<Prompt>,
     tools: ToolRegistry,
     skills: SkillSet,
-    engine: TurnEngine,
+    max_output: NonZeroU32,
+    max_iterations: usize,
 }
 
 impl AgentSpec {
@@ -83,13 +86,54 @@ impl AgentSpec {
     /// The per-response output token budget.
     #[must_use]
     pub fn max_output(&self) -> u32 {
-        self.engine.max_tokens()
+        self.max_output.get()
     }
 
     /// The round-trip cap for one turn.
     #[must_use]
     pub fn max_iterations(&self) -> usize {
-        self.engine.max_iterations()
+        self.max_iterations
+    }
+
+    /// Returns a copy with a different base system prompt.
+    ///
+    /// The skill catalog is recomposed onto the new prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError`] when the composed prompt is too long.
+    pub fn with_system_prompt(&self, prompt: Option<&Prompt>) -> Result<Self, BuildError> {
+        let system_prompt = composed_system_prompt(prompt, &self.skills)?;
+        Ok(Self {
+            system_prompt,
+            ..self.clone()
+        })
+    }
+
+    /// Returns a copy with a different output token budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::InvalidMaxOutput`] when `max_output` is zero.
+    pub fn with_max_output(&self, max_output: u32) -> Result<Self, BuildError> {
+        let max_output = NonZeroU32::new(max_output).ok_or(BuildError::InvalidMaxOutput)?;
+        Ok(Self {
+            max_output,
+            ..self.clone()
+        })
+    }
+
+    /// Returns a copy with a different round-trip cap.
+    #[must_use = "the derived spec is the result"]
+    pub fn with_max_iterations(&self, max_iterations: usize) -> Self {
+        Self {
+            max_iterations,
+            ..self.clone()
+        }
+    }
+
+    fn engine(&self) -> TurnEngine {
+        TurnEngine::new(self.max_output).with_max_iterations(self.max_iterations)
     }
 
     /// Runs one turn with a fresh history and returns that history.
@@ -176,7 +220,7 @@ impl AgentSpec {
     where
         P: Provider + ?Sized,
     {
-        self.engine
+        self.engine()
             .run(
                 provider,
                 &self.tools,
@@ -246,7 +290,7 @@ impl AgentSpec {
     where
         P: Provider + ?Sized,
     {
-        self.engine
+        self.engine()
             .run_with_schema(
                 provider,
                 &self.tools,
@@ -350,15 +394,12 @@ impl AgentSpecBuilder {
             tools.push(Arc::new(skill_tool::SkillTool::new(self.skills.clone())) as Arc<dyn Tool>);
         }
         let tools = ToolRegistry::from_shared(tools)?;
-        let mut engine = TurnEngine::new(max_tokens);
-        if let Some(max_iterations) = self.max_iterations {
-            engine = engine.with_max_iterations(max_iterations);
-        }
         Ok(AgentSpec {
             system_prompt,
             tools,
             skills: self.skills,
-            engine,
+            max_output: max_tokens,
+            max_iterations: self.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
         })
     }
 }

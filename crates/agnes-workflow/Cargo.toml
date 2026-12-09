@@ -1,0 +1,21 @@
+[package]
+name = "agnes-workflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agnes-agent = { path = "../agnes-agent" }
+agnes-provider = { path = "../agnes-provider" }
+futures-util = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "sync"] }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

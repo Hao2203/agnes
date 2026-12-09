@@ -878,6 +878,13 @@ v1 行为：工具调用等待运行结束，返回最终报告。父模型的�
 
 M1 的关键验收：**中间结果不进入父上下文，只返回最终报告**；并发扇出的结果顺序稳定；单项失败不炸整体。
 
+### 14.1 实现进度（2026-12-09）
+
+- **M0 已完成**：`TurnResult.usage`、`impl Provider for Arc<P>`、`History` 为唯一日志且 `Context` 是其视图、`AgentSpec` + 不借用历史的 `run_once`/`run_once_as`。
+- **M1 已完成基础部分**：新 crate `agnes-workflow` 提供 `WorkflowContext`、`agent`/`agent_as`、有序 `pipeline`、全局并发信号量、run 级 agent 预算、pipeline 输入上限、`WorkflowEvent` 广播、`RunStats`、取消（拒绝新调用与排队中的调用）。
+- **M1 尚未完成**：in-flight 调用的硬取消、run 级 token/成本预算、重试与停滞检测。
+- **M2 部分完成**：`AgentSpec` 可按调用派生 system prompt；`ProviderFactory` 已接入 `AgentOpts::with_model`，但除 mock 外的具体后端工厂尚未实现；`AgentProfile`、工具裁剪、结构化重试次数配置未做。
+
 ---
 
 ## 15. 未决问题
