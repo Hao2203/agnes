@@ -59,4 +59,10 @@ pub enum AgentCallError {
     /// The call was rejected by a workflow limit.
     #[error(transparent)]
     Workflow(#[from] WorkflowError),
+    /// One attempt exceeded the configured agent timeout.
+    #[error("agent call exceeded the timeout of {after_ms} ms")]
+    Timeout {
+        /// The configured timeout in milliseconds.
+        after_ms: u64,
+    },
 }

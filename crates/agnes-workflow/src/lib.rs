@@ -35,7 +35,9 @@
 //! Every call gets its own history, so subagents cannot see each other's
 //! messages. Usage is aggregated in [`WorkflowContext::stats`], and calls can
 //! be observed through [`WorkflowContext::subscribe`] or stopped through
-//! [`WorkflowContext::cancel`].
+//! [`WorkflowContext::cancel`]. Transient provider failures are retried with
+//! exponential backoff, and [`WorkflowLimits::agent_timeout`] bounds each
+//! attempt.
 
 mod context;
 mod error;

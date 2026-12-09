@@ -8,8 +8,8 @@ use agnes_provider::{
     ProviderKind, StopReason, Usage,
 };
 use agnes_workflow::{
-    AgentCallError, AgentOpts, AgentStatus, WorkflowContext, WorkflowError, WorkflowEvent,
-    WorkflowLimits,
+    AgentCallError, AgentOpts, AgentStatus, TurnError, WorkflowContext, WorkflowError,
+    WorkflowEvent, WorkflowLimits,
 };
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -215,6 +215,91 @@ impl Iterator for CountingIter {
     }
 }
 
+struct FlakyProvider {
+    model: ModelId,
+    remaining_failures: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+impl FlakyProvider {
+    fn new(failures: usize) -> Self {
+        Self {
+            model: ModelId::try_from("flaky").expect("the test model id is valid"),
+            remaining_failures: AtomicUsize::new(failures),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Provider for FlakyProvider {
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.remaining_failures.load(Ordering::SeqCst) > 0 {
+            self.remaining_failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(ProviderError::Transport {
+                message: Text::from("flaky"),
+            });
+        }
+        Ok(text_response(prompt_text(&request), Usage::default()))
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+struct RejectProvider {
+    model: ModelId,
+    calls: AtomicUsize,
+}
+
+impl RejectProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("reject").expect("the test model id is valid"),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Provider for RejectProvider {
+    async fn complete(
+        &self,
+        _request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(ProviderError::Status {
+            status: 400,
+            body: Text::from("bad request"),
+        })
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
 struct RoutingFactory;
 
 impl ProviderFactory for RoutingFactory {
@@ -275,7 +360,7 @@ fn text_response(value: impl Into<String>, usage: Usage) -> CompletionResponse {
 
 #[tokio::test]
 async fn pipeline_preserves_order_and_isolates_failures() {
-    let context = echo_context(WorkflowLimits::default());
+    let context = echo_context(WorkflowLimits::default().with_max_attempts(1));
     let results = context
         .pipeline(["one", "fail", "three"], 3, |context, value| async move {
             context.agent(prompt(value), AgentOpts::new()).await
@@ -387,6 +472,106 @@ async fn agent_as_returns_the_parsed_value() {
             output_tokens: 2,
         }
     );
+}
+
+#[tokio::test]
+async fn transient_failures_are_retried() {
+    let provider = Arc::new(FlakyProvider::new(1));
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default().with_retry_base_delay(Duration::from_millis(1)),
+    );
+    let mut events = context.subscribe();
+
+    let value = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect("the retry should succeed");
+    assert_eq!(value, "hi");
+    assert_eq!(provider.calls(), 2);
+
+    let stats = context.stats();
+    assert_eq!(stats.retries, 1);
+    assert_eq!(stats.agents_completed, 1);
+
+    assert!(matches!(
+        events.recv().await,
+        Ok(WorkflowEvent::AgentStarted { .. })
+    ));
+    assert!(matches!(
+        events.recv().await,
+        Ok(WorkflowEvent::AgentRetried { attempt: 1, .. })
+    ));
+    assert!(matches!(
+        events.recv().await,
+        Ok(WorkflowEvent::AgentFinished {
+            status: AgentStatus::Completed,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn retries_stop_at_the_attempt_limit() {
+    let provider = Arc::new(FlakyProvider::new(10));
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default()
+            .with_max_attempts(2)
+            .with_retry_base_delay(Duration::from_millis(1)),
+    );
+
+    let error = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect_err("all attempts should fail");
+    assert!(matches!(
+        error,
+        AgentCallError::Turn(TurnError::Provider(_))
+    ));
+    assert_eq!(provider.calls(), 2);
+
+    let stats = context.stats();
+    assert_eq!(stats.retries, 1);
+    assert_eq!(stats.agents_failed, 1);
+}
+
+#[tokio::test]
+async fn client_errors_are_not_retried() {
+    let provider = Arc::new(RejectProvider::new());
+    let context = workflow(provider.clone(), WorkflowLimits::default());
+
+    let error = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect_err("a 400 response is not retryable");
+    assert!(matches!(
+        error,
+        AgentCallError::Turn(TurnError::Provider(_))
+    ));
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(context.stats().retries, 0);
+}
+
+#[tokio::test]
+async fn each_attempt_has_a_timeout() {
+    let provider = Arc::new(SlowProvider::new());
+    let context = workflow(
+        provider,
+        WorkflowLimits::default()
+            .with_max_attempts(1)
+            .with_agent_timeout(Duration::from_millis(1)),
+    );
+
+    let error = context
+        .agent(prompt("hi"), AgentOpts::new())
+        .await
+        .expect_err("the attempt should time out");
+    match error {
+        AgentCallError::Timeout { after_ms } => assert_eq!(after_ms, 1),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(context.stats().agents_failed, 1);
 }
 
 #[tokio::test]

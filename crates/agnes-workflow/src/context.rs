@@ -2,11 +2,10 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use agnes_agent::{AgentSpec, Prompt};
-use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
-use futures_util::FutureExt;
+use agnes_agent::{AgentError, AgentSpec, Prompt, TurnError};
+use agnes_provider::{ModelId, Provider, ProviderError, ProviderFactory, Usage};
 use futures_util::stream::{self, StreamExt};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -84,6 +83,8 @@ pub struct RunStats {
     pub agents_cancelled: u64,
     /// Calls rejected because an agent or token budget was exhausted.
     pub agents_rejected: u64,
+    /// Attempts that failed with a retryable error and were run again.
+    pub retries: u64,
     /// Usage reported by successful provider round trips.
     ///
     /// Calls that failed or were cancelled mid-turn report no usage, so this
@@ -235,11 +236,17 @@ impl WorkflowContext {
     /// tool loop fails.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
         let (started, spec, provider) = self.begin(opts).await?;
-        let turn = spec.run_once(provider.as_ref(), prompt).map(|result| {
-            result
-                .map(|run| (run.result.final_text.as_str().to_owned(), run.result.usage))
-                .map_err(AgentCallError::from)
-        });
+        let turn = || {
+            let spec = spec.clone();
+            let provider = Arc::clone(&provider);
+            let prompt = prompt.clone();
+            async move {
+                spec.run_once(provider.as_ref(), prompt)
+                    .await
+                    .map(|run| (run.result.final_text.as_str().to_owned(), run.result.usage))
+                    .map_err(AgentCallError::from)
+            }
+        };
         self.run_turn(&started, turn).await
     }
 
@@ -258,13 +265,17 @@ impl WorkflowContext {
         T: DeserializeOwned + JsonSchema,
     {
         let (started, spec, provider) = self.begin(opts).await?;
-        let turn = spec
-            .run_once_as::<T, _>(provider.as_ref(), prompt)
-            .map(|result| {
-                result
+        let turn = || {
+            let spec = spec.clone();
+            let provider = Arc::clone(&provider);
+            let prompt = prompt.clone();
+            async move {
+                spec.run_once_as::<T, _>(provider.as_ref(), prompt)
+                    .await
                     .map(|run| (run.value, run.result.usage))
                     .map_err(AgentCallError::from)
-            });
+            }
+        };
         self.run_turn(&started, turn).await
     }
 
@@ -356,17 +367,86 @@ impl WorkflowContext {
         Ok((started, spec, provider))
     }
 
-    async fn run_turn<T>(
+    async fn run_turn<T, F, Fut>(
         &self,
         started: &Started,
-        turn: impl Future<Output = Result<(T, Usage), AgentCallError>>,
+        mut make_turn: F,
+    ) -> Result<T, AgentCallError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<(T, Usage), AgentCallError>>,
+    {
+        let max_attempts = self.inner.limits.max_attempts.max(1);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let outcome = tokio::select! {
+                biased;
+                result = self.with_timeout(make_turn()) => result,
+                () = self.cancelled() => Err(AgentCallError::Cancelled),
+            };
+            match outcome {
+                Ok(value) => return self.settle(started, Ok(value)),
+                Err(error) if attempt < max_attempts && is_retryable(&error) => {
+                    let delay = self.retry_delay(attempt);
+                    self.record_retry(started, attempt, delay, &error);
+                    if self.sleep(delay).await.is_err() {
+                        return self.settle(started, Err(AgentCallError::Cancelled));
+                    }
+                }
+                Err(error) => return self.settle(started, Err(error)),
+            }
+        }
+    }
+
+    async fn with_timeout<T>(
+        &self,
+        turn: impl Future<Output = Result<T, AgentCallError>>,
     ) -> Result<T, AgentCallError> {
-        let outcome = tokio::select! {
-            biased;
-            result = turn => result,
-            () = self.cancelled() => Err(AgentCallError::Cancelled),
+        let Some(duration) = self.inner.limits.agent_timeout else {
+            return turn.await;
         };
-        self.settle(started, outcome)
+        tokio::time::timeout(duration, turn)
+            .await
+            .map_err(|_| AgentCallError::Timeout {
+                after_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            })?
+    }
+
+    async fn sleep(&self, delay: Duration) -> Result<(), AgentCallError> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Err(AgentCallError::Cancelled),
+            () = tokio::time::sleep(delay) => Ok(()),
+        }
+    }
+
+    fn retry_delay(&self, attempt: u32) -> Duration {
+        const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+        let factor = 1_u32 << attempt.saturating_sub(1).min(16);
+        self.inner
+            .limits
+            .retry_base_delay
+            .saturating_mul(factor)
+            .min(MAX_RETRY_DELAY)
+    }
+
+    fn record_retry(
+        &self,
+        started: &Started,
+        attempt: u32,
+        delay: Duration,
+        error: &AgentCallError,
+    ) {
+        self.stats_mut().retries += 1;
+        let _ = self.inner.events.send(WorkflowEvent::AgentRetried {
+            seq: started.seq,
+            label: started.label.clone(),
+            phase: self.phase.to_vec(),
+            attempt,
+            delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            error: error.to_string(),
+        });
     }
 
     fn settle<T>(
@@ -496,6 +576,27 @@ impl WorkflowContext {
             .stats
             .lock()
             .expect("stats are updated only in non-panicking critical sections")
+    }
+}
+
+fn is_retryable(error: &AgentCallError) -> bool {
+    match error {
+        AgentCallError::Timeout { .. } => true,
+        AgentCallError::Turn(error) | AgentCallError::Agent(AgentError::Turn(error)) => {
+            is_retryable_turn(error)
+        }
+        _ => false,
+    }
+}
+
+fn is_retryable_turn(error: &TurnError) -> bool {
+    let TurnError::Provider(error) = error else {
+        return false;
+    };
+    match error {
+        ProviderError::Transport { .. } => true,
+        ProviderError::Status { status, .. } => *status == 429 || *status >= 500,
+        _ => false,
     }
 }
 

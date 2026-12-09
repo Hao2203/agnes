@@ -29,6 +29,21 @@ pub enum WorkflowEvent {
         /// Phase names from outermost to innermost.
         phase: Vec<String>,
     },
+    /// An attempt failed with a retryable error and will run again.
+    AgentRetried {
+        /// Run-wide sequence number matching [`Self::AgentStarted`].
+        seq: u64,
+        /// Human-readable label for the call.
+        label: String,
+        /// Phase names from outermost to innermost.
+        phase: Vec<String>,
+        /// The one-based number of the attempt that failed.
+        attempt: u32,
+        /// Backoff applied before the next attempt.
+        delay_ms: u64,
+        /// Rendered failure.
+        error: String,
+    },
     /// An agent finished, successfully or not.
     AgentFinished {
         /// Run-wide sequence number matching [`Self::AgentStarted`].

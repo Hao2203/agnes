@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 /// Bounds on one workflow run.
 ///
 /// The default allows four subagents at once, with no run-wide agent or token
@@ -27,6 +29,20 @@ pub struct WorkflowLimits {
     /// limit. Failed or cancelled calls report no usage, so the accounted
     /// total is a lower bound on backend usage.
     pub max_total_tokens: Option<u64>,
+    /// Maximum attempts for one agent call, including the first.
+    ///
+    /// Only transient failures are retried: transport errors, HTTP 429, HTTP
+    /// 5xx, and timeouts. A value of zero is treated as one.
+    pub max_attempts: u32,
+    /// Base delay for exponential retry backoff.
+    ///
+    /// Attempt `n` waits `retry_base_delay * 2^(n-1)`, capped at five seconds.
+    pub retry_base_delay: Duration,
+    /// Maximum wall-clock time for one attempt, if any.
+    ///
+    /// A timed-out attempt is dropped and can be retried. This bounds a stuck
+    /// turn; it is not a progress-based stall detector.
+    pub agent_timeout: Option<Duration>,
 }
 
 impl WorkflowLimits {
@@ -57,6 +73,27 @@ impl WorkflowLimits {
         self.max_total_tokens = Some(max_total_tokens);
         self
     }
+
+    /// Sets the maximum attempts per agent call.
+    #[must_use]
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = max_attempts;
+        self
+    }
+
+    /// Sets the base delay for retry backoff.
+    #[must_use]
+    pub fn with_retry_base_delay(mut self, retry_base_delay: Duration) -> Self {
+        self.retry_base_delay = retry_base_delay;
+        self
+    }
+
+    /// Sets the per-attempt wall-clock timeout.
+    #[must_use]
+    pub fn with_agent_timeout(mut self, agent_timeout: Duration) -> Self {
+        self.agent_timeout = Some(agent_timeout);
+        self
+    }
 }
 
 impl Default for WorkflowLimits {
@@ -66,6 +103,9 @@ impl Default for WorkflowLimits {
             max_agents: None,
             max_pipeline_items: None,
             max_total_tokens: None,
+            max_attempts: 3,
+            retry_base_delay: Duration::from_millis(200),
+            agent_timeout: None,
         }
     }
 }
