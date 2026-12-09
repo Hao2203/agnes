@@ -70,6 +70,7 @@ impl AgentOpts {
 }
 
 /// Aggregated counters for one workflow run.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunStats {
     /// Agent calls that acquired a concurrency slot.
@@ -81,7 +82,7 @@ pub struct RunStats {
     /// Calls that ended without a result because the run was cancelled,
     /// whether they were waiting for a slot or already running.
     pub agents_cancelled: u64,
-    /// Calls rejected because the agent budget was exhausted.
+    /// Calls rejected because an agent or token budget was exhausted.
     pub agents_rejected: u64,
     /// Usage reported by successful provider round trips.
     ///
@@ -362,8 +363,8 @@ impl WorkflowContext {
     ) -> Result<T, AgentCallError> {
         let outcome = tokio::select! {
             biased;
-            () = self.cancelled() => Err(AgentCallError::Cancelled),
             result = turn => result,
+            () = self.cancelled() => Err(AgentCallError::Cancelled),
         };
         self.settle(started, outcome)
     }
@@ -395,13 +396,7 @@ impl WorkflowContext {
             self.stats_mut().agents_cancelled += 1;
             return Err(AgentCallError::Cancelled);
         }
-        if let Some(limit) = self.inner.limits.max_total_tokens {
-            let used = self.stats().total_tokens();
-            if used >= limit {
-                self.stats_mut().agents_rejected += 1;
-                return Err(WorkflowError::TokenBudgetExceeded { limit, used }.into());
-            }
-        }
+        self.check_token_budget()?;
         let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(limit) = self.inner.limits.max_agents {
             let limit64 = u64::try_from(limit).unwrap_or(u64::MAX);
@@ -426,6 +421,7 @@ impl WorkflowContext {
             self.stats_mut().agents_cancelled += 1;
             return Err(AgentCallError::Cancelled);
         }
+        self.check_token_budget()?;
         let started = Instant::now();
         let label = label.unwrap_or_else(|| format!("agent-{seq}"));
         self.stats_mut().agents_started += 1;
@@ -441,6 +437,18 @@ impl WorkflowContext {
             began: started,
             _permit: permit,
         })
+    }
+
+    fn check_token_budget(&self) -> Result<(), AgentCallError> {
+        let Some(limit) = self.inner.limits.max_total_tokens else {
+            return Ok(());
+        };
+        let used = self.stats().total_tokens();
+        if used >= limit {
+            self.stats_mut().agents_rejected += 1;
+            return Err(WorkflowError::TokenBudgetExceeded { limit, used }.into());
+        }
+        Ok(())
     }
 
     async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit, AgentCallError> {

@@ -882,7 +882,7 @@ M1 的关键验收：**中间结果不进入父上下文，只返回最终报告
 
 - **M0 已完成**：`TurnResult.usage`、`impl Provider for Arc<P>`、`History` 为唯一日志且 `Context` 是其视图、`AgentSpec` + 不借用历史的 `run_once`/`run_once_as`。
 - **M1 已完成基础部分**：新 crate `agnes-workflow` 提供 `WorkflowContext`、`agent`/`agent_as`、有序 `pipeline`、全局并发信号量、run 级 agent 预算、pipeline 输入上限、`WorkflowEvent` 广播、`RunStats`。
-- **M1 取消与预算**：`cancel()` 同时拒绝新调用、取消排队中的调用，并 drop 正在运行的 turn（连带丢弃 provider 请求；工具副作用可能只完成一部分）。`max_total_tokens` 在每次调用启动时按已完成调用的 usage 检查，超限返回 `TokenBudgetExceeded`；在途调用可能把总量推过上限，失败调用的 usage 不计入。
+- **M1 取消与预算**：`cancel()` 同时拒绝新调用、取消排队中的调用，并 drop 尚未完成的 turn（连带丢弃 provider 请求；工具副作用可能只完成一部分）；同一轮已经返回结果的 turn 会保留。`max_total_tokens` 在调用准入和拿到并发槽位后各检查一次，超限返回 `TokenBudgetExceeded`；在途调用仍可能把总量推过上限，失败/取消调用的 usage 不计入。
 - **M1 尚未完成**：重试与停滞检测。
 - **M2 部分完成**：`AgentSpec` 可按调用派生 system prompt；`ProviderFactory` 已接入 `AgentOpts::with_model`，但除 mock 外的具体后端工厂尚未实现；`AgentProfile`、工具裁剪、结构化重试次数配置未做。
 

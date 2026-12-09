@@ -155,14 +155,20 @@ impl Provider for SlowProvider {
 
 struct GateProvider {
     model: ModelId,
+    usage: Usage,
     started: Notify,
     release: Notify,
 }
 
 impl GateProvider {
     fn new() -> Self {
+        Self::with_usage(Usage::default())
+    }
+
+    fn with_usage(usage: Usage) -> Self {
         Self {
             model: ModelId::try_from("gate").expect("the test model id is valid"),
+            usage,
             started: Notify::new(),
             release: Notify::new(),
         }
@@ -177,7 +183,7 @@ impl Provider for GateProvider {
     ) -> Result<CompletionResponse, ProviderError> {
         self.started.notify_one();
         self.release.notified().await;
-        Ok(text_response(prompt_text(&request), Usage::default()))
+        Ok(text_response(prompt_text(&request), self.usage))
     }
 
     fn model(&self) -> &ModelId {
@@ -441,10 +447,7 @@ async fn cancellation_rejects_new_calls() {
 
 #[tokio::test]
 async fn the_agent_budget_rejects_later_calls() {
-    let context = echo_context(WorkflowLimits {
-        max_agents: Some(1),
-        ..WorkflowLimits::default()
-    });
+    let context = echo_context(WorkflowLimits::default().with_max_agents(1));
     context
         .agent(prompt("one"), AgentOpts::new())
         .await
@@ -468,10 +471,7 @@ async fn the_agent_budget_rejects_later_calls() {
 
 #[tokio::test]
 async fn the_token_budget_stops_new_calls() {
-    let context = echo_context(WorkflowLimits {
-        max_total_tokens: Some(5),
-        ..WorkflowLimits::default()
-    });
+    let context = echo_context(WorkflowLimits::default().with_max_total_tokens(5));
     context
         .agent(prompt("one"), AgentOpts::new())
         .await
@@ -494,10 +494,7 @@ async fn the_token_budget_stops_new_calls() {
 
 #[tokio::test]
 async fn pipeline_enforces_its_limits() {
-    let context = echo_context(WorkflowLimits {
-        max_pipeline_items: Some(2),
-        ..WorkflowLimits::default()
-    });
+    let context = echo_context(WorkflowLimits::default().with_max_pipeline_items(2));
 
     let error = context
         .pipeline(["a", "b", "c"], 2, |context, value| async move {
@@ -527,10 +524,7 @@ async fn the_semaphore_bounds_in_flight_agents() {
     let provider = Arc::new(SlowProvider::new());
     let context = workflow(
         provider.clone(),
-        WorkflowLimits {
-            max_concurrent_agents: 2,
-            ..WorkflowLimits::default()
-        },
+        WorkflowLimits::default().with_max_concurrent_agents(2),
     );
 
     let results = context
@@ -551,10 +545,7 @@ async fn cancelling_stops_queued_and_running_calls() {
     let provider = Arc::new(GateProvider::new());
     let context = workflow(
         provider.clone(),
-        WorkflowLimits {
-            max_concurrent_agents: 1,
-            ..WorkflowLimits::default()
-        },
+        WorkflowLimits::default().with_max_concurrent_agents(1),
     );
 
     let first = context.agent(prompt("first"), AgentOpts::new());
@@ -563,7 +554,6 @@ async fn cancelling_stops_queued_and_running_calls() {
         provider.started.notified().await;
         tokio::task::yield_now().await;
         context.cancel();
-        provider.release.notify_one();
     };
 
     let (first, second, ()) = tokio::join!(first, second, cancel);
@@ -577,11 +567,44 @@ async fn cancelling_stops_queued_and_running_calls() {
 }
 
 #[tokio::test]
+async fn a_queued_call_rechecks_the_token_budget() {
+    let provider = Arc::new(GateProvider::with_usage(Usage {
+        input_tokens: 3,
+        output_tokens: 2,
+    }));
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default()
+            .with_max_concurrent_agents(1)
+            .with_max_total_tokens(5),
+    );
+
+    let first = context.agent(prompt("first"), AgentOpts::new());
+    let second = context.agent(prompt("second"), AgentOpts::new());
+    let release = async {
+        provider.started.notified().await;
+        tokio::task::yield_now().await;
+        provider.release.notify_one();
+    };
+
+    let (first, second, ()) = tokio::join!(first, second, release);
+    assert_eq!(first.expect("the first call completes"), "first");
+    match second.expect_err("the queued call is rejected") {
+        AgentCallError::Workflow(WorkflowError::TokenBudgetExceeded { limit, used }) => {
+            assert_eq!(limit, 5);
+            assert_eq!(used, 5);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let stats = context.stats();
+    assert_eq!(stats.total_tokens(), 5);
+    assert_eq!(stats.agents_rejected, 1);
+}
+
+#[tokio::test]
 async fn pipeline_stops_reading_after_the_limit() {
-    let context = echo_context(WorkflowLimits {
-        max_pipeline_items: Some(2),
-        ..WorkflowLimits::default()
-    });
+    let context = echo_context(WorkflowLimits::default().with_max_pipeline_items(2));
     let pulled = Arc::new(AtomicUsize::new(0));
     let items = CountingIter {
         next: 0,

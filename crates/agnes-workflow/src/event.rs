@@ -8,7 +8,7 @@ pub enum AgentStatus {
     Completed,
     /// The agent failed before producing an answer.
     Failed,
-    /// The call was rejected because the run was cancelled.
+    /// The call was cancelled before or while it ran.
     Cancelled,
 }
 
@@ -39,7 +39,8 @@ pub enum WorkflowEvent {
         phase: Vec<String>,
         /// How the call ended.
         status: AgentStatus,
-        /// Token usage of a completed call; zero when the call failed.
+        /// Token usage of a completed call; zero when the call failed or was
+        /// cancelled.
         usage: Usage,
         /// Wall-clock time spent inside the agent, excluding queueing.
         duration_ms: u64,
