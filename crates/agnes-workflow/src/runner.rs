@@ -5,6 +5,7 @@
 //! primitive. v1 ships the trait and its data types; the runtime wiring lands
 //! with S3-light.
 
+use agnes_agent::Prompt;
 use agnes_provider::{ModelId, Usage};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -17,10 +18,10 @@ use crate::AgentCallError;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentRequest {
     /// The user prompt.
-    pub prompt: String,
+    pub prompt: Prompt,
     /// Optional system prompt for this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
+    pub system: Option<Prompt>,
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelId>,
@@ -38,9 +39,9 @@ pub struct SubagentRequest {
 impl SubagentRequest {
     /// Creates a request for `prompt`.
     #[must_use]
-    pub fn new(prompt: impl Into<String>) -> Self {
+    pub fn new(prompt: Prompt) -> Self {
         Self {
-            prompt: prompt.into(),
+            prompt,
             system: None,
             model: None,
             output_schema: None,
@@ -51,8 +52,8 @@ impl SubagentRequest {
 
     /// Sets the system prompt for this call.
     #[must_use]
-    pub fn with_system(mut self, system: impl Into<String>) -> Self {
-        self.system = Some(system.into());
+    pub fn with_system(mut self, system: Prompt) -> Self {
+        self.system = Some(system);
         self
     }
 
@@ -131,6 +132,7 @@ pub trait SubagentRunner: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use agnes_agent::Prompt;
     use agnes_provider::Usage;
     use serde_json::json;
 
@@ -138,7 +140,7 @@ mod tests {
 
     #[test]
     fn requests_round_trip_as_json() {
-        let request = SubagentRequest::new("review src/lib.rs")
+        let request = SubagentRequest::new(Prompt::try_from("review src/lib.rs").unwrap())
             .with_label("review")
             .with_max_output(512);
         let encoded = serde_json::to_string(&request).unwrap();

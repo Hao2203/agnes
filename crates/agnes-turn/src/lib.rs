@@ -240,6 +240,7 @@ impl TurnEngine {
                 history.truncate(start);
                 self.emit(&AgentEvent::Error {
                     message: Text::from(error.to_string()),
+                    usage: error.usage(),
                 });
                 Err(error)
             }
@@ -954,11 +955,16 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::ToolFinished { .. }))
         );
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, AgentEvent::Error { .. }))
-        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error {
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                },
+                ..
+            }
+        )));
     }
 
     #[tokio::test]

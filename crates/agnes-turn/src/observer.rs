@@ -64,6 +64,8 @@ pub enum AgentEvent {
     Error {
         /// Rendered failure.
         message: Text,
+        /// Tokens consumed before the failure.
+        usage: Usage,
     },
     /// The final answer text.
     Result {
