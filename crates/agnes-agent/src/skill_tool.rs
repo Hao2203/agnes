@@ -63,6 +63,10 @@ impl Tool for SkillTool {
         "Load a skill's full instructions by name."
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn input_schema(&self) -> Value {
         let names: Vec<&str> = self
             .skills

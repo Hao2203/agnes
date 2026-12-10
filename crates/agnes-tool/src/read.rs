@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolError};
+use crate::{Tool, ToolError, Workspace};
 
 /// Largest file the tool will read, in bytes.
 pub const MAX_BYTES: usize = 100_000;
@@ -17,8 +17,18 @@ pub const MAX_BYTES: usize = 100_000;
 /// - `path` (required): file to read
 /// - `offset` (optional, 1-based first line): defaults to line 1
 /// - `limit` (optional): maximum number of lines to return
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Read;
+#[derive(Debug, Clone)]
+pub struct Read {
+    workspace: Workspace,
+}
+
+impl Read {
+    /// Creates a reader confined to `workspace`.
+    #[must_use]
+    pub fn new(workspace: Workspace) -> Self {
+        Self { workspace }
+    }
+}
 
 #[derive(Deserialize)]
 struct ReadInput {
@@ -45,7 +55,7 @@ impl Tool for Read {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path of the file to read"
+                    "description": "Path of the file to read, relative to the workspace"
                 },
                 "offset": {
                     "type": "integer",
@@ -62,6 +72,10 @@ impl Tool for Read {
         })
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     async fn call(&self, input: Value) -> Result<Text, ToolError> {
         let ReadInput {
             path,
@@ -70,7 +84,6 @@ impl Tool for Read {
         } = serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
             message: Text::from(error.to_string()),
         })?;
-        let display_path = Text::from(path.display().to_string());
         let offset = offset.unwrap_or(1);
         if offset == 0 {
             return Err(ToolError::InvalidInput {
@@ -83,7 +96,9 @@ impl Tool for Read {
             });
         }
 
-        let metadata = tokio::fs::metadata(&path)
+        let resolved = self.workspace.resolve_read(&path)?;
+        let display_path = Text::from(path.display().to_string());
+        let metadata = tokio::fs::metadata(&resolved)
             .await
             .map_err(|error| io_error(&display_path, error))?;
         if metadata.len() > MAX_BYTES as u64 {
@@ -92,7 +107,7 @@ impl Tool for Read {
                 limit: MAX_BYTES,
             });
         }
-        let bytes = tokio::fs::read(&path)
+        let bytes = tokio::fs::read(&resolved)
             .await
             .map_err(|error| io_error(&display_path, error))?;
         let content = String::from_utf8(bytes).map_err(|error| ToolError::InvalidInput {
@@ -128,56 +143,75 @@ fn io_error(path: &Text, error: std::io::Error) -> ToolError {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use std::path::Path;
 
     use serde_json::json;
 
-    use crate::Tool;
+    use crate::test_support::TempDir;
+    use crate::{Tool, ToolError, Workspace};
 
     use super::Read;
 
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    fn temp_path() -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("agnes-read-{}-{id}.txt", std::process::id()))
+    fn reader(root: &TempDir) -> Read {
+        Read::new(Workspace::new(root.path()).unwrap())
     }
 
     #[tokio::test]
     async fn reads_a_line_range() {
-        let path = temp_path();
-        tokio::fs::write(&path, "alpha\nbeta\ngamma\ndelta\n")
-            .await
-            .unwrap();
-        let input = json!({"path": path.to_str().unwrap(), "offset": 2, "limit": 2});
-        let output = Read.call(input).await.unwrap();
+        let root = TempDir::new("read-range");
+        root.write("notes.txt", "alpha\nbeta\ngamma\ndelta\n");
+        let input = json!({"path": "notes.txt", "offset": 2, "limit": 2});
+        let output = reader(&root).call(input).await.unwrap();
         assert_eq!(output.as_str(), "beta\ngamma");
-        tokio::fs::remove_file(&path).await.unwrap();
     }
 
     #[tokio::test]
     async fn reads_the_whole_file_by_default() {
-        let path = temp_path();
-        tokio::fs::write(&path, "alpha\nbeta\n").await.unwrap();
-        let input = json!({"path": path.to_str().unwrap()});
-        let output = Read.call(input).await.unwrap();
+        let root = TempDir::new("read-all");
+        root.write("notes.txt", "alpha\nbeta\n");
+        let input = json!({"path": "notes.txt"});
+        let output = reader(&root).call(input).await.unwrap();
         assert_eq!(output.as_str(), "alpha\nbeta");
-        tokio::fs::remove_file(&path).await.unwrap();
     }
 
     #[tokio::test]
     async fn reports_missing_files() {
-        let input = json!({"path": "/definitely/not/here/agnes.txt"});
-        assert!(Read.call(input).await.is_err());
+        let root = TempDir::new("read-missing");
+        let input = json!({"path": "missing.txt"});
+        assert!(reader(&root).call(input).await.is_err());
     }
 
     #[tokio::test]
     async fn rejects_zero_limit() {
-        let path = temp_path();
-        tokio::fs::write(&path, "alpha\n").await.unwrap();
-        let input = json!({"path": path.to_str().unwrap(), "limit": 0});
-        assert!(Read.call(input).await.is_err());
-        tokio::fs::remove_file(&path).await.unwrap();
+        let root = TempDir::new("read-zero");
+        root.write("notes.txt", "alpha\n");
+        let input = json!({"path": "notes.txt", "limit": 0});
+        assert!(reader(&root).call(input).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_paths_outside_the_workspace() {
+        let root = TempDir::new("read-jail");
+        let outside = root.path().with_extension("outside");
+        std::fs::write(&outside, "secret").unwrap();
+        let input =
+            json!({"path": format!("../{}", outside.file_name().unwrap().to_string_lossy())});
+
+        let error = reader(&root).call(input).await.unwrap_err();
+
+        assert!(matches!(error, ToolError::PathOutsideWorkspace { .. }));
+        std::fs::remove_file(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_symlinks_inside_the_root() {
+        let root = TempDir::new("read-symlink");
+        let target = root.write("real.txt", "hello");
+        std::os::unix::fs::symlink(&target, root.path().join("link.txt")).unwrap();
+        let workspace = Workspace::new(root.path()).unwrap();
+        let resolved = workspace.resolve_read(Path::new("link.txt")).unwrap();
+        assert_eq!(resolved, target.canonicalize().unwrap());
     }
 }

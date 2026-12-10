@@ -28,6 +28,18 @@ pub enum ToolError {
         /// The byte limit that was exceeded.
         limit: usize,
     },
+    /// The path resolves outside every workspace root.
+    #[error("{path} is outside the workspace")]
+    PathOutsideWorkspace {
+        /// The path as supplied by the model.
+        path: Text,
+    },
+    /// A command ran but did not succeed, or could not finish.
+    #[error("command failed: {message}")]
+    CommandFailed {
+        /// Exit status and captured output.
+        message: Text,
+    },
 }
 
 /// Errors returned while building a [`ToolRegistry`](crate::ToolRegistry).

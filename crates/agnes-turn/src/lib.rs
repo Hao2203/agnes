@@ -11,7 +11,7 @@ use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName}
 use agnes_provider::{
     CompletionRequest, CompletionResponse, Provider, ProviderError, StopReason, StreamEvent, Usage,
 };
-use agnes_tool::ToolRegistry;
+use agnes_tool::{Approval, ApprovalRequest, Approver, ToolRegistry};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
@@ -96,6 +96,7 @@ pub struct TurnEngine {
     max_iterations: usize,
     stall_timeout: Option<Duration>,
     observer: Option<Arc<dyn TurnObserver>>,
+    approver: Option<Arc<dyn Approver>>,
 }
 
 impl fmt::Debug for TurnEngine {
@@ -106,6 +107,7 @@ impl fmt::Debug for TurnEngine {
             .field("max_iterations", &self.max_iterations)
             .field("stall_timeout", &self.stall_timeout)
             .field("has_observer", &self.observer.is_some())
+            .field("has_approver", &self.approver.is_some())
             .finish()
     }
 }
@@ -119,6 +121,7 @@ impl TurnEngine {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             stall_timeout: None,
             observer: None,
+            approver: None,
         }
     }
 
@@ -142,6 +145,16 @@ impl TurnEngine {
         if let Some(observer) = &self.observer {
             observer.on_event(event);
         }
+    }
+
+    /// Consults `approver` before running a tool that requires approval.
+    ///
+    /// Without an approver, such a tool is denied and the denial is reported
+    /// to the model as a tool error. Read-only tools never reach the approver.
+    #[must_use]
+    pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
+        self.approver = Some(approver);
+        self
     }
 
     /// Aborts a provider response that makes no progress within `timeout`.
@@ -319,7 +332,7 @@ impl TurnEngine {
                     name: name.clone(),
                     input: input.clone(),
                 });
-                let (output, is_error) = execute(tools, &name, input.clone()).await;
+                let (output, is_error) = self.execute(tools, &name, input.clone()).await;
                 self.emit(&AgentEvent::ToolFinished {
                     id: id.clone(),
                     name: name.clone(),
@@ -348,6 +361,40 @@ impl TurnEngine {
             limit: self.max_iterations,
             usage,
         })
+    }
+
+    async fn execute(&self, tools: &ToolRegistry, name: &ToolName, input: Value) -> (Text, bool) {
+        let Some(tool) = tools.get(name) else {
+            return (Text::from(format!("unknown tool `{name}`")), true);
+        };
+        if tool.requires_approval() {
+            let Some(approver) = &self.approver else {
+                return (
+                    Text::from(format!(
+                        "permission denied: tool `{name}` requires approval, but no approver is configured"
+                    )),
+                    true,
+                );
+            };
+            let preview = tool.preview(&input).await;
+            let request = ApprovalRequest::new(name.as_str(), &input, preview.as_ref());
+            match approver.approve(request).await {
+                Approval::Allow | Approval::AllowForSession => {}
+                Approval::Deny(reason) => {
+                    return (Text::from(format!("permission denied: {reason}")), true);
+                }
+                _ => {
+                    return (
+                        Text::from("permission denied: unsupported approval decision"),
+                        true,
+                    );
+                }
+            }
+        }
+        match tool.call(input).await {
+            Ok(output) => (output, false),
+            Err(error) => (Text::from(error.to_string()), true),
+        }
     }
 
     async fn complete<P>(
@@ -424,16 +471,6 @@ pub enum StructuredOutputError {
     },
 }
 
-async fn execute(tools: &ToolRegistry, name: &ToolName, input: Value) -> (Text, bool) {
-    let Some(tool) = tools.get(name) else {
-        return (Text::from(format!("unknown tool `{name}`")), true);
-    };
-    match tool.call(input).await {
-        Ok(output) => (output, false),
-        Err(error) => (Text::from(error.to_string()), true),
-    }
-}
-
 fn text_of(content: &[ContentBlock]) -> Text {
     let mut buffer = String::new();
     for block in content {
@@ -499,7 +536,7 @@ mod tests {
         ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
     };
 
-    use agnes_tool::{Tool, ToolError};
+    use agnes_tool::{Approval, ApprovalRequest, Approver, Tool, ToolError};
     use async_trait::async_trait;
     use futures_util::{StreamExt, stream};
     use serde_json::{Value, json};
@@ -550,9 +587,50 @@ mod tests {
             json!({"type": "object", "properties": {"value": {"type": "string"}}})
         }
 
+        fn is_read_only(&self) -> bool {
+            true
+        }
+
         async fn call(&self, input: Value) -> Result<Text, ToolError> {
             let value = input.get("value").and_then(Value::as_str).unwrap_or("");
             Ok(Text::from(value))
+        }
+    }
+
+    struct Mutating;
+
+    #[async_trait]
+    impl Tool for Mutating {
+        fn name(&self) -> &'static str {
+            "Mutate"
+        }
+
+        fn description(&self) -> &'static str {
+            "has side effects"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        async fn call(&self, _input: Value) -> Result<Text, ToolError> {
+            Ok(Text::from("ran"))
+        }
+    }
+
+    struct RecordingApprover {
+        decision: Approval,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Approver for RecordingApprover {
+        async fn approve(&self, request: ApprovalRequest<'_>) -> Approval {
+            self.seen
+                .lock()
+                .expect("the approver is not poisoned")
+                .push(request.tool.to_owned());
+            self.decision.clone()
         }
     }
 
@@ -952,6 +1030,89 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn denies_a_mutating_tool_without_an_approver() {
+        let provider = MockProvider::with_responses([
+            tool_use_response("call_1", "Mutate", json!({})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([Mutating]).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("mutate").unwrap();
+
+        let result = engine(16)
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .unwrap();
+
+        assert!(result.tool_calls[0].is_error);
+        assert!(
+            result.tool_calls[0]
+                .output
+                .as_str()
+                .contains("no approver is configured")
+        );
+    }
+
+    #[tokio::test]
+    async fn lets_an_approver_allow_a_mutating_tool() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let approver = RecordingApprover {
+            decision: Approval::Allow,
+            seen: Arc::clone(&seen),
+        };
+        let provider = MockProvider::with_responses([
+            tool_use_response("call_1", "Mutate", json!({})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([Mutating]).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("mutate").unwrap();
+
+        let result = engine(16)
+            .with_approver(Arc::new(approver))
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .unwrap();
+
+        assert!(!result.tool_calls[0].is_error);
+        assert_eq!(result.tool_calls[0].output.as_str(), "ran");
+        assert_eq!(
+            seen.lock()
+                .expect("the approver is not poisoned")
+                .as_slice(),
+            ["Mutate"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_a_denial_to_the_model() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let approver = RecordingApprover {
+            decision: Approval::Deny(Text::from("not on this project")),
+            seen,
+        };
+        let provider = MockProvider::with_responses([
+            tool_use_response("call_1", "Mutate", json!({})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([Mutating]).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("mutate").unwrap();
+
+        let result = engine(16)
+            .with_approver(Arc::new(approver))
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .unwrap();
+
+        assert!(result.tool_calls[0].is_error);
+        assert_eq!(
+            result.tool_calls[0].output.as_str(),
+            "permission denied: not on this project"
+        );
     }
 
     #[tokio::test]

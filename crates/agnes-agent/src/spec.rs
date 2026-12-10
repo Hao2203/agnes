@@ -16,7 +16,7 @@ use agnes_history::History;
 use agnes_message::{Prompt, Text};
 use agnes_provider::Provider;
 use agnes_skill::SkillSet;
-use agnes_tool::{Tool, ToolRegistry};
+use agnes_tool::{Approver, Tool, ToolRegistry};
 use agnes_turn::{
     DEFAULT_MAX_ITERATIONS, StructuredOutputError, TurnEngine, TurnError, TurnObserver, TurnResult,
 };
@@ -59,6 +59,7 @@ pub struct AgentSpec {
     max_iterations: usize,
     stall_timeout: Option<Duration>,
     observer: Option<Arc<dyn TurnObserver>>,
+    approver: Option<Arc<dyn Approver>>,
 }
 
 impl fmt::Debug for AgentSpec {
@@ -72,6 +73,7 @@ impl fmt::Debug for AgentSpec {
             .field("max_iterations", &self.max_iterations)
             .field("stall_timeout", &self.stall_timeout)
             .field("has_observer", &self.observer.is_some())
+            .field("has_approver", &self.approver.is_some())
             .finish()
     }
 }
@@ -143,6 +145,18 @@ impl AgentSpec {
         }
     }
 
+    /// Returns a copy that asks `approver` before running a tool that requires
+    /// approval.
+    ///
+    /// A later call replaces the approver. Without one, such tools are denied.
+    #[must_use]
+    pub fn with_approver(&self, approver: Arc<dyn Approver>) -> Self {
+        Self {
+            approver: Some(approver),
+            ..self.clone()
+        }
+    }
+
     /// Returns a copy with a different base system prompt.
     ///
     /// The skill catalog is recomposed onto the new prompt.
@@ -186,8 +200,12 @@ impl AgentSpec {
             Some(timeout) => engine.with_stall_timeout(timeout),
             None => engine,
         };
-        match &self.observer {
+        let engine = match &self.observer {
             Some(observer) => engine.with_observer(Arc::clone(observer)),
+            None => engine,
+        };
+        match &self.approver {
+            Some(approver) => engine.with_approver(Arc::clone(approver)),
             None => engine,
         }
     }
@@ -368,6 +386,7 @@ pub struct AgentSpecBuilder {
     max_iterations: Option<usize>,
     stall_timeout: Option<Duration>,
     observer: Option<Arc<dyn TurnObserver>>,
+    approver: Option<Arc<dyn Approver>>,
 }
 
 impl AgentSpecBuilder {
@@ -383,6 +402,7 @@ impl AgentSpecBuilder {
             max_iterations: None,
             stall_timeout: None,
             observer: None,
+            approver: None,
         }
     }
 
@@ -454,6 +474,13 @@ impl AgentSpecBuilder {
         self
     }
 
+    /// Asks `approver` before running a tool that requires approval.
+    #[must_use]
+    pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+
     /// Validates the configuration and builds the spec.
     ///
     /// # Errors
@@ -476,6 +503,7 @@ impl AgentSpecBuilder {
             max_iterations: self.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
             stall_timeout: self.stall_timeout,
             observer: self.observer,
+            approver: self.approver,
         })
     }
 }
@@ -496,6 +524,7 @@ impl fmt::Debug for AgentSpecBuilder {
             .field("max_iterations", &self.max_iterations)
             .field("stall_timeout", &self.stall_timeout)
             .field("has_observer", &self.observer.is_some())
+            .field("has_approver", &self.approver.is_some())
             .finish_non_exhaustive()
     }
 }

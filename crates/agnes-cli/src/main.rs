@@ -26,8 +26,9 @@ async fn main() -> anyhow::Result<()> {
     let skills = resolve_skills(cli.skills)?;
 
     let provider = ProviderConfig::from_env()?.build()?;
+    let workspace = tools::Workspace::new(std::env::current_dir()?)?;
     let mut agent = AgentBuilder::new(provider)
-        .with_tools([tools::Read])
+        .with_tools([tools::Read::new(workspace)])
         .with_skills(skills)
         .with_history(History::default())
         .max_output(2000)

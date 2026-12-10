@@ -107,6 +107,16 @@ impl<P: Provider> AgentBuilder<P> {
         self
     }
 
+    /// Asks `approver` before running a tool that requires approval.
+    ///
+    /// Without an approver, such a tool is denied and the model receives a
+    /// permission error. Read-only tools never reach the approver.
+    #[must_use]
+    pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
+        self.spec = self.spec.with_approver(approver);
+        self
+    }
+
     /// Validates the configuration and builds the agent.
     ///
     /// # Errors
@@ -308,7 +318,10 @@ pub use agnes_provider::{
     ProviderKind, StopReason, Usage,
 };
 pub use agnes_skill::SkillSet;
-pub use agnes_tool::{Read, RegistryError, Tool, ToolError, ToolRegistry};
+pub use agnes_tool::{
+    AllowAll, Approval, ApprovalRequest, Approver, Bash, DenyAll, Edit, Glob, Grep, Read,
+    RegistryError, Tool, ToolError, ToolPreview, ToolRegistry, Workspace, Write,
+};
 pub use agnes_turn::{
     AgentEvent, StructuredOutputError, ToolCall, ToolCallRecord, TurnEngine, TurnError,
     TurnObserver, TurnResult,
