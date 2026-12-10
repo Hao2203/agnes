@@ -87,6 +87,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    dotenvy::dotenv()?;
     let cli = Cli::parse();
     let cwd = std::env::current_dir().context("could not determine the working directory")?;
     let (file, _config_path) = config::load(cli.config.as_deref(), &cwd, &env_lookup)?;
