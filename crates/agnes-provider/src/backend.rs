@@ -4,11 +4,13 @@ use async_trait::async_trait;
 
 use crate::{
     CompletionRequest, CompletionResponse, CompletionStream, MockProvider, ModelId, Provider,
-    ProviderError, ProviderKind,
+    ProviderCapabilities, ProviderError, ProviderKind,
 };
 
 #[cfg(feature = "anthropic")]
 use crate::AnthropicProvider;
+#[cfg(feature = "openai")]
+use crate::OpenAiProvider;
 
 /// A built-in provider selected at runtime.
 ///
@@ -23,6 +25,9 @@ pub enum ProviderBackend {
     /// The Anthropic Messages API.
     #[cfg(feature = "anthropic")]
     Anthropic(AnthropicProvider),
+    /// An OpenAI-compatible Chat Completions API.
+    #[cfg(feature = "openai")]
+    OpenAi(OpenAiProvider),
 }
 
 #[async_trait]
@@ -35,6 +40,8 @@ impl Provider for ProviderBackend {
             Self::Mock(provider) => provider.complete(request).await,
             #[cfg(feature = "anthropic")]
             Self::Anthropic(provider) => provider.complete(request).await,
+            #[cfg(feature = "openai")]
+            Self::OpenAi(provider) => provider.complete(request).await,
         }
     }
 
@@ -46,6 +53,8 @@ impl Provider for ProviderBackend {
             Self::Mock(provider) => provider.complete_stream(request).await,
             #[cfg(feature = "anthropic")]
             Self::Anthropic(provider) => provider.complete_stream(request).await,
+            #[cfg(feature = "openai")]
+            Self::OpenAi(provider) => provider.complete_stream(request).await,
         }
     }
 
@@ -54,6 +63,8 @@ impl Provider for ProviderBackend {
             Self::Mock(provider) => provider.model(),
             #[cfg(feature = "anthropic")]
             Self::Anthropic(provider) => provider.model(),
+            #[cfg(feature = "openai")]
+            Self::OpenAi(provider) => provider.model(),
         }
     }
 
@@ -62,6 +73,18 @@ impl Provider for ProviderBackend {
             Self::Mock(provider) => provider.kind(),
             #[cfg(feature = "anthropic")]
             Self::Anthropic(provider) => provider.kind(),
+            #[cfg(feature = "openai")]
+            Self::OpenAi(provider) => provider.kind(),
+        }
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        match self {
+            Self::Mock(provider) => provider.capabilities(),
+            #[cfg(feature = "anthropic")]
+            Self::Anthropic(provider) => provider.capabilities(),
+            #[cfg(feature = "openai")]
+            Self::OpenAi(provider) => provider.capabilities(),
         }
     }
 }

@@ -9,7 +9,8 @@ use std::time::Duration;
 use agnes_history::History;
 use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName};
 use agnes_provider::{
-    CompletionRequest, CompletionResponse, Provider, ProviderError, StopReason, StreamEvent, Usage,
+    CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, StopReason,
+    StreamEvent, SystemBlock, Usage,
 };
 use agnes_tool::{Approval, ApprovalRequest, Approver, ToolRegistry};
 use serde::Serialize;
@@ -23,6 +24,9 @@ pub use observer::{AgentEvent, TurnObserver};
 
 /// Default cap on model round trips inside one turn.
 pub const DEFAULT_MAX_ITERATIONS: usize = 16;
+
+/// System prompts at least this long are offered to providers for caching.
+const CACHE_SYSTEM_AFTER_BYTES: usize = 2_000;
 
 /// One tool invocation requested by the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +100,7 @@ pub struct TurnEngine {
     max_tokens: NonZeroU32,
     max_iterations: usize,
     stall_timeout: Option<Duration>,
+    model: Option<ModelId>,
     observer: Option<Arc<dyn TurnObserver>>,
     approver: Option<Arc<dyn Approver>>,
 }
@@ -107,6 +112,7 @@ impl fmt::Debug for TurnEngine {
             .field("max_tokens", &self.max_tokens)
             .field("max_iterations", &self.max_iterations)
             .field("stall_timeout", &self.stall_timeout)
+            .field("model", &self.model)
             .field("has_observer", &self.observer.is_some())
             .field("has_approver", &self.approver.is_some())
             .finish()
@@ -121,9 +127,19 @@ impl TurnEngine {
             max_tokens,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             stall_timeout: None,
+            model: None,
             observer: None,
             approver: None,
         }
+    }
+
+    /// Uses `model` for every request instead of the provider's own model.
+    ///
+    /// `None` clears the override.
+    #[must_use]
+    pub fn with_model(mut self, model: Option<ModelId>) -> Self {
+        self.model = model;
+        self
     }
 
     /// Overrides the round-trip cap.
@@ -279,8 +295,21 @@ impl TurnEngine {
         let mut usage = Usage::default();
         for _ in 0..self.max_iterations {
             let response = {
+                let system_block = system.map(|prompt| {
+                    let text = prompt.as_str();
+                    if text.len() >= CACHE_SYSTEM_AFTER_BYTES {
+                        SystemBlock::cached(text)
+                    } else {
+                        SystemBlock::new(text)
+                    }
+                });
+                let system_blocks: &[SystemBlock<'_>] = match &system_block {
+                    Some(block) => std::slice::from_ref(block),
+                    None => &[],
+                };
                 let request = CompletionRequest {
-                    system: system.map(Prompt::as_str),
+                    model: self.model.as_ref(),
+                    system: system_blocks,
                     messages: history.context(),
                     tools: tools.specs(),
                     max_tokens: self.max_tokens.get(),
@@ -661,6 +690,52 @@ mod tests {
         TurnEngine::new(NonZeroU32::new(100).unwrap()).with_max_iterations(max_iterations)
     }
 
+    #[derive(Default)]
+    struct CapturedRequest {
+        model: Option<ModelId>,
+        system_text: Option<String>,
+        system_cached: bool,
+    }
+
+    struct CapturingProvider {
+        model: ModelId,
+        captured: Arc<Mutex<CapturedRequest>>,
+    }
+
+    impl CapturingProvider {
+        fn new() -> Self {
+            Self {
+                model: ModelId::try_from("capturing").expect("the test model id is valid"),
+                captured: Arc::new(Mutex::new(CapturedRequest::default())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for CapturingProvider {
+        async fn complete(
+            &self,
+            request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            let mut captured = self.captured.lock().expect("the capture is not poisoned");
+            captured.model = request.model.cloned();
+            if let Some(block) = request.system.first() {
+                captured.system_text = Some(block.text.to_owned());
+                captured.system_cached = block.cache;
+            }
+            drop(captured);
+            Ok(text_response("done"))
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
     struct StallingProvider {
         model: ModelId,
     }
@@ -936,6 +1011,53 @@ mod tests {
             .expect("the stream should finish")
             .expect("each gap is shorter than the stall timeout");
         assert_eq!(result.final_text.as_str(), "done");
+    }
+
+    #[tokio::test]
+    async fn forwards_the_model_override_and_caches_long_system_prompts() {
+        let provider = CapturingProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("hi").unwrap();
+        let system_text = "s".repeat(2_000);
+        let system = Prompt::try_from(system_text.as_str()).unwrap();
+        let engine = engine(2).with_model(Some(ModelId::try_from("override").unwrap()));
+
+        engine
+            .run(&provider, &tools, &mut history, Some(&system), &prompt)
+            .await
+            .expect("the capturing provider answers");
+
+        let captured = provider
+            .captured
+            .lock()
+            .expect("the capture is not poisoned");
+        assert_eq!(
+            captured.model.as_ref().map(ModelId::as_str),
+            Some("override")
+        );
+        assert!(captured.system_cached);
+        assert_eq!(captured.system_text.as_deref(), Some(system_text.as_str()));
+    }
+
+    #[tokio::test]
+    async fn leaves_the_model_unset_without_an_override() {
+        let provider = CapturingProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("hi").unwrap();
+
+        engine(2)
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .expect("the capturing provider answers");
+
+        let captured = provider
+            .captured
+            .lock()
+            .expect("the capture is not poisoned");
+        assert!(captured.model.is_none());
+        assert!(captured.system_text.is_none());
     }
 
     #[tokio::test]

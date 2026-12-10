@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 agnes-agent = { path = "../agnes-agent" }
 agnes-message = { path = "../agnes-message" }
-agnes-provider = { path = "../agnes-provider", features = ["anthropic"] }
+agnes-provider = { path = "../agnes-provider", features = ["anthropic", "openai"] }
 agnes-skill = { path = "../agnes-skill" }
 agnes-tool = { path = "../agnes-tool" }
 anyhow = { workspace = true }

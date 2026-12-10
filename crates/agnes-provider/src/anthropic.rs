@@ -1,29 +1,24 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::pin::Pin;
-use std::time::Duration;
 
 use agnes_message::{ContentBlock, Message, Text, ToolId, ToolName, ToolSpec};
 use async_trait::async_trait;
-use bytes::Bytes;
-use futures_util::StreamExt;
-use futures_util::stream::{self, Stream};
 use reqwest::header::{HeaderName, HeaderValue};
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::{Client, RequestBuilder};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use crate::http::{self, MAX_ERROR_BODY};
+use crate::sse::{self, SseAccumulator, find_double_newline, normalize_crlf, parse_sse_data};
 use crate::{
     ApiKey, CompletionRequest, CompletionResponse, CompletionStream, ModelId, Provider,
-    ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
+    ProviderCapabilities, ProviderError, ProviderKind, StopReason, StreamEvent, SystemBlock, Usage,
 };
 
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_ERROR_BODY: usize = 8_192;
 const MAX_CONTENT_BLOCKS: usize = 1_024;
 
 /// How an Anthropic request authenticates.
@@ -90,31 +85,9 @@ impl AnthropicProvider {
         auth: Auth,
         headers: Vec<(Text, Text)>,
     ) -> Result<Self, ProviderError> {
-        let client = Client::builder()
-            .connect_timeout(REQUEST_TIMEOUT)
-            // A per-read timeout, not a total deadline: streamed responses may
-            // run longer than `REQUEST_TIMEOUT` as long as events keep arriving.
-            .read_timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(transport_error)?;
+        let client = http::client()?;
         let endpoint = build_endpoint(base_url)?;
-        let headers = headers
-            .into_iter()
-            .map(|(name, value)| {
-                let parsed_name =
-                    HeaderName::from_bytes(name.as_str().as_bytes()).map_err(|_| {
-                        ProviderError::InvalidHeader {
-                            value: name.clone(),
-                        }
-                    })?;
-                let parsed_value = HeaderValue::from_str(value.as_str()).map_err(|_| {
-                    ProviderError::InvalidHeader {
-                        value: value.clone(),
-                    }
-                })?;
-                Ok((parsed_name, parsed_value))
-            })
-            .collect::<Result<Vec<_>, ProviderError>>()?;
+        let headers = http::parse_headers(headers)?;
         Ok(Self {
             client,
             endpoint,
@@ -161,7 +134,7 @@ struct WireRequest<'a> {
     model: &'a ModelId,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<&'a str>,
+    system: Option<&'a [WireSystemBlock<'a>]>,
     messages: &'a [Message],
     #[serde(skip_serializing_if = "is_empty")]
     tools: &'a [ToolSpec],
@@ -169,6 +142,32 @@ struct WireRequest<'a> {
     output_config: Option<OutputConfig<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct WireSystemBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+#[derive(Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+fn wire_system<'a>(blocks: &'a [SystemBlock<'a>]) -> Vec<WireSystemBlock<'a>> {
+    blocks
+        .iter()
+        .map(|block| WireSystemBlock {
+            kind: "text",
+            text: block.text,
+            cache_control: block.cache.then_some(CacheControl { kind: "ephemeral" }),
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -453,69 +452,22 @@ impl StreamAccumulator {
     }
 }
 
-type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>;
+impl SseAccumulator for StreamAccumulator {
+    fn ingest_chunk(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        pending: &mut VecDeque<StreamEvent>,
+    ) -> Result<(), ProviderError> {
+        Self::ingest_chunk(self, buffer, pending)
+    }
 
-struct StreamState {
-    chunks: ChunkStream,
-    buffer: Vec<u8>,
-    pending: VecDeque<StreamEvent>,
-    accumulator: StreamAccumulator,
-    terminated: bool,
-}
+    fn completed(&self) -> bool {
+        self.completed
+    }
 
-/// Streams a response body, decoding server-sent events as they arrive.
-fn sse_stream<'a>(response: Response) -> CompletionStream<'a> {
-    let chunks: ChunkStream = Box::pin(response.bytes_stream());
-    let state = StreamState {
-        chunks,
-        buffer: Vec::new(),
-        pending: VecDeque::new(),
-        accumulator: StreamAccumulator::default(),
-        terminated: false,
-    };
-    Box::pin(stream::unfold(state, |mut state| async move {
-        loop {
-            // Checked first so an error or a short body never leaks events that
-            // were queued before it.
-            if state.terminated {
-                return None;
-            }
-            if let Some(event) = state.pending.pop_front() {
-                return Some((Ok(event), state));
-            }
-            if state.accumulator.completed {
-                return None;
-            }
-            match state.chunks.next().await {
-                Some(Ok(chunk)) => {
-                    state.buffer.extend_from_slice(&chunk);
-                    if let Err(error) = state
-                        .accumulator
-                        .ingest_chunk(&mut state.buffer, &mut state.pending)
-                    {
-                        state.terminated = true;
-                        return Some((Err(error), state));
-                    }
-                }
-                Some(Err(error)) => {
-                    state.terminated = true;
-                    return Some((Err(transport_error(error)), state));
-                }
-                None => {
-                    state.terminated = true;
-                    if state.accumulator.completed {
-                        return None;
-                    }
-                    return Some((
-                        Err(ProviderError::Stream {
-                            message: Text::from("stream ended before `message_stop`"),
-                        }),
-                        state,
-                    ));
-                }
-            }
-        }
-    }))
+    fn terminator(&self) -> &'static str {
+        "`message_stop`"
+    }
 }
 
 fn event_index(payload: &Value) -> Result<usize, ProviderError> {
@@ -532,44 +484,6 @@ fn token_count(value: Option<&Value>) -> u32 {
         .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-fn normalize_crlf(buffer: &mut Vec<u8>) {
-    if !buffer.windows(2).any(|pair| pair == b"\r\n") {
-        return;
-    }
-    let mut read = 0;
-    let mut write = 0;
-    while read < buffer.len() {
-        if buffer[read] == b'\r' && buffer.get(read + 1) == Some(&b'\n') {
-            buffer[write] = b'\n';
-            read += 2;
-        } else {
-            buffer[write] = buffer[read];
-            read += 1;
-        }
-        write += 1;
-    }
-    buffer.truncate(write);
-}
-
-fn find_double_newline(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(2).position(|pair| pair == b"\n\n")
-}
-
-fn parse_sse_data(block: &str) -> Option<String> {
-    let mut data = String::new();
-    for line in block.lines() {
-        let Some(value) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        if !data.is_empty() {
-            data.push('\n');
-        }
-        data.push_str(value);
-    }
-    (!data.is_empty()).then_some(data)
-}
-
 fn malformed(message: impl Into<String>) -> ProviderError {
     ProviderError::MalformedResponse {
         message: Text::from(message.into()),
@@ -582,26 +496,31 @@ impl Provider for AnthropicProvider {
         &self,
         request: CompletionRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
+        let system = wire_system(request.system);
         let body = WireRequest {
-            model: &self.model,
+            model: request.model.unwrap_or(&self.model),
             max_tokens: request.max_tokens,
-            system: request.system,
+            system: (!system.is_empty()).then_some(system.as_slice()),
             messages: request.messages.as_slice(),
             tools: request.tools,
             output_config: output_config(request.output_schema),
             stream: None,
         };
-        let response = self.post(&body).send().await.map_err(transport_error)?;
+        let response = self
+            .post(&body)
+            .send()
+            .await
+            .map_err(http::transport_error)?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.map_err(transport_error)?;
+            let body = response.text().await.map_err(http::transport_error)?;
             return Err(ProviderError::Status {
                 status: status.as_u16(),
-                body: Text::from(truncate(&body, MAX_ERROR_BODY)),
+                body: Text::from(http::truncate(&body, MAX_ERROR_BODY)),
             });
         }
 
-        let bytes = response.bytes().await.map_err(transport_error)?;
+        let bytes = response.bytes().await.map_err(http::transport_error)?;
         let wire: WireResponse =
             serde_json::from_slice(&bytes).map_err(|error| ProviderError::MalformedResponse {
                 message: Text::from(error.to_string()),
@@ -624,25 +543,30 @@ impl Provider for AnthropicProvider {
         &'a self,
         request: CompletionRequest<'a>,
     ) -> Result<CompletionStream<'a>, ProviderError> {
+        let system = wire_system(request.system);
         let body = WireRequest {
-            model: &self.model,
+            model: request.model.unwrap_or(&self.model),
             max_tokens: request.max_tokens,
-            system: request.system,
+            system: (!system.is_empty()).then_some(system.as_slice()),
             messages: request.messages.as_slice(),
             tools: request.tools,
             output_config: output_config(request.output_schema),
             stream: Some(true),
         };
-        let response = self.post(&body).send().await.map_err(transport_error)?;
+        let response = self
+            .post(&body)
+            .send()
+            .await
+            .map_err(http::transport_error)?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.map_err(transport_error)?;
+            let body = response.text().await.map_err(http::transport_error)?;
             return Err(ProviderError::Status {
                 status: status.as_u16(),
-                body: Text::from(truncate(&body, MAX_ERROR_BODY)),
+                body: Text::from(http::truncate(&body, MAX_ERROR_BODY)),
             });
         }
-        Ok(sse_stream(response))
+        Ok(sse::sse_stream(response, StreamAccumulator::default()))
     }
 
     fn model(&self) -> &ModelId {
@@ -652,27 +576,15 @@ impl Provider for AnthropicProvider {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Anthropic
     }
-}
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "passed to `Result::map_err`, which supplies the error by value"
-)]
-fn transport_error(error: reqwest::Error) -> ProviderError {
-    ProviderError::Transport {
-        message: Text::from(error.to_string()),
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            streaming: true,
+            prompt_caching: true,
+            system_blocks: true,
+            structured_output: true,
+        }
     }
-}
-
-fn truncate(value: &str, max: usize) -> &str {
-    if value.len() <= max {
-        return value;
-    }
-    let mut end = max;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
 }
 
 #[cfg(test)]
@@ -683,10 +595,11 @@ mod tests {
     use serde_json::json;
 
     use crate::{
-        ApiKey, ModelId, Provider, ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
+        ApiKey, ModelId, Provider, ProviderError, ProviderKind, StopReason, StreamEvent,
+        SystemBlock, Usage,
     };
 
-    use super::{AnthropicProvider, StreamAccumulator, output_config};
+    use super::{AnthropicProvider, StreamAccumulator, output_config, wire_system};
 
     /// Feeds `chunks` through the decoder and collects the emitted events.
     fn drive(
@@ -721,6 +634,26 @@ mod tests {
             json!({"format": {"type": "json_schema", "schema": schema}})
         );
         assert!(output_config(None).is_none());
+    }
+
+    #[test]
+    fn serializes_system_blocks_with_optional_cache_control() {
+        let blocks = [
+            SystemBlock::new("plain"),
+            SystemBlock::cached("long and reusable"),
+        ];
+        assert_eq!(
+            serde_json::to_value(wire_system(&blocks)).unwrap(),
+            json!([
+                {"type": "text", "text": "plain"},
+                {
+                    "type": "text",
+                    "text": "long and reusable",
+                    "cache_control": {"type": "ephemeral"}
+                }
+            ])
+        );
+        assert_eq!(serde_json::to_value(wire_system(&[])).unwrap(), json!([]));
     }
 
     fn model() -> ModelId {

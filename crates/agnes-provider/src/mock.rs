@@ -131,7 +131,8 @@ mod tests {
 
     fn request(messages: &[Message]) -> CompletionRequest<'_> {
         CompletionRequest {
-            system: None,
+            model: None,
+            system: &[],
             messages: Context::new(messages),
             tools: &[],
             max_tokens: 100,

@@ -4,12 +4,13 @@ use std::fmt;
 
 use agnes_message::Text;
 use agnes_provider::{
-    AnthropicProvider, ApiKey, ApiKeyError, MockProvider, ModelId, ModelIdError, ProviderBackend,
-    ProviderError,
+    AnthropicProvider, ApiKey, ApiKeyError, MockProvider, ModelId, ModelIdError, OpenAiProvider,
+    ProviderBackend, ProviderError,
 };
 use thiserror::Error;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// Selects and configures a provider backend from the environment.
 pub(crate) struct ProviderConfig {
@@ -22,6 +23,12 @@ enum Inner {
         base_url: Text,
         model: ModelId,
         auth: Auth,
+        headers: Vec<(Text, Text)>,
+    },
+    OpenAi {
+        base_url: Text,
+        model: ModelId,
+        key: Option<ApiKey>,
         headers: Vec<(Text, Text)>,
     },
 }
@@ -49,42 +56,39 @@ impl ProviderConfig {
     ///
     /// Recognised keys:
     ///
-    /// - `AGNES_PROVIDER`: `mock` or `anthropic` (optional)
-    /// - `ANTHROPIC_API_KEY`: sent as `x-api-key` (optional)
-    /// - `ANTHROPIC_AUTH_TOKEN`: sent as a bearer token (optional)
-    /// - `ANTHROPIC_BASE_URL`: defaults to `https://api.anthropic.com`
-    /// - `AGNES_MODEL` / `ANTHROPIC_MODEL`: defaults to `claude-opus-5-5`
-    /// - `ANTHROPIC_CUSTOM_HEADERS`: newline-separated `Name: value` lines
+    /// - `AGNES_PROVIDER`: `mock`, `anthropic`, or `openai` (optional)
+    /// - `AGNES_MODEL`: model id for any provider (optional)
+    /// - Anthropic: `ANTHROPIC_API_KEY` (sent as `x-api-key`),
+    ///   `ANTHROPIC_AUTH_TOKEN` (sent as a bearer token),
+    ///   `ANTHROPIC_BASE_URL` (defaults to `https://api.anthropic.com`),
+    ///   `ANTHROPIC_MODEL` (defaults to `claude-opus-5-5`),
+    ///   `ANTHROPIC_CUSTOM_HEADERS` (newline-separated `Name: value` lines)
+    /// - OpenAI-compatible: `OPENAI_API_KEY` (optional bearer token),
+    ///   `OPENAI_BASE_URL` (defaults to `https://api.openai.com/v1`),
+    ///   `OPENAI_MODEL` (required unless `AGNES_MODEL` is set),
+    ///   `OPENAI_CUSTOM_HEADERS` (newline-separated `Name: value` lines)
     ///
-    /// When no credential is present the mock provider is selected unless
-    /// `AGNES_PROVIDER=anthropic` was set explicitly.
+    /// When no Anthropic credential is present the mock provider is selected
+    /// unless `AGNES_PROVIDER=anthropic` was set explicitly.
     ///
     /// # Errors
     ///
     /// Returns [`ProviderConfigError`] for an unknown `AGNES_PROVIDER` value,
-    /// explicitly requested Anthropic without credentials, or an invalid
-    /// model id, key, or header line.
+    /// explicitly requested Anthropic without credentials, `OpenAI` without a
+    /// model, or an invalid model id, key, or header line.
     pub(crate) fn from_lookup(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ProviderConfigError> {
         let requested = lookup("AGNES_PROVIDER").as_deref().and_then(non_empty);
-        if let Some(value) = requested.as_deref() {
-            match value {
-                "mock" => return Ok(Self::mock()),
-                "anthropic" => {}
-                other => {
-                    return Err(ProviderConfigError::UnknownProvider {
-                        value: Text::from(other),
-                    });
-                }
-            }
+        match requested.as_deref() {
+            Some("mock") => Ok(Self::mock()),
+            Some("anthropic") => Self::from_anthropic(&lookup, AnthropicRequest::Explicit),
+            Some("openai") => Self::from_openai(&lookup),
+            Some(other) => Err(ProviderConfigError::UnknownProvider {
+                value: Text::from(other),
+            }),
+            None => Self::from_anthropic(&lookup, AnthropicRequest::Implicit),
         }
-        let request = if requested.is_some() {
-            AnthropicRequest::Explicit
-        } else {
-            AnthropicRequest::Implicit
-        };
-        Self::from_anthropic(&lookup, request)
     }
 
     fn mock() -> Self {
@@ -144,12 +148,46 @@ impl ProviderConfig {
         })
     }
 
+    fn from_openai(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self, ProviderConfigError> {
+        let model_value = lookup("AGNES_MODEL")
+            .as_deref()
+            .and_then(non_empty)
+            .or_else(|| lookup("OPENAI_MODEL").as_deref().and_then(non_empty))
+            .ok_or(ProviderConfigError::MissingOpenAiModel)?;
+        let model = ModelId::try_from(model_value.as_str()).map_err(|source| {
+            ProviderConfigError::InvalidModel {
+                value: Text::from(model_value),
+                source,
+            }
+        })?;
+        let base_url = lookup("OPENAI_BASE_URL")
+            .as_deref()
+            .and_then(non_empty)
+            .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
+        let key = match lookup("OPENAI_API_KEY").as_deref().and_then(non_empty) {
+            Some(key) => Some(ApiKey::try_from(key).map_err(ProviderConfigError::InvalidKey)?),
+            None => None,
+        };
+        let headers = lookup("OPENAI_CUSTOM_HEADERS")
+            .map(|raw| parse_headers(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            inner: Inner::OpenAi {
+                base_url: Text::from(base_url),
+                model,
+                key,
+                headers,
+            },
+        })
+    }
+
     /// Builds the selected provider.
     ///
     /// # Errors
     ///
-    /// Returns [`ProviderError`] when the Anthropic backend cannot be built,
-    /// for example because its base URL or an extra header is invalid.
+    /// Returns [`ProviderError`] when a remote backend cannot be built, for
+    /// example because its base URL or an extra header is invalid.
     pub(crate) fn build(self) -> Result<ProviderBackend, ProviderError> {
         match self.inner {
             Inner::Mock => Ok(ProviderBackend::Mock(MockProvider::new())),
@@ -172,6 +210,20 @@ impl ProviderConfig {
                 };
                 Ok(ProviderBackend::Anthropic(provider))
             }
+            Inner::OpenAi {
+                base_url,
+                model,
+                key,
+                headers,
+            } => {
+                let provider = match key {
+                    Some(key) => {
+                        OpenAiProvider::with_api_key(base_url.as_str(), model, key, headers)?
+                    }
+                    None => OpenAiProvider::without_auth(base_url.as_str(), model, headers)?,
+                };
+                Ok(ProviderBackend::OpenAi(provider))
+            }
         }
     }
 }
@@ -182,6 +234,10 @@ impl fmt::Debug for ProviderConfig {
             Inner::Mock => formatter.write_str("ProviderConfig::Mock"),
             Inner::Anthropic { model, .. } => formatter
                 .debug_struct("ProviderConfig::Anthropic")
+                .field("model", model)
+                .finish_non_exhaustive(),
+            Inner::OpenAi { model, .. } => formatter
+                .debug_struct("ProviderConfig::OpenAi")
                 .field("model", model)
                 .finish_non_exhaustive(),
         }
@@ -216,7 +272,7 @@ fn parse_headers(raw: &str) -> Result<Vec<(Text, Text)>, ProviderConfigError> {
 #[derive(Debug, Error)]
 pub(crate) enum ProviderConfigError {
     /// `AGNES_PROVIDER` held an unsupported value.
-    #[error("unknown AGNES_PROVIDER value {value:?}; expected `mock` or `anthropic`")]
+    #[error("unknown AGNES_PROVIDER value {value:?}; expected `mock`, `anthropic`, or `openai`")]
     UnknownProvider {
         /// The offending value.
         value: Text,
@@ -224,6 +280,9 @@ pub(crate) enum ProviderConfigError {
     /// Anthropic was requested but neither credential variable was set.
     #[error("AGNES_PROVIDER=anthropic requires ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")]
     MissingCredentials,
+    /// `OpenAI` was requested without any model id.
+    #[error("AGNES_PROVIDER=openai requires OPENAI_MODEL or AGNES_MODEL")]
+    MissingOpenAiModel,
     /// The configured model id was invalid.
     #[error("invalid model id {value:?}: {source}")]
     InvalidModel {
@@ -288,9 +347,47 @@ mod tests {
     #[test]
     fn rejects_unknown_provider() {
         assert!(matches!(
-            ProviderConfig::from_lookup(lookup(&[("AGNES_PROVIDER", "openai")])),
+            ProviderConfig::from_lookup(lookup(&[("AGNES_PROVIDER", "bedrock")])),
             Err(ProviderConfigError::UnknownProvider { .. })
         ));
+    }
+
+    #[test]
+    fn openai_requires_a_model() {
+        assert!(matches!(
+            ProviderConfig::from_lookup(lookup(&[("AGNES_PROVIDER", "openai")])),
+            Err(ProviderConfigError::MissingOpenAiModel)
+        ));
+    }
+
+    #[test]
+    fn openai_builds_with_or_without_a_key() {
+        let with_key = ProviderConfig::from_lookup(lookup(&[
+            ("AGNES_PROVIDER", "openai"),
+            ("OPENAI_MODEL", "gpt-test"),
+            ("OPENAI_API_KEY", "sk-test"),
+        ]))
+        .unwrap();
+        assert_eq!(with_key.build().unwrap().kind(), ProviderKind::OpenAi);
+
+        let local = ProviderConfig::from_lookup(lookup(&[
+            ("AGNES_PROVIDER", "openai"),
+            ("OPENAI_MODEL", "local-model"),
+            ("OPENAI_BASE_URL", "http://localhost:11434/v1"),
+        ]))
+        .unwrap();
+        assert_eq!(local.build().unwrap().kind(), ProviderKind::OpenAi);
+    }
+
+    #[test]
+    fn agnes_model_overrides_the_provider_default() {
+        let config = ProviderConfig::from_lookup(lookup(&[
+            ("AGNES_PROVIDER", "openai"),
+            ("OPENAI_MODEL", "gpt-test"),
+            ("AGNES_MODEL", "gpt-other"),
+        ]))
+        .unwrap();
+        assert_eq!(config.build().unwrap().model().as_str(), "gpt-other");
     }
 
     #[test]

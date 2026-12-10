@@ -48,7 +48,7 @@ struct Cli {
     #[arg(long)]
     model: Option<String>,
 
-    /// Provider backend: mock or anthropic.
+    /// Provider backend: mock, anthropic, or openai.
     #[arg(long)]
     provider: Option<String>,
 

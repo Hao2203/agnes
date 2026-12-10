@@ -7,14 +7,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ModelId, ProviderError};
 
+/// One block of the system prompt.
+///
+/// Providers that support prompt caching may cache up to a block marked
+/// [`SystemBlock::cached`]; others treat every block as plain text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemBlock<'a> {
+    /// The text of the block.
+    pub text: &'a str,
+    /// Whether the provider should cache this prefix when it can.
+    pub cache: bool,
+}
+
+impl<'a> SystemBlock<'a> {
+    /// Creates an uncached block.
+    #[must_use]
+    pub const fn new(text: &'a str) -> Self {
+        Self { text, cache: false }
+    }
+
+    /// Creates a block the provider may cache.
+    #[must_use]
+    pub const fn cached(text: &'a str) -> Self {
+        Self { text, cache: true }
+    }
+}
+
 /// A single request to a provider.
 ///
 /// All slices borrow from the caller, so sending a turn does not clone the
 /// conversation history.
 #[derive(Debug, Clone, Copy)]
 pub struct CompletionRequest<'a> {
-    /// Optional system prompt.
-    pub system: Option<&'a str>,
+    /// Per-call model override; `None` uses the provider's configured model.
+    pub model: Option<&'a ModelId>,
+    /// Ordered system blocks; an empty slice means no system prompt.
+    pub system: &'a [SystemBlock<'a>],
     /// Conversation context, oldest message first.
     pub messages: Context<'a>,
     /// Tools the model may call.
@@ -23,6 +51,24 @@ pub struct CompletionRequest<'a> {
     pub max_tokens: u32,
     /// When set, the model must produce text matching this JSON Schema.
     pub output_schema: Option<&'a serde_json::Value>,
+}
+
+/// What a backend supports beyond the base [`Provider`] contract.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each capability is independently meaningful to callers"
+)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    /// Emits incremental text deltas while generating.
+    pub streaming: bool,
+    /// Honours [`SystemBlock::cache`] as a prompt-cache breakpoint.
+    pub prompt_caching: bool,
+    /// Accepts more than one system block.
+    pub system_blocks: bool,
+    /// Accepts a JSON Schema for the final response.
+    pub structured_output: bool,
 }
 
 /// Why the model stopped generating.
@@ -132,6 +178,8 @@ pub enum ProviderKind {
     Mock,
     /// The Anthropic Messages API.
     Anthropic,
+    /// An OpenAI-compatible Chat Completions API.
+    OpenAi,
 }
 
 /// A conversational model backend.
@@ -172,6 +220,13 @@ pub trait Provider: Send + Sync {
 
     /// The backend kind, useful for logging.
     fn kind(&self) -> ProviderKind;
+
+    /// What this backend supports beyond the base contract.
+    ///
+    /// The default declares no optional features.
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
 }
 
 #[async_trait]
@@ -200,6 +255,10 @@ where
     fn kind(&self) -> ProviderKind {
         (**self).kind()
     }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        (**self).capabilities()
+    }
 }
 
 #[async_trait]
@@ -227,6 +286,10 @@ where
 
     fn kind(&self) -> ProviderKind {
         (**self).kind()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        (**self).capabilities()
     }
 }
 
@@ -270,7 +333,8 @@ mod tests {
 
         let response = provider
             .complete(CompletionRequest {
-                system: None,
+                model: None,
+                system: &[],
                 messages: Context::empty(),
                 tools: &[],
                 max_tokens: 10,
@@ -289,7 +353,8 @@ mod tests {
 
         let response = provider
             .complete(CompletionRequest {
-                system: None,
+                model: None,
+                system: &[],
                 messages: Context::empty(),
                 tools: &[],
                 max_tokens: 10,
@@ -307,7 +372,8 @@ mod tests {
         let provider = MockProvider::new();
         let mut events = provider
             .complete_stream(CompletionRequest {
-                system: None,
+                model: None,
+                system: &[],
                 messages: Context::empty(),
                 tools: &[],
                 max_tokens: 10,

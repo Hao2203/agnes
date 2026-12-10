@@ -421,7 +421,7 @@ mod tests {
             self.systems
                 .lock()
                 .expect("recording is not poisoned")
-                .push(request.system.map(str::to_owned));
+                .push(request.system.first().map(|block| block.text.to_owned()));
             Ok(CompletionResponse {
                 content: vec![ContentBlock::Text {
                     text: Text::from("ok"),
