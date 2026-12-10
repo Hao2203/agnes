@@ -272,10 +272,7 @@ impl TurnEngine {
                     max_tokens: self.max_tokens.get(),
                     output_schema,
                 };
-                match self.complete(provider, request).await {
-                    Ok(response) => response,
-                    Err(error) => return Err(error.with_usage(usage)),
-                }
+                self.complete(provider, request, usage).await?
             };
             usage += response.usage;
             self.emit(&AgentEvent::Usage {
@@ -357,6 +354,7 @@ impl TurnEngine {
         &self,
         provider: &P,
         request: CompletionRequest<'_>,
+        usage: Usage,
     ) -> Result<CompletionResponse, TurnError>
     where
         P: Provider + ?Sized,
@@ -368,23 +366,29 @@ impl TurnEngine {
         let mut events = match self.stall_timeout {
             Some(timeout) => tokio::time::timeout(timeout, provider.complete_stream(request))
                 .await
-                .map_err(|_| Self::stalled_after(timeout))??,
-            None => provider.complete_stream(request).await?,
+                .map_err(|_| Self::stalled_after(timeout, usage))?
+                .map_err(|source| TurnError::Provider { source, usage })?,
+            None => provider
+                .complete_stream(request)
+                .await
+                .map_err(|source| TurnError::Provider { source, usage })?,
         };
         loop {
             let next = match self.stall_timeout {
                 Some(timeout) => tokio::time::timeout(timeout, events.next())
                     .await
-                    .map_err(|_| Self::stalled_after(timeout))?,
+                    .map_err(|_| Self::stalled_after(timeout, usage))?,
                 None => events.next().await,
             };
             let Some(event) = next else {
-                return Err(ProviderError::Stream {
-                    message: Text::from("stream ended without a final response"),
-                }
-                .into());
+                return Err(TurnError::Provider {
+                    source: ProviderError::Stream {
+                        message: Text::from("stream ended without a final response"),
+                    },
+                    usage,
+                });
             };
-            match event? {
+            match event.map_err(|source| TurnError::Provider { source, usage })? {
                 StreamEvent::Delta(text) => self.emit(&AgentEvent::AssistantDelta { text }),
                 StreamEvent::Finished(response) => return Ok(response),
                 // `Progress` and any future variant mean the stream is alive,
@@ -394,10 +398,10 @@ impl TurnEngine {
         }
     }
 
-    fn stalled_after(timeout: Duration) -> TurnError {
+    fn stalled_after(timeout: Duration, usage: Usage) -> TurnError {
         TurnError::Stalled {
             after_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-            usage: Usage::default(),
+            usage,
         }
     }
 }
@@ -482,23 +486,6 @@ impl TurnError {
             Self::Provider { usage, .. }
             | Self::Stalled { usage, .. }
             | Self::TooManyIterations { usage, .. } => *usage,
-        }
-    }
-
-    fn with_usage(self, usage: Usage) -> Self {
-        match self {
-            Self::Provider { source, .. } => Self::Provider { source, usage },
-            Self::Stalled { after_ms, .. } => Self::Stalled { after_ms, usage },
-            Self::TooManyIterations { limit, .. } => Self::TooManyIterations { limit, usage },
-        }
-    }
-}
-
-impl From<ProviderError> for TurnError {
-    fn from(source: ProviderError) -> Self {
-        Self::Provider {
-            source,
-            usage: Usage::default(),
         }
     }
 }

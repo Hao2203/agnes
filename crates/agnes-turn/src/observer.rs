@@ -74,10 +74,26 @@ pub enum AgentEvent {
     },
 }
 
+impl AgentEvent {
+    /// Builds the session-start event a host emits once per session.
+    ///
+    /// The turn engine cannot emit this itself: a session spans many turns and
+    /// belongs to the host that started it.
+    #[must_use]
+    pub fn session_started(session_id: impl Into<String>, model: impl Into<String>) -> Self {
+        Self::SessionStarted {
+            session_id: session_id.into(),
+            model: model.into(),
+        }
+    }
+}
+
 /// Receives [`AgentEvent`]s while a turn runs.
 ///
-/// Implementations must be cheap and non-blocking: they run inline on the turn
-/// task for every streamed fragment.
+/// Implementations run inline on the turn task for every streamed fragment, so
+/// they must be cheap and non-blocking. In particular, do not write to a
+/// terminal, file, or network from `on_event`; forward the event to a channel
+/// and render it on another task instead.
 pub trait TurnObserver: Send + Sync {
     /// Handles one event.
     fn on_event(&self, event: &AgentEvent);
