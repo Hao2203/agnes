@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agnes_agent::{AgentSpec, ContentBlock, Prompt, Role, Text};
+use agnes_agent::{AgentSpec, AllowAll, ContentBlock, Prompt, Role, Text, Tool, ToolError};
 use agnes_provider::{
     CompletionRequest, CompletionResponse, CompletionStream, ModelId, Provider, ProviderError,
     ProviderFactory, ProviderKind, StopReason, StreamEvent, Usage,
@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 fn spec() -> AgentSpec {
@@ -1105,4 +1106,154 @@ async fn pipeline_stops_reading_after_the_limit() {
         WorkflowError::TooManyItems { limit: 2, count: 3 }
     ));
     assert_eq!(pulled.load(Ordering::SeqCst), 3);
+}
+
+struct SideEffectTool;
+
+#[async_trait]
+impl Tool for SideEffectTool {
+    fn name(&self) -> &'static str {
+        "Mutate"
+    }
+
+    fn description(&self) -> &'static str {
+        "changes state"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn call(&self, _input: Value) -> Result<Text, ToolError> {
+        Ok(Text::from("mutated"))
+    }
+}
+
+struct ReadOnlyTool;
+
+#[async_trait]
+impl Tool for ReadOnlyTool {
+    fn name(&self) -> &'static str {
+        "Peek"
+    }
+
+    fn description(&self) -> &'static str {
+        "reads state"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, _input: Value) -> Result<Text, ToolError> {
+        Ok(Text::from("peeked"))
+    }
+}
+
+/// Calls `tool` on even calls and fails with a retryable transport error on
+/// odd ones, so one attempt is always two provider round trips.
+struct ToolThenFailProvider {
+    model: ModelId,
+    calls: AtomicUsize,
+    tool: &'static str,
+}
+
+impl ToolThenFailProvider {
+    fn new(tool: &'static str) -> Self {
+        Self {
+            model: ModelId::try_from("tool-then-fail").expect("the test model id is valid"),
+            calls: AtomicUsize::new(0),
+            tool,
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Provider for ToolThenFailProvider {
+    async fn complete(
+        &self,
+        _request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call % 2 == 0 {
+            let id = format!("call_{call}");
+            return Ok(CompletionResponse {
+                content: vec![ContentBlock::ToolUse {
+                    id: agnes_agent::ToolId::try_from(id.as_str()).expect("the test id is valid"),
+                    name: agnes_agent::ToolName::try_from(self.tool)
+                        .expect("the test tool name is valid"),
+                    input: json!({}),
+                }],
+                stop_reason: StopReason::ToolUse,
+                usage: Usage::default(),
+            });
+        }
+        Err(ProviderError::Transport {
+            message: Text::from("connection reset"),
+        })
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+fn tool_context(provider: Arc<dyn Provider>, tool: impl Tool + 'static) -> WorkflowContext {
+    let spec = AgentSpec::builder()
+        .with_tools([tool])
+        .with_approver(Arc::new(AllowAll))
+        .build()
+        .expect("the test spec is valid");
+    WorkflowContext::new(
+        provider,
+        spec,
+        WorkflowLimits::default()
+            .with_max_attempts(2)
+            .with_retry_base_delay(Duration::from_millis(1)),
+    )
+}
+
+#[tokio::test]
+async fn a_side_effect_tool_disables_automatic_retries() {
+    let provider = Arc::new(ToolThenFailProvider::new("Mutate"));
+    let context = tool_context(provider.clone(), SideEffectTool);
+
+    let error = context
+        .agent(prompt("go"), AgentOpts::new())
+        .await
+        .expect_err("the provider fails after the tool runs");
+    assert!(matches!(
+        error,
+        AgentCallError::Turn(TurnError::Provider { .. })
+    ));
+    // One attempt: the tool call and the failing round trip. No second
+    // attempt, because rerunning the turn could repeat the side effect.
+    assert_eq!(provider.calls(), 2);
+    assert_eq!(context.stats().retries, 0);
+}
+
+#[tokio::test]
+async fn a_read_only_tool_still_allows_retries() {
+    let provider = Arc::new(ToolThenFailProvider::new("Peek"));
+    let context = tool_context(provider.clone(), ReadOnlyTool);
+
+    context
+        .agent(prompt("go"), AgentOpts::new())
+        .await
+        .expect_err("both attempts fail");
+    // Two attempts: tool, failure, tool, failure.
+    assert_eq!(provider.calls(), 4);
+    assert_eq!(context.stats().retries, 1);
 }

@@ -15,6 +15,17 @@ enum SinkItem {
     Flush(oneshot::Sender<()>),
 }
 
+/// Drops every event.
+///
+/// Workflow subcommands print only their final outcome, so their subagent
+/// events must not stream to the terminal.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SilentObserver;
+
+impl TurnObserver for SilentObserver {
+    fn on_event(&self, _event: &AgentEvent) {}
+}
+
 /// Receives turn events and forwards them to a rendering task.
 ///
 /// `on_event` only clones the event and sends it through an unbounded channel,

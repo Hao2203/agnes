@@ -89,7 +89,7 @@ S1 是 S2 与 S3-light 的共同前置；S3-light 的 trait/registry 部分可�
 | Q2 | agent 编写工作流 | v1 不做；手写 Rust 工作流是 v1 唯一作者面；agent 编写推 v2 |
 | Q7 | v1 终点 | CLI + 最小进程内 Workflow 能力；**Q29 上调为：作者面 + CLI + Workflow 工具** |
 | Q29 | 手写工作流入口 | `Workflow` trait/描述符/registry + CLI `list/run` + 主代理 `Workflow` 工具；前台；无 replay/resume |
-| Q30 | 注册方式 | 独立 `agnes-workflows` crate + **显式 `register_all(&mut registry)`**；不使用宏 |
+| Q30 | 注册方式 | 独立 `agnes-workflow-preset` crate + **显式 `register_all(&mut registry)`**；不使用宏 |
 | Q31 | 运行记录 | v1 写 `run.json` + `events.jsonl`（只写不读）；replay/resume 放 v1.1 |
 | Q32 | 作者面宏 | **v1 仅 trait，手写 `impl`**；`#[workflow]` 宏 v1.1 作为语法糖 |
 | Q10 | 会话持久化 | v1 不做；仅内存会话；`--resume`/`SessionStore`/fork 放 v1.1 |
@@ -322,7 +322,7 @@ impl Workflow for AuditRoutes {
 }
 ```
 
-注册侧（`agnes-workflows/src/lib.rs`）：
+注册侧（`agnes-workflow-preset/src/lib.rs`）：
 
 ```rust
 pub fn register_all(registry: &mut WorkflowRegistry) {
@@ -455,5 +455,10 @@ pub trait SubagentRunner: Send + Sync {
 | 调用选项 | `crates/agnes-workflow/src/context.rs:19` |
 | 事件 | `crates/agnes-workflow/src/event.rs:22` |
 | 限额 | `crates/agnes-workflow/src/limits.rs` |
+| 工作流作者面 / registry | `crates/agnes-workflow/src/workflow.rs` |
+| 子代理缝 `SubagentRunner` | `crates/agnes-workflow/src/runner.rs` |
+| 运行日志 `run.json` / `events.jsonl` | `crates/agnes-workflow/src/run_log.rs` |
+| 仓库自带工作流（`review-files`） | `crates/agnes-workflow-preset/src/lib.rs` |
+| CLI 工作流运行器 / `Workflow` 工具 | `crates/agnes-cli/src/workflows.rs` |
 | 工具 trait / registry | `crates/agnes-tool/src/tool.rs:13`、`registry.rs` |
 | CLI 入口 | `crates/agnes-cli/src/main.rs:37` |

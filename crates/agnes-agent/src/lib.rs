@@ -27,6 +27,7 @@ pub const DEFAULT_MAX_OUTPUT: u32 = 1_024;
 pub struct AgentBuilder<P> {
     provider: P,
     spec: AgentSpecBuilder,
+    override_spec: Option<AgentSpec>,
     history: History,
 }
 
@@ -35,6 +36,7 @@ impl<P> fmt::Debug for AgentBuilder<P> {
         formatter
             .debug_struct("AgentBuilder")
             .field("spec", &self.spec)
+            .field("has_spec_override", &self.override_spec.is_some())
             .field("history", &self.history)
             .finish_non_exhaustive()
     }
@@ -51,8 +53,21 @@ impl<P: Provider> AgentBuilder<P> {
         Self {
             provider,
             spec: AgentSpecBuilder::new(),
+            override_spec: None,
             history: History::default(),
         }
+    }
+
+    /// Uses an already built [`AgentSpec`] instead of the builder's own
+    /// configuration.
+    ///
+    /// Call this last: it replaces every tool, skill, prompt, and limit set
+    /// through this builder, while [`AgentBuilder::with_history`] still
+    /// applies.
+    #[must_use]
+    pub fn with_spec(mut self, spec: AgentSpec) -> Self {
+        self.override_spec = Some(spec);
+        self
     }
 
     /// Adds tools the model may call, in the given order.
@@ -143,7 +158,10 @@ impl<P: Provider> AgentBuilder<P> {
     /// Returns [`BuildError`] when the output budget is zero, a tool name is
     /// invalid or duplicated, or the composed system prompt is too long.
     pub fn build(self) -> Result<Agent<P>, BuildError> {
-        let spec = self.spec.build()?;
+        let spec = match self.override_spec {
+            Some(spec) => spec,
+            None => self.spec.build()?,
+        };
         Ok(Agent {
             provider: self.provider,
             spec,

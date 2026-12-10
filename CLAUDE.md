@@ -29,7 +29,7 @@ The repository is a git repo, but work is committed with **jj** (`.jj/`). `@` is
 
 Dependency direction, leaf to top:
 
-`agnes-message` → `agnes-provider`, `agnes-tool`, `agnes-history`, `agnes-skill` → `agnes-turn` → `agnes-agent` → `agnes-workflow` → `agnes-cli`
+`agnes-message` → `agnes-provider`, `agnes-tool`, `agnes-history`, `agnes-skill` → `agnes-turn` → `agnes-agent` → `agnes-workflow` → `agnes-workflow-preset` → `agnes-cli`
 
 - **`agnes-message`**: provider-agnostic `Message`, `ContentBlock`, `Context`, `Prompt`, `ToolSpec`, and IDs. Uses a compact string type; never depends on a provider crate.
 - **`agnes-provider`**: object-safe `Provider` trait (`complete` plus streaming `complete_stream` over SSE), `CompletionRequest` (borrows model override, system blocks, history view, tools, token budget, optional schema), `ProviderCapabilities`, `MockProvider`, and `ProviderBackend` for runtime selection. Anthropic and OpenAI-compatible backends share `http.rs` and `sse.rs`.
@@ -37,8 +37,9 @@ Dependency direction, leaf to top:
 - **`agnes-history`**: append-only `History`; `Context` is a borrowed read-only view for providers; `mark`/`truncate` support turn rollback.
 - **`agnes-turn`**: `TurnEngine` runs the tool-use loop. Each request carries the model override, system blocks (≥2000 bytes marked cacheable), tools, token budget, and schema. It emits `AgentEvent`s to a `TurnObserver`, gates mutating tools through an `Approver`, enforces a stall timeout, and on failure truncates history back to the turn start while reporting accumulated `Usage`.
 - **`agnes-agent`**: `Agent` = provider + `AgentSpec` + persistent `History` (used by the CLI REPL). `AgentSpec` is a reusable one-shot configuration that runs with a fresh history (used by workflows). Structured output generates a JSON Schema with `schemars` and allows one repair turn.
-- **`agnes-workflow`**: `WorkflowContext` runs isolated subagents against an `AgentSpec` with limits, bounded `pipeline` fan-out, cancellation, retry/backoff, stats, and events. This runtime is **not yet exposed by the CLI**; that is the S3-light milestone.
-- **`agnes-cli`**: composition root. `main.rs` assembles provider, tools, approver, observer, and agent; `config.rs` holds layered settings; `provider.rs` maps environment to a backend; `approver.rs` implements permission modes; `observer.rs` forwards events to a rendering task through an unbounded channel (with an explicit flush barrier).
+- **`agnes-workflow`**: `WorkflowContext` runs isolated subagents against an `AgentSpec` with limits, bounded `pipeline` fan-out, cancellation, retry/backoff, stats, and events. `agent` goes through the `SubagentRunner` seam (`AgentSpecRunner` is the default). A failed attempt is retried only if no non-read-only tool started, since a retry reruns the turn. Also holds the author surface — `Workflow`/`ErasedWorkflow`, `WorkflowRegistry` — and the write-only `RunLog` (`run.json` + `events.jsonl`, timestamped with `jiff`).
+- **`agnes-workflow-preset`**: the repository's preset workflows and the explicit `register_all(&mut WorkflowRegistry)` entry point. Ships `review-files`; add new presets here.
+- **`agnes-cli`**: composition root. `main.rs` assembles provider, tools, approver, observer, agent, and workflow registry; `workflows.rs` holds `WorkflowRunner` and the main-agent `Workflow` tool (registered only with `--workflows`); `config.rs` holds layered settings; `provider.rs` maps environment to a backend; `approver.rs` implements permission modes; `observer.rs` forwards events to a rendering task through an unbounded channel (with an explicit flush barrier).
 
 ### Turn semantics worth knowing
 
@@ -56,7 +57,8 @@ Precedence: **CLI flags > environment > nearest `.agnes/config.toml` (searched u
 - OpenAI-compatible: `OPENAI_API_KEY` (optional, for local servers), `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), `OPENAI_MODEL` (required unless `AGNES_MODEL` is set), `OPENAI_CUSTOM_HEADERS`.
 - Permission modes: `plan`/`read-only` deny mutating tools; `workspace-write` auto-allows `Write`/`Edit` and asks for the rest; `danger` allows everything. Headless runs (`--print` or non-TTY stdin) cannot prompt, so other mutating tools require `--allow-tool NAME` or `danger`.
 - Output formats: `text` (default), `json` (one turn-result object), `stream-json` (one NDJSON event per line).
+- Workflows: `agnes workflow list [--json]` and `agnes workflow run NAME [--args JSON | --args-file FILE] [--json]`. Run logs go to `--run-dir` / `AGNES_RUN_DIR` (default `.agnes/runs`, gitignored). The main agent's `Workflow` tool is off unless `--workflows` (or `workflows = true` in the project file) is set, and each run needs one tool approval.
 
 ## Design document
 
-`docs/agent-cli-and-workflow-review.md` is the frozen v1 design and decision log. v1 = S1 (turn seams) + S2 (CLI harness) + S3-light (workflows). S1 and S2 are implemented; S3-light (`Workflow` trait/registry, `agnes workflow list/run`, main-agent `Workflow` tool, run logs) is the next milestone. Read it before changing public interfaces or adding features outside the current stage.
+`docs/agent-cli-and-workflow-review.md` is the frozen v1 design and decision log. v1 = S1 (turn seams) + S2 (CLI harness) + S3-light (workflows), all implemented: `Workflow` trait/registry, `agnes workflow list/run`, the main-agent `Workflow` tool, and write-only run logs. Read it before changing public interfaces or adding features outside the current stage.

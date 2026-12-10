@@ -4,29 +4,38 @@ mod approver;
 mod config;
 mod observer;
 mod provider;
+mod workflows;
 
 use std::io::{IsTerminal, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agnes_agent::{
-    Agent, AgentBuilder, AgentEvent, Prompt, SkillSet, Tool, TurnObserver, Workspace,
+    Agent, AgentBuilder, AgentEvent, AgentSpec, Approver, Prompt, SkillSet, Tool, TurnObserver,
+    Workspace,
 };
-use agnes_provider::{Provider, ProviderBackend};
+use agnes_provider::Provider;
 use agnes_tool::{Bash, Edit, Glob, Grep, Read, Write};
+use agnes_workflow::{WorkflowLimits, WorkflowRegistry};
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use provider::ProviderConfig;
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use approver::{CliApprover, Prompting};
 use config::{OutputFormat, Overrides, PermissionMode, Settings};
-use observer::CliObserver;
+use observer::{CliObserver, SilentObserver};
+use workflows::{WorkflowRunner, WorkflowTool};
 
 /// Command-line options for the Agnes agent.
 #[derive(Debug, Parser)]
 #[command(name = "agnes", version, about = "Run an Agnes agent.")]
 struct Cli {
+    /// Subcommand to run instead of a prompt.
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Prompt to run once. Without it, reads stdin or starts a REPL.
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
@@ -83,6 +92,50 @@ struct Cli {
     /// Context-window estimate for the usage warning.
     #[arg(long)]
     context_window: Option<u32>,
+
+    /// Enable the Workflow tool so the main agent can run workflows.
+    #[arg(long)]
+    workflows: bool,
+
+    /// Directory for workflow run logs [default: .agnes/runs].
+    #[arg(long, value_name = "DIR")]
+    run_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Inspect and run handwritten workflows.
+    Workflow {
+        #[command(subcommand)]
+        command: WorkflowCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkflowCommand {
+    /// List the registered workflows.
+    List {
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a registered workflow.
+    Run {
+        /// Workflow name.
+        name: String,
+        /// Arguments as a JSON object [default: {}].
+        #[arg(long, value_name = "JSON")]
+        args: Option<String>,
+        /// Read arguments from a JSON file.
+        #[arg(long, value_name = "FILE", conflicts_with = "args")]
+        args_file: Option<PathBuf>,
+        /// Directory for this run's log.
+        #[arg(long, value_name = "DIR")]
+        run_dir: Option<PathBuf>,
+        /// Print the outcome as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -90,63 +143,79 @@ async fn main() -> Result<()> {
     dotenvy::dotenv()?;
     let cli = Cli::parse();
     let cwd = std::env::current_dir().context("could not determine the working directory")?;
-    let (file, _config_path) = config::load(cli.config.as_deref(), &cwd, &env_lookup)?;
+    let settings = resolve_settings(&cli, &cwd)?;
 
-    let overrides = Overrides {
-        model: cli.model.clone(),
-        provider: cli.provider.clone(),
-        system: cli.system.clone(),
-        max_output: cli.max_output,
-        max_iterations: cli.max_iterations,
-        permission_mode: cli.permission_mode,
-        output_format: cli.output_format,
-        skills: cli.skills.clone(),
-        add_dirs: cli.add_dirs.clone(),
-        context_window: cli.context_window,
-    };
-    let settings = Settings::resolve(&overrides, &file, &env_lookup)?;
-
-    let provider = ProviderConfig::from_lookup(|key| settings.lookup(key))?.build()?;
+    let provider: Arc<dyn Provider> =
+        Arc::new(ProviderConfig::from_lookup(|key| settings.lookup(key))?.build()?);
     let model = provider.model().clone();
     let skills = load_skills(&settings.skills)?;
-    let workspace =
-        Workspace::with_roots(std::iter::once(cwd).chain(settings.add_dirs.iter().cloned()))
-            .context("could not open the workspace")?;
-
-    let tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(Read::new(workspace.clone())),
-        Arc::new(Write::new(workspace.clone())),
-        Arc::new(Edit::new(workspace.clone())),
-        Arc::new(Glob::new(workspace.clone())),
-        Arc::new(Grep::new(workspace.clone())),
-        Arc::new(Bash::new(workspace)),
-    ];
+    let workspace = Workspace::with_roots(
+        std::iter::once(cwd.clone()).chain(settings.add_dirs.iter().cloned()),
+    )
+    .context("could not open the workspace")?;
+    let base_tools = toolset(workspace);
 
     let prompting = if !cli.print && std::io::stdin().is_terminal() {
         Prompting::Interactive
     } else {
         Prompting::Headless
     };
-    let approver = CliApprover::new(settings.permission_mode, prompting, cli.allow_tools.clone());
-    let observer = CliObserver::spawn(settings.output_format);
+    let approver = Arc::new(CliApprover::new(
+        settings.permission_mode,
+        prompting,
+        cli.allow_tools.clone(),
+    ));
+    let observer = Arc::new(CliObserver::spawn(settings.output_format));
     observer.on_event(&AgentEvent::session_started(
         format!("local-{}", std::process::id()),
         model.as_str(),
     ));
 
-    let mut builder = AgentBuilder::new(provider)
-        .with_shared_tools(tools)
-        .with_skills(skills)
-        .with_observer(Arc::new(observer.clone()))
-        .with_approver(Arc::new(approver))
-        .max_output(settings.max_output)
-        .with_max_iterations(settings.max_iterations);
-    if let Some(system) = &settings.system {
-        builder = builder.with_system_prompt(
-            Prompt::try_from(system.as_str()).context("the system prompt is too long")?,
-        );
+    let mut registry = WorkflowRegistry::new();
+    agnes_workflow_preset::register_all(&mut registry).context("could not register workflows")?;
+    // Workflow subcommands print only their outcome; the main agent streams
+    // subagent progress through the REPL observer.
+    let subagent_observer: Arc<dyn TurnObserver> = if cli.command.is_some() {
+        Arc::new(SilentObserver)
+    } else {
+        Arc::clone(&observer) as Arc<dyn TurnObserver>
+    };
+    let subagent_spec = build_spec(
+        &settings,
+        base_tools.clone(),
+        skills.clone(),
+        subagent_observer,
+        Arc::clone(&approver) as Arc<dyn Approver>,
+    )?;
+    let runner = Arc::new(WorkflowRunner::new(
+        registry,
+        Arc::clone(&provider),
+        subagent_spec,
+        WorkflowLimits::default(),
+        settings.run_root(&cwd),
+    ));
+
+    if let Some(command) = cli.command {
+        handle_command(command, &runner, &cwd).await?;
+        observer.flush().await;
+        return Ok(());
     }
-    let mut agent = builder.build().context("could not build the agent")?;
+
+    let mut main_tools = base_tools;
+    if settings.workflows {
+        main_tools.push(Arc::new(WorkflowTool::new(Arc::clone(&runner))) as Arc<dyn Tool>);
+    }
+    let main_spec = build_spec(
+        &settings,
+        main_tools,
+        skills,
+        Arc::clone(&observer) as Arc<dyn TurnObserver>,
+        approver as Arc<dyn Approver>,
+    )?;
+    let mut agent = AgentBuilder::new(provider)
+        .with_spec(main_spec)
+        .build()
+        .context("could not build the agent")?;
 
     let mut warned = false;
     match cli.prompt {
@@ -165,8 +234,140 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn resolve_settings(cli: &Cli, cwd: &Path) -> Result<Settings> {
+    let (file, _config_path) = config::load(cli.config.as_deref(), cwd, &env_lookup)?;
+    let overrides = Overrides {
+        model: cli.model.clone(),
+        provider: cli.provider.clone(),
+        system: cli.system.clone(),
+        max_output: cli.max_output,
+        max_iterations: cli.max_iterations,
+        permission_mode: cli.permission_mode,
+        output_format: cli.output_format,
+        skills: cli.skills.clone(),
+        add_dirs: cli.add_dirs.clone(),
+        context_window: cli.context_window,
+        run_dir: cli.run_dir.clone(),
+        workflows: cli.workflows,
+    };
+    Settings::resolve(&overrides, &file, &env_lookup)
+}
+
+fn toolset(workspace: Workspace) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(Read::new(workspace.clone())),
+        Arc::new(Write::new(workspace.clone())),
+        Arc::new(Edit::new(workspace.clone())),
+        Arc::new(Glob::new(workspace.clone())),
+        Arc::new(Grep::new(workspace.clone())),
+        Arc::new(Bash::new(workspace)),
+    ]
+}
+
+fn build_spec(
+    settings: &Settings,
+    tools: Vec<Arc<dyn Tool>>,
+    skills: SkillSet,
+    observer: Arc<dyn TurnObserver>,
+    approver: Arc<dyn Approver>,
+) -> Result<AgentSpec> {
+    let mut builder = AgentSpec::builder()
+        .with_shared_tools(tools)
+        .with_skills(skills)
+        .with_observer(observer)
+        .with_approver(approver)
+        .max_output(settings.max_output)
+        .with_max_iterations(settings.max_iterations);
+    if let Some(system) = &settings.system {
+        builder = builder.with_system_prompt(
+            Prompt::try_from(system.as_str()).context("the system prompt is too long")?,
+        );
+    }
+    builder
+        .build()
+        .context("could not build the agent configuration")
+}
+
+async fn handle_command(command: Command, runner: &Arc<WorkflowRunner>, cwd: &Path) -> Result<()> {
+    match command {
+        Command::Workflow { command } => match command {
+            WorkflowCommand::List { json } => {
+                if json {
+                    list_workflows_json(runner)
+                } else {
+                    list_workflows(runner);
+                    Ok(())
+                }
+            }
+            WorkflowCommand::Run {
+                name,
+                args,
+                args_file,
+                run_dir,
+                json,
+            } => {
+                let args = parse_workflow_args(args.as_deref(), args_file.as_deref())?;
+                let runner = match run_dir {
+                    Some(directory) => Arc::new(
+                        runner
+                            .as_ref()
+                            .clone()
+                            .with_run_root(absolute(cwd, &directory)),
+                    ),
+                    None => Arc::clone(runner),
+                };
+                let outcome = runner.run(&name, args).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&outcome)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&outcome.output)?);
+                    eprintln!("run log: {}", outcome.log_dir.display());
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+fn list_workflows_json(runner: &WorkflowRunner) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&runner.list_json())?);
+    Ok(())
+}
+
+fn list_workflows(runner: &WorkflowRunner) {
+    if runner.registry().is_empty() {
+        println!("no workflows registered");
+        return;
+    }
+    for workflow in runner.registry().iter() {
+        let meta = workflow.meta();
+        println!("{}\t{}\t{}", meta.name, meta.version, meta.description);
+    }
+}
+
+fn parse_workflow_args(raw: Option<&str>, file: Option<&Path>) -> Result<Value> {
+    if let Some(path) = file {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        return serde_json::from_str(&content)
+            .with_context(|| format!("invalid JSON in {}", path.display()));
+    }
+    match raw {
+        Some(text) => serde_json::from_str(text).context("could not parse --args as JSON"),
+        None => Ok(serde_json::json!({})),
+    }
+}
+
+fn absolute(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
 async fn run_turn(
-    agent: &mut Agent<ProviderBackend>,
+    agent: &mut Agent<Arc<dyn Provider>>,
     observer: &CliObserver,
     settings: &Settings,
     prompt: String,
@@ -192,7 +393,7 @@ async fn run_turn(
 }
 
 async fn repl(
-    agent: &mut Agent<ProviderBackend>,
+    agent: &mut Agent<Arc<dyn Provider>>,
     observer: &CliObserver,
     settings: &Settings,
     warned: &mut bool,
@@ -272,7 +473,7 @@ mod tests {
 
     use clap::Parser;
 
-    use super::Cli;
+    use super::{Cli, Command, WorkflowCommand};
     use crate::config::{OutputFormat, PermissionMode};
 
     #[test]
@@ -292,6 +493,7 @@ mod tests {
         assert!(cli.print);
         assert_eq!(cli.output_format, Some(OutputFormat::StreamJson));
         assert_eq!(cli.permission_mode, Some(PermissionMode::Plan));
+        assert!(cli.command.is_none());
     }
 
     #[test]
@@ -317,5 +519,67 @@ mod tests {
     #[test]
     fn rejects_unknown_arguments() {
         assert!(Cli::try_parse_from(["agnes", "--nope"]).is_err());
+    }
+
+    #[test]
+    fn parses_workflow_list() {
+        let cli = Cli::try_parse_from(["agnes", "workflow", "list", "--json"]).unwrap();
+        match cli.command {
+            Some(Command::Workflow {
+                command: WorkflowCommand::List { json },
+            }) => assert!(json),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_workflow_run_with_arguments() {
+        let cli = Cli::try_parse_from([
+            "agnes",
+            "--workflows",
+            "workflow",
+            "run",
+            "review-files",
+            "--args",
+            r#"{"files":["src/lib.rs"]}"#,
+        ])
+        .unwrap();
+        assert!(cli.workflows);
+        match cli.command {
+            Some(Command::Workflow {
+                command:
+                    WorkflowCommand::Run {
+                        name,
+                        args,
+                        args_file,
+                        run_dir,
+                        json,
+                    },
+            }) => {
+                assert_eq!(name, "review-files");
+                assert_eq!(args.as_deref(), Some(r#"{"files":["src/lib.rs"]}"#));
+                assert!(args_file.is_none());
+                assert!(run_dir.is_none());
+                assert!(!json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_args_and_args_file_together() {
+        assert!(
+            Cli::try_parse_from([
+                "agnes",
+                "workflow",
+                "run",
+                "review-files",
+                "--args",
+                "{}",
+                "--args-file",
+                "args.json",
+            ])
+            .is_err()
+        );
     }
 }

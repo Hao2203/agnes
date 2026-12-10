@@ -5,8 +5,11 @@
 //! primitive. v1 ships the trait and its data types; the runtime wiring lands
 //! with S3-light.
 
-use agnes_agent::Prompt;
-use agnes_provider::{ModelId, Usage};
+use std::fmt;
+use std::sync::Arc;
+
+use agnes_agent::{AgentSpec, Prompt};
+use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -128,6 +131,85 @@ pub trait SubagentRunner: Send + Sync {
     /// Returns [`AgentCallError`] when the call is cancelled, rejected by a
     /// limit, or fails in the provider or tool loop.
     async fn run(&self, request: SubagentRequest) -> Result<SubagentOutput, AgentCallError>;
+}
+
+/// The default [`SubagentRunner`]: runs an [`AgentSpec`] against a provider
+/// factory.
+///
+/// Each call gets a fresh history. A request's `system` replaces the spec's
+/// system prompt for that call, `model` selects a provider through the
+/// factory, and `output_schema` asks for structured text that is decoded into
+/// [`SubagentOutput::value`].
+pub struct AgentSpecRunner {
+    spec: AgentSpec,
+    providers: Arc<dyn ProviderFactory>,
+}
+
+impl fmt::Debug for AgentSpecRunner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentSpecRunner")
+            .field("spec", &self.spec)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentSpecRunner {
+    /// Creates a runner that selects providers from `providers`.
+    #[must_use]
+    pub fn new(spec: AgentSpec, providers: Arc<dyn ProviderFactory>) -> Self {
+        Self { spec, providers }
+    }
+
+    /// Creates a runner that always uses `provider`.
+    #[must_use]
+    pub fn with_provider(spec: AgentSpec, provider: Arc<dyn Provider>) -> Self {
+        Self::new(spec, Arc::new(FixedProviderFactory(provider)))
+    }
+
+    /// The specification this runner executes.
+    #[must_use]
+    pub fn spec(&self) -> &AgentSpec {
+        &self.spec
+    }
+}
+
+#[async_trait]
+impl SubagentRunner for AgentSpecRunner {
+    async fn run(&self, request: SubagentRequest) -> Result<SubagentOutput, AgentCallError> {
+        let mut spec = match &request.system {
+            Some(system) => self.spec.with_system_prompt(Some(system))?,
+            None => self.spec.clone(),
+        };
+        if let Some(max_output) = request.max_output {
+            spec = spec.with_max_output(max_output)?;
+        }
+        let provider = self.providers.for_model(request.model.as_ref());
+        if let Some(schema) = request.output_schema {
+            let run = spec
+                .run_once_with_schema::<Value, _>(provider.as_ref(), request.prompt, schema)
+                .await?;
+            Ok(
+                SubagentOutput::new(run.result.final_text.as_str(), run.result.usage)
+                    .with_value(run.value),
+            )
+        } else {
+            let run = spec.run_once(provider.as_ref(), request.prompt).await?;
+            Ok(SubagentOutput::new(
+                run.result.final_text.as_str(),
+                run.result.usage,
+            ))
+        }
+    }
+}
+
+/// Adapts a single provider to the factory interface, ignoring model requests.
+struct FixedProviderFactory(Arc<dyn Provider>);
+
+impl ProviderFactory for FixedProviderFactory {
+    fn for_model(&self, _model: Option<&ModelId>) -> Arc<dyn Provider> {
+        Arc::clone(&self.0)
+    }
 }
 
 #[cfg(test)]

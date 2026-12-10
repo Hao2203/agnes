@@ -16,6 +16,10 @@ pub(crate) const DEFAULT_MAX_OUTPUT: u32 = 2_048;
 /// Context-window estimate used for warning thresholds.
 pub(crate) const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
 
+/// Directory for workflow run logs, relative to the working directory unless
+/// configured as an absolute path.
+pub(crate) const DEFAULT_RUN_DIR: &str = ".agnes/runs";
+
 /// How much the agent may change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -79,6 +83,10 @@ pub(crate) struct FileConfig {
     pub(crate) add_dirs: Vec<PathBuf>,
     /// Context-window estimate for the usage warning.
     pub(crate) context_window: Option<u32>,
+    /// Directory for workflow run logs.
+    pub(crate) run_dir: Option<PathBuf>,
+    /// Whether the main agent gets the `Workflow` tool.
+    pub(crate) workflows: Option<bool>,
 }
 
 /// Values supplied on the command line; `None` and empty mean "not set".
@@ -94,6 +102,8 @@ pub(crate) struct Overrides {
     pub(crate) skills: Vec<PathBuf>,
     pub(crate) add_dirs: Vec<PathBuf>,
     pub(crate) context_window: Option<u32>,
+    pub(crate) run_dir: Option<PathBuf>,
+    pub(crate) workflows: bool,
 }
 
 /// Fully resolved settings.
@@ -109,6 +119,8 @@ pub(crate) struct Settings {
     pub(crate) skills: Vec<PathBuf>,
     pub(crate) add_dirs: Vec<PathBuf>,
     pub(crate) context_window: u32,
+    pub(crate) run_dir: PathBuf,
+    pub(crate) workflows: bool,
 }
 
 impl Settings {
@@ -152,6 +164,12 @@ impl Settings {
             .or(env_parsed(lookup, "AGNES_CONTEXT_WINDOW")?)
             .or(file.context_window)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let run_dir = overrides
+            .run_dir
+            .clone()
+            .or_else(|| env_path(lookup, "AGNES_RUN_DIR"))
+            .or_else(|| file.run_dir.clone())
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_RUN_DIR));
 
         Ok(Self {
             model: overrides
@@ -185,7 +203,18 @@ impl Settings {
                 overrides.add_dirs.clone()
             },
             context_window,
+            run_dir,
+            workflows: overrides.workflows || file.workflows.unwrap_or(false),
         })
+    }
+
+    /// Resolves the run-log directory against `cwd`.
+    pub(crate) fn run_root(&self, cwd: &Path) -> PathBuf {
+        if self.run_dir.is_absolute() {
+            self.run_dir.clone()
+        } else {
+            cwd.join(&self.run_dir)
+        }
     }
 
     /// Provides model and provider overrides to the provider builder while
@@ -261,6 +290,10 @@ where
                 .map_err(|error| anyhow::anyhow!("invalid {key} value {value:?}: {error}"))
         })
         .transpose()
+}
+
+fn env_path(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> {
+    env_string(lookup, key).map(PathBuf::from)
 }
 
 fn env_paths(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<Vec<PathBuf>> {

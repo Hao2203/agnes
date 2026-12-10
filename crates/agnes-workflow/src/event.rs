@@ -1,8 +1,10 @@
 use agnes_provider::Usage;
+use serde::{Deserialize, Serialize};
 
 /// How an agent call ended.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
     /// The agent produced a final answer.
     Completed,
@@ -18,7 +20,8 @@ pub enum AgentStatus {
 /// events emitted after they called [`crate::WorkflowContext::subscribe`], and
 /// slow subscribers may miss older events when the channel is full.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkflowEvent {
     /// An agent acquired a concurrency slot and is about to call the provider.
     AgentStarted {

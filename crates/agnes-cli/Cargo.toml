@@ -14,6 +14,8 @@ agnes-message = { path = "../agnes-message" }
 agnes-provider = { path = "../agnes-provider", features = ["anthropic", "openai"] }
 agnes-skill = { path = "../agnes-skill" }
 agnes-tool = { path = "../agnes-tool" }
+agnes-workflow = { path = "../agnes-workflow" }
+agnes-workflow-preset = { path = "../agnes-workflow-preset" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }

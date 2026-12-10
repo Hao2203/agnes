@@ -123,6 +123,15 @@ impl AgentSpec {
         self.stall_timeout
     }
 
+    /// The observer this spec reports to, if any.
+    ///
+    /// A host that needs to wrap the observer can forward to it, preserving
+    /// the events the spec was configured to emit.
+    #[must_use]
+    pub fn observer(&self) -> Option<&Arc<dyn TurnObserver>> {
+        self.observer.as_ref()
+    }
+
     /// Returns a copy with a different stall timeout.
     ///
     /// `None` disables stall detection.

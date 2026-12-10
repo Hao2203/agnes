@@ -1,17 +1,21 @@
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use agnes_agent::{AgentError, AgentSpec, Prompt, TurnError};
+use agnes_agent::{
+    AgentError, AgentEvent, AgentSpec, Prompt, ToolRegistry, TurnError, TurnObserver,
+};
 use agnes_provider::{ModelId, Provider, ProviderError, ProviderFactory, Usage};
 use futures_util::stream::{self, StreamExt};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
-use crate::{AgentCallError, AgentStatus, WorkflowError, WorkflowEvent, WorkflowLimits};
+use crate::runner::{AgentSpecRunner, SubagentRequest, SubagentRunner};
+use crate::{AgentCallError, AgentStatus, RunLog, WorkflowError, WorkflowEvent, WorkflowLimits};
 
 /// Per-call options for [`WorkflowContext::agent`] and
 /// [`WorkflowContext::agent_as`].
@@ -70,7 +74,7 @@ impl AgentOpts {
 
 /// Aggregated counters for one workflow run.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunStats {
     /// Agent calls that acquired a concurrency slot.
     pub agents_started: u64,
@@ -118,6 +122,7 @@ struct Inner {
     semaphore: Arc<Semaphore>,
     cancelled: watch::Sender<bool>,
     events: broadcast::Sender<WorkflowEvent>,
+    run_log: OnceLock<Arc<RunLog>>,
     seq: AtomicU64,
     stats: Mutex<RunStats>,
 }
@@ -127,6 +132,60 @@ struct Started {
     label: String,
     began: Instant,
     _permit: OwnedSemaphorePermit,
+}
+
+struct Applied {
+    started: Started,
+    spec: AgentSpec,
+    provider: Arc<dyn Provider>,
+    tracker: Arc<EffectTracker>,
+}
+
+/// Forwards turn events to the spec's observer while watching whether a tool
+/// with possible side effects has started.
+///
+/// A workflow retries a failed attempt only when no such tool ran: rerunning a
+/// turn after a write would repeat the side effect. The check is conservative:
+/// a non-read-only tool that starts but is then denied still disables retries.
+struct EffectTracker {
+    inner: Option<Arc<dyn TurnObserver>>,
+    tools: ToolRegistry,
+    saw_effect: AtomicBool,
+}
+
+impl EffectTracker {
+    fn new(inner: Option<Arc<dyn TurnObserver>>, tools: ToolRegistry) -> Self {
+        Self {
+            inner,
+            tools,
+            saw_effect: AtomicBool::new(false),
+        }
+    }
+
+    fn reset(&self) {
+        self.saw_effect.store(false, Ordering::SeqCst);
+    }
+
+    fn saw_effect(&self) -> bool {
+        self.saw_effect.load(Ordering::SeqCst)
+    }
+}
+
+impl TurnObserver for EffectTracker {
+    fn on_event(&self, event: &AgentEvent) {
+        if let AgentEvent::ToolStarted { name, .. } = event {
+            if self
+                .tools
+                .get(name)
+                .is_some_and(|tool| !tool.is_read_only())
+            {
+                self.saw_effect.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(inner) = &self.inner {
+            inner.on_event(event);
+        }
+    }
 }
 
 impl WorkflowContext {
@@ -160,6 +219,7 @@ impl WorkflowContext {
                 semaphore: Arc::new(Semaphore::new(permits)),
                 cancelled,
                 events,
+                run_log: OnceLock::new(),
                 seq: AtomicU64::new(0),
                 stats: Mutex::new(RunStats::default()),
             }),
@@ -186,6 +246,24 @@ impl WorkflowContext {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<WorkflowEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// Records every event from now on to `log`.
+    ///
+    /// Only the first attached log is kept; returns `false` when one was
+    /// already attached. Losing a log entry never aborts the run, so write
+    /// failures are ignored here and surface through [`RunLog::finish`].
+    pub fn attach_run_log(&self, log: Arc<RunLog>) -> bool {
+        self.inner.run_log.set(log).is_ok()
+    }
+
+    /// Emits one event to subscribers and, when attached, the run log.
+    fn emit(&self, event: WorkflowEvent) {
+        if let Some(log) = self.inner.run_log.get() {
+            // A read-only side file must not fail the workflow itself.
+            let _ = log.record(&event);
+        }
+        let _ = self.inner.events.send(event);
     }
 
     /// Marks the run as cancelled.
@@ -220,7 +298,7 @@ impl WorkflowContext {
 
     /// Emits a [`WorkflowEvent::Log`] with the current phase.
     pub fn log(&self, message: impl Into<String>) {
-        let _ = self.inner.events.send(WorkflowEvent::Log {
+        self.emit(WorkflowEvent::Log {
             phase: self.phase.to_vec(),
             message: message.into(),
         });
@@ -241,19 +319,24 @@ impl WorkflowContext {
     /// the returned error is the last attempt's failure. A retry reruns the
     /// whole turn from a fresh history, so tools may run more than once.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
-        let (started, spec, provider) = self.begin(opts).await?;
-        let turn = || {
-            let spec = spec.clone();
-            let provider = Arc::clone(&provider);
+        let Applied {
+            started,
+            spec,
+            provider,
+            tracker,
+        } = self.begin(opts).await?;
+        let runner = Arc::new(AgentSpecRunner::with_provider(spec, provider));
+        let turn = move || {
+            let runner = Arc::clone(&runner);
             let prompt = prompt.clone();
             async move {
-                spec.run_once(provider.as_ref(), prompt)
+                runner
+                    .run(SubagentRequest::new(prompt))
                     .await
-                    .map(|run| (run.result.final_text.as_str().to_owned(), run.result.usage))
-                    .map_err(AgentCallError::from)
+                    .map(|output| (output.text, output.usage))
             }
         };
-        self.run_turn(&started, turn).await
+        self.run_turn(&started, &tracker, turn).await
     }
 
     /// Runs one structured agent against a fresh history.
@@ -270,8 +353,13 @@ impl WorkflowContext {
     where
         T: DeserializeOwned + JsonSchema,
     {
-        let (started, spec, provider) = self.begin(opts).await?;
-        let turn = || {
+        let Applied {
+            started,
+            spec,
+            provider,
+            tracker,
+        } = self.begin(opts).await?;
+        let turn = move || {
             let spec = spec.clone();
             let provider = Arc::clone(&provider);
             let prompt = prompt.clone();
@@ -282,7 +370,7 @@ impl WorkflowContext {
                     .map_err(AgentCallError::from)
             }
         };
-        self.run_turn(&started, turn).await
+        self.run_turn(&started, &tracker, turn).await
     }
 
     /// Fans `items` out through `run`, returning results in input order.
@@ -346,10 +434,7 @@ impl WorkflowContext {
         }
     }
 
-    async fn begin(
-        &self,
-        opts: AgentOpts,
-    ) -> Result<(Started, AgentSpec, Arc<dyn Provider>), AgentCallError> {
+    async fn begin(&self, opts: AgentOpts) -> Result<Applied, AgentCallError> {
         let AgentOpts {
             label,
             model,
@@ -370,13 +455,24 @@ impl WorkflowContext {
             }
         };
         let spec = spec.with_stall_timeout(self.inner.limits.stall_timeout);
+        let tracker = Arc::new(EffectTracker::new(
+            spec.observer().cloned(),
+            spec.tools().clone(),
+        ));
+        let spec = spec.with_observer(Arc::clone(&tracker) as Arc<dyn TurnObserver>);
         let provider = self.inner.providers.for_model(model.as_ref());
-        Ok((started, spec, provider))
+        Ok(Applied {
+            started,
+            spec,
+            provider,
+            tracker,
+        })
     }
 
     async fn run_turn<T, F, Fut>(
         &self,
         started: &Started,
+        tracker: &EffectTracker,
         mut make_turn: F,
     ) -> Result<T, AgentCallError>
     where
@@ -386,6 +482,7 @@ impl WorkflowContext {
         let max_attempts = self.inner.limits.max_attempts.max(1);
         let mut attempt = 1;
         loop {
+            tracker.reset();
             let outcome = tokio::select! {
                 biased;
                 result = self.with_timeout(make_turn()) => result,
@@ -393,7 +490,9 @@ impl WorkflowContext {
             };
             match outcome {
                 Ok(value) => return self.settle(started, Ok(value)),
-                Err(error) if attempt < max_attempts && is_retryable(&error) => {
+                Err(error)
+                    if attempt < max_attempts && is_retryable(&error) && !tracker.saw_effect() =>
+                {
                     let delay = self.retry_delay(started.seq, attempt);
                     self.record_retry(started, attempt, delay, &error);
                     if self.sleep(delay).await.is_err() {
@@ -457,7 +556,7 @@ impl WorkflowContext {
         delay: Duration,
         error: &AgentCallError,
     ) {
-        let _ = self.inner.events.send(WorkflowEvent::AgentRetried {
+        self.emit(WorkflowEvent::AgentRetried {
             seq: started.seq,
             label: started.label.clone(),
             phase: self.phase.to_vec(),
@@ -523,7 +622,7 @@ impl WorkflowContext {
         let started = Instant::now();
         let label = label.unwrap_or_else(|| format!("agent-{seq}"));
         self.stats_mut().agents_started += 1;
-        let _ = self.inner.events.send(WorkflowEvent::AgentStarted {
+        self.emit(WorkflowEvent::AgentStarted {
             seq,
             label: label.clone(),
             phase: self.phase.to_vec(),
@@ -578,7 +677,7 @@ impl WorkflowContext {
             }
             counters.usage += usage;
         }
-        let _ = self.inner.events.send(WorkflowEvent::AgentFinished {
+        self.emit(WorkflowEvent::AgentFinished {
             seq: started.seq,
             label: started.label.clone(),
             phase: self.phase.to_vec(),
