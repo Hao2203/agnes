@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agnes_history::History;
@@ -14,6 +15,10 @@ use agnes_tool::ToolRegistry;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
+
+mod observer;
+
+pub use observer::{AgentEvent, TurnObserver};
 
 /// Default cap on model round trips inside one turn.
 pub const DEFAULT_MAX_ITERATIONS: usize = 16;
@@ -85,11 +90,24 @@ impl TurnResult {
 }
 
 /// Runs turns against a provider with a fixed token budget.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TurnEngine {
     max_tokens: NonZeroU32,
     max_iterations: usize,
     stall_timeout: Option<Duration>,
+    observer: Option<Arc<dyn TurnObserver>>,
+}
+
+impl fmt::Debug for TurnEngine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TurnEngine")
+            .field("max_tokens", &self.max_tokens)
+            .field("max_iterations", &self.max_iterations)
+            .field("stall_timeout", &self.stall_timeout)
+            .field("has_observer", &self.observer.is_some())
+            .finish()
+    }
 }
 
 impl TurnEngine {
@@ -100,6 +118,7 @@ impl TurnEngine {
             max_tokens,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             stall_timeout: None,
+            observer: None,
         }
     }
 
@@ -108,6 +127,21 @@ impl TurnEngine {
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
         self.max_iterations = max_iterations;
         self
+    }
+
+    /// Sends [`AgentEvent`]s produced by this engine to `observer`.
+    ///
+    /// A later call replaces the observer.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn emit(&self, event: &AgentEvent) {
+        if let Some(observer) = &self.observer {
+            observer.on_event(event);
+        }
     }
 
     /// Aborts a provider response that makes no progress within `timeout`.
@@ -194,6 +228,36 @@ impl TurnEngine {
     where
         P: Provider + ?Sized,
     {
+        let start = history.len();
+        match self
+            .run_inner(provider, tools, history, system, prompt, output_schema)
+            .await
+        {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                // A failed turn must not leave a partial conversation behind.
+                // Tool side effects are not undone; the error reports them.
+                history.truncate(start);
+                self.emit(&AgentEvent::Error {
+                    message: Text::from(error.to_string()),
+                });
+                Err(error)
+            }
+        }
+    }
+
+    async fn run_inner<P>(
+        &self,
+        provider: &P,
+        tools: &ToolRegistry,
+        history: &mut History,
+        system: Option<&Prompt>,
+        prompt: &Prompt,
+        output_schema: Option<&Value>,
+    ) -> Result<TurnResult, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
         history.push_user_text(prompt.clone().into());
 
         let mut records = Vec::new();
@@ -207,9 +271,15 @@ impl TurnEngine {
                     max_tokens: self.max_tokens.get(),
                     output_schema,
                 };
-                self.complete(provider, request).await?
+                match self.complete(provider, request).await {
+                    Ok(response) => response,
+                    Err(error) => return Err(error.with_usage(usage)),
+                }
             };
             usage += response.usage;
+            self.emit(&AgentEvent::Usage {
+                usage: response.usage,
+            });
             let final_text = text_of(&response.content);
             let calls: Vec<ToolCall> = response
                 .content
@@ -229,6 +299,12 @@ impl TurnEngine {
             });
 
             if calls.is_empty() {
+                self.emit(&AgentEvent::TurnFinished {
+                    stop_reason: response.stop_reason.clone(),
+                });
+                self.emit(&AgentEvent::Result {
+                    text: final_text.clone(),
+                });
                 return Ok(TurnResult {
                     final_text,
                     tool_calls: records,
@@ -240,7 +316,18 @@ impl TurnEngine {
             let mut result_blocks = Vec::with_capacity(calls.len());
             for call in calls {
                 let ToolCall { id, name, input } = call;
+                self.emit(&AgentEvent::ToolStarted {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                });
                 let (output, is_error) = execute(tools, &name, input.clone()).await;
+                self.emit(&AgentEvent::ToolFinished {
+                    id: id.clone(),
+                    name: name.clone(),
+                    output: output.clone(),
+                    is_error,
+                });
                 records.push(ToolCallRecord {
                     name,
                     input,
@@ -261,6 +348,7 @@ impl TurnEngine {
 
         Err(TurnError::TooManyIterations {
             limit: self.max_iterations,
+            usage,
         })
     }
 
@@ -290,12 +378,17 @@ impl TurnEngine {
                 None => events.next().await,
             };
             let Some(event) = next else {
-                return Err(TurnError::Provider(ProviderError::Stream {
+                return Err(ProviderError::Stream {
                     message: Text::from("stream ended without a final response"),
-                }));
+                }
+                .into());
             };
-            if let StreamEvent::Finished(response) = event? {
-                return Ok(response);
+            match event? {
+                StreamEvent::Delta(text) => self.emit(&AgentEvent::AssistantDelta { text }),
+                StreamEvent::Finished(response) => return Ok(response),
+                // `Progress` and any future variant mean the stream is alive,
+                // which is all the stall timer needs to know.
+                _ => {}
             }
         }
     }
@@ -303,6 +396,7 @@ impl TurnEngine {
     fn stalled_after(timeout: Duration) -> TurnError {
         TurnError::Stalled {
             after_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            usage: Usage::default(),
         }
     }
 }
@@ -346,24 +440,66 @@ fn text_of(content: &[ContentBlock]) -> Text {
 }
 
 /// Failures that abort a turn.
+///
+/// Every variant carries the token usage accumulated before the failure, so
+/// callers can account for work the backend already performed.
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum TurnError {
     /// The provider could not complete the request.
-    #[error(transparent)]
-    Provider(#[from] ProviderError),
+    #[error("provider error: {source}")]
+    Provider {
+        /// The underlying provider failure.
+        #[source]
+        source: ProviderError,
+        /// Tokens consumed before the failure.
+        usage: Usage,
+    },
     /// A streamed response made no progress within the configured timeout.
     #[error("provider stream made no progress for {after_ms} ms")]
     Stalled {
         /// The configured stall timeout in milliseconds.
         after_ms: u64,
+        /// Tokens consumed before the stall.
+        usage: Usage,
     },
     /// The model kept requesting tools without finishing.
     #[error("gave up after {limit} model round trips without a final answer")]
     TooManyIterations {
         /// The configured round-trip cap.
         limit: usize,
+        /// Tokens consumed by the abandoned turn.
+        usage: Usage,
     },
+}
+
+impl TurnError {
+    /// Token usage accumulated before the failure.
+    #[must_use]
+    pub fn usage(&self) -> Usage {
+        match self {
+            Self::Provider { usage, .. }
+            | Self::Stalled { usage, .. }
+            | Self::TooManyIterations { usage, .. } => *usage,
+        }
+    }
+
+    fn with_usage(self, usage: Usage) -> Self {
+        match self {
+            Self::Provider { source, .. } => Self::Provider { source, usage },
+            Self::Stalled { after_ms, .. } => Self::Stalled { after_ms, usage },
+            Self::TooManyIterations { limit, .. } => Self::TooManyIterations { limit, usage },
+        }
+    }
+}
+
+impl From<ProviderError> for TurnError {
+    fn from(source: ProviderError) -> Self {
+        Self::Provider {
+            source,
+            usage: Usage::default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -381,9 +517,34 @@ mod tests {
     use serde_json::{Value, json};
 
     use std::num::NonZeroU32;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{ToolRegistry, TurnEngine, TurnError};
+    use super::{AgentEvent, ToolRegistry, TurnEngine, TurnError, TurnObserver};
+
+    #[derive(Clone, Default)]
+    struct RecordingObserver {
+        events: Arc<Mutex<Vec<AgentEvent>>>,
+    }
+
+    impl RecordingObserver {
+        fn events(&self) -> Vec<AgentEvent> {
+            self.events
+                .lock()
+                .expect("the observer is not poisoned")
+                .clone()
+        }
+    }
+
+    impl TurnObserver for RecordingObserver {
+        fn on_event(&self, event: &AgentEvent) {
+            self.events
+                .lock()
+                .expect("the observer is not poisoned")
+                .push(event.clone());
+        }
+    }
 
     struct Echo;
 
@@ -527,6 +688,102 @@ mod tests {
         }
     }
 
+    struct StreamingProvider {
+        model: ModelId,
+    }
+
+    impl StreamingProvider {
+        fn new() -> Self {
+            Self {
+                model: ModelId::try_from("streaming").expect("the test model id is valid"),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for StreamingProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Stream {
+                message: Text::from("this provider only streams"),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _request: CompletionRequest<'a>,
+        ) -> Result<CompletionStream<'a>, ProviderError> {
+            let response = CompletionResponse {
+                content: vec![ContentBlock::Text {
+                    text: Text::from("hello"),
+                }],
+                stop_reason: StopReason::EndTurn,
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 2,
+                },
+            };
+            let events = stream::iter([
+                Ok(StreamEvent::Delta(Text::from("hel"))),
+                Ok(StreamEvent::Delta(Text::from("lo"))),
+                Ok(StreamEvent::Finished(response)),
+            ]);
+            Ok(Box::pin(events))
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    struct FailAfterToolProvider {
+        model: ModelId,
+        calls: AtomicUsize,
+    }
+
+    impl FailAfterToolProvider {
+        fn new() -> Self {
+            Self {
+                model: ModelId::try_from("failing").expect("the test model id is valid"),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for FailAfterToolProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                let mut response = tool_use_response("call_1", "Echo", json!({"value": "hi"}));
+                response.usage = Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                };
+                return Ok(response);
+            }
+            Err(ProviderError::Transport {
+                message: Text::from("connection reset"),
+            })
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
     struct SilentProvider {
         model: ModelId,
     }
@@ -579,7 +836,7 @@ mod tests {
             .await
             .expect("stall detection should fire")
             .expect_err("a silent stream should fail");
-        assert!(matches!(error, TurnError::Stalled { after_ms: 20 }));
+        assert!(matches!(error, TurnError::Stalled { after_ms: 20, .. }));
     }
 
     #[tokio::test]
@@ -595,7 +852,7 @@ mod tests {
             .await
             .expect("the initial request should be timed out")
             .expect_err("a provider that never opens a stream should stall");
-        assert!(matches!(error, TurnError::Stalled { after_ms: 20 }));
+        assert!(matches!(error, TurnError::Stalled { after_ms: 20, .. }));
     }
 
     #[tokio::test]
@@ -612,6 +869,96 @@ mod tests {
             .expect("the stream should finish")
             .expect("each gap is shorter than the stall timeout");
         assert_eq!(result.final_text.as_str(), "done");
+    }
+
+    #[tokio::test]
+    async fn streams_deltas_and_reports_events_in_order() {
+        let provider = StreamingProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut history = History::new();
+        let observer = RecordingObserver::default();
+        let engine = engine(16).with_observer(Arc::new(observer.clone()));
+        let prompt = Prompt::try_from("say hello").unwrap();
+
+        let result = engine
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .unwrap();
+
+        assert_eq!(result.final_text.as_str(), "hello");
+        assert_eq!(
+            result.usage,
+            Usage {
+                input_tokens: 1,
+                output_tokens: 2,
+            }
+        );
+        let events = observer.events();
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::AssistantDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, ["hel", "lo"]);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Usage { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnFinished { .. }))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Result { text }) if text.as_str() == "hello"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_reports_usage_and_rolls_back_history() {
+        let provider = FailAfterToolProvider::new();
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut history = History::new();
+        let observer = RecordingObserver::default();
+        let engine = engine(16).with_observer(Arc::new(observer.clone()));
+        let prompt = Prompt::try_from("please echo").unwrap();
+
+        let error = engine
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .expect_err("the second round trip fails");
+
+        assert!(matches!(
+            error,
+            TurnError::Provider {
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                },
+                ..
+            }
+        ));
+        assert!(history.is_empty());
+        let events = observer.events();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolStarted { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolFinished { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { .. }))
+        );
     }
 
     #[tokio::test]
@@ -716,6 +1063,9 @@ mod tests {
             .run(&provider, &tools, &mut history, None, &prompt)
             .await
             .expect_err("the turn should hit the iteration cap");
-        assert!(matches!(error, TurnError::TooManyIterations { limit: 2 }));
+        assert!(matches!(
+            error,
+            TurnError::TooManyIterations { limit: 2, .. }
+        ));
     }
 }

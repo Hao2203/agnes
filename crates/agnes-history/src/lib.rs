@@ -107,6 +107,15 @@ impl History {
     pub fn clear(&mut self) {
         self.messages.clear();
     }
+
+    /// Shortens the history to `len` messages.
+    ///
+    /// This is the rollback primitive for a failed turn: record
+    /// [`History::len`] before appending and restore it on error. When `len`
+    /// exceeds the current length this does nothing.
+    pub fn truncate(&mut self, len: usize) {
+        self.messages.truncate(len);
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +158,20 @@ mod tests {
         assert_eq!(suffix.len(), 1);
         assert_eq!(text_of(&suffix.as_slice()[0]), "after");
         assert_eq!(history.context().len(), 2);
+    }
+
+    #[test]
+    fn truncate_restores_an_earlier_length() {
+        let mut history = History::new();
+        history.push_user_text(Text::from("one"));
+        let mark = history.len();
+        history.push_assistant_text(Text::from("two"));
+
+        history.truncate(mark);
+        assert_eq!(history.len(), 1);
+
+        history.truncate(10);
+        assert_eq!(history.len(), 1);
     }
 
     #[test]

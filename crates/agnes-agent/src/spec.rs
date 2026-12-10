@@ -18,7 +18,7 @@ use agnes_provider::Provider;
 use agnes_skill::SkillSet;
 use agnes_tool::{Tool, ToolRegistry};
 use agnes_turn::{
-    DEFAULT_MAX_ITERATIONS, StructuredOutputError, TurnEngine, TurnError, TurnResult,
+    DEFAULT_MAX_ITERATIONS, StructuredOutputError, TurnEngine, TurnError, TurnObserver, TurnResult,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -50,7 +50,7 @@ pub struct StructuredAgentRun<T> {
 }
 
 /// The reusable, provider-independent configuration of an agent.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentSpec {
     system_prompt: Option<Prompt>,
     tools: ToolRegistry,
@@ -58,6 +58,22 @@ pub struct AgentSpec {
     max_output: NonZeroU32,
     max_iterations: usize,
     stall_timeout: Option<Duration>,
+    observer: Option<Arc<dyn TurnObserver>>,
+}
+
+impl fmt::Debug for AgentSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentSpec")
+            .field("system_prompt", &self.system_prompt)
+            .field("tools", &self.tools)
+            .field("skills", &self.skills)
+            .field("max_output", &self.max_output)
+            .field("max_iterations", &self.max_iterations)
+            .field("stall_timeout", &self.stall_timeout)
+            .field("has_observer", &self.observer.is_some())
+            .finish()
+    }
 }
 
 impl AgentSpec {
@@ -116,6 +132,17 @@ impl AgentSpec {
         }
     }
 
+    /// Returns a copy that reports turn progress to `observer`.
+    ///
+    /// A later call replaces the observer.
+    #[must_use]
+    pub fn with_observer(&self, observer: Arc<dyn TurnObserver>) -> Self {
+        Self {
+            observer: Some(observer),
+            ..self.clone()
+        }
+    }
+
     /// Returns a copy with a different base system prompt.
     ///
     /// The skill catalog is recomposed onto the new prompt.
@@ -155,8 +182,12 @@ impl AgentSpec {
 
     fn engine(&self) -> TurnEngine {
         let engine = TurnEngine::new(self.max_output).with_max_iterations(self.max_iterations);
-        match self.stall_timeout {
+        let engine = match self.stall_timeout {
             Some(timeout) => engine.with_stall_timeout(timeout),
+            None => engine,
+        };
+        match &self.observer {
+            Some(observer) => engine.with_observer(Arc::clone(observer)),
             None => engine,
         }
     }
@@ -336,6 +367,7 @@ pub struct AgentSpecBuilder {
     max_output: u32,
     max_iterations: Option<usize>,
     stall_timeout: Option<Duration>,
+    observer: Option<Arc<dyn TurnObserver>>,
 }
 
 impl AgentSpecBuilder {
@@ -350,6 +382,7 @@ impl AgentSpecBuilder {
             max_output: DEFAULT_MAX_OUTPUT,
             max_iterations: None,
             stall_timeout: None,
+            observer: None,
         }
     }
 
@@ -414,6 +447,13 @@ impl AgentSpecBuilder {
         self
     }
 
+    /// Reports turn progress to `observer`.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     /// Validates the configuration and builds the spec.
     ///
     /// # Errors
@@ -435,6 +475,7 @@ impl AgentSpecBuilder {
             max_output: max_tokens,
             max_iterations: self.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
             stall_timeout: self.stall_timeout,
+            observer: self.observer,
         })
     }
 }
@@ -454,6 +495,7 @@ impl fmt::Debug for AgentSpecBuilder {
             .field("max_output", &self.max_output)
             .field("max_iterations", &self.max_iterations)
             .field("stall_timeout", &self.stall_timeout)
+            .field("has_observer", &self.observer.is_some())
             .finish_non_exhaustive()
     }
 }

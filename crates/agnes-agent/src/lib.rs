@@ -9,6 +9,7 @@ mod skill_tool;
 mod spec;
 
 use std::fmt;
+use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -93,6 +94,16 @@ impl<P: Provider> AgentBuilder<P> {
     #[must_use]
     pub fn with_skills(mut self, skills: SkillSet) -> Self {
         self.spec = self.spec.with_skills(skills);
+        self
+    }
+
+    /// Reports turn progress to `observer`.
+    ///
+    /// The observer receives streamed text, tool lifecycle, usage, and final
+    /// answer events for every turn this agent runs.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
+        self.spec = self.spec.with_observer(observer);
         self
     }
 
@@ -299,7 +310,8 @@ pub use agnes_provider::{
 pub use agnes_skill::SkillSet;
 pub use agnes_tool::{Read, RegistryError, Tool, ToolError, ToolRegistry};
 pub use agnes_turn::{
-    StructuredOutputError, ToolCall, ToolCallRecord, TurnEngine, TurnError, TurnResult,
+    AgentEvent, StructuredOutputError, ToolCall, ToolCallRecord, TurnEngine, TurnError,
+    TurnObserver, TurnResult,
 };
 pub use spec::{AgentRun, AgentSpec, AgentSpecBuilder, StructuredAgentRun};
 
@@ -318,9 +330,23 @@ mod tests {
     use serde::Deserialize;
 
     use super::{
-        AgentBuilder, AgentError, AgentSpec, BuildError, MockProvider, StructuredAgentRun,
-        StructuredOutputError, StructuredTurn,
+        AgentBuilder, AgentError, AgentEvent, AgentSpec, BuildError, MockProvider,
+        StructuredAgentRun, StructuredOutputError, StructuredTurn, TurnObserver,
     };
+
+    #[derive(Clone, Default)]
+    struct RecordingObserver {
+        events: Arc<Mutex<Vec<AgentEvent>>>,
+    }
+
+    impl TurnObserver for RecordingObserver {
+        fn on_event(&self, event: &AgentEvent) {
+            self.events
+                .lock()
+                .expect("the observer is not poisoned")
+                .push(event.clone());
+        }
+    }
 
     #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
     struct Weather {
@@ -413,6 +439,37 @@ mod tests {
             AgentBuilder::new(MockProvider::new()).max_output(0).build(),
             Err(BuildError::InvalidMaxOutput)
         ));
+    }
+
+    #[tokio::test]
+    async fn forwards_turn_events_to_the_observer() {
+        let observer = RecordingObserver::default();
+        let mut agent = AgentBuilder::new(MockProvider::new())
+            .max_output(100)
+            .with_observer(Arc::new(observer.clone()))
+            .build()
+            .unwrap();
+
+        agent
+            .run_turn(Prompt::try_from("你好").unwrap())
+            .await
+            .unwrap();
+
+        let events = observer
+            .events
+            .lock()
+            .expect("the observer is not poisoned")
+            .clone();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Usage { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Result { .. }))
+        );
     }
 
     #[tokio::test]

@@ -26,7 +26,9 @@ pub struct CompletionRequest<'a> {
 }
 
 /// Why the model stopped generating.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model finished its answer.
     EndTurn,
