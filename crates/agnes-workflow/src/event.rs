@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 pub enum AgentStatus {
     /// The agent produced a final answer.
     Completed,
-    /// The agent failed before producing an answer.
+    /// The agent failed, possibly after retrying a retryable error until the
+    /// attempt limit was reached.
     Failed,
     /// The call was cancelled before or while it ran.
     Cancelled,
@@ -25,17 +26,35 @@ pub enum AgentStatus {
 pub enum WorkflowEvent {
     /// An agent acquired a concurrency slot and is about to call the provider.
     AgentStarted {
-        /// Run-wide sequence number, starting at one.
+        /// Run-wide allocation number, starting at one.
+        ///
+        /// Numbers are taken before the budget checks and the concurrency wait,
+        /// so rejected calls consume one too and the sequence can have gaps.
+        /// Events can also arrive out of allocation order.
         seq: u64,
         /// Human-readable label for the call.
         label: String,
         /// Phase names from outermost to innermost.
         phase: Vec<String>,
     },
+    /// A call was rejected by a run-wide budget before it started, and is
+    /// counted in [`RunStats::agents_rejected`](crate::RunStats).
+    AgentRejected {
+        /// Run-wide allocation number of the rejected call.
+        seq: u64,
+        /// Human-readable label for the call.
+        label: String,
+        /// Phase names from outermost to innermost.
+        phase: Vec<String>,
+        /// Rendered rejection reason.
+        error: String,
+    },
     /// An attempt failed with a retryable error and another attempt is
     /// scheduled after the reported backoff.
+    ///
+    /// If the run is cancelled during the backoff, no further attempt follows.
     AgentRetried {
-        /// Run-wide sequence number matching [`Self::AgentStarted`].
+        /// Run-wide allocation number of the call.
         seq: u64,
         /// Human-readable label for the call.
         label: String,
@@ -50,7 +69,7 @@ pub enum WorkflowEvent {
     },
     /// An agent finished, successfully or not.
     AgentFinished {
-        /// Run-wide sequence number matching [`Self::AgentStarted`].
+        /// Run-wide allocation number of the call.
         seq: u64,
         /// Human-readable label for the call.
         label: String,
@@ -58,8 +77,8 @@ pub enum WorkflowEvent {
         phase: Vec<String>,
         /// How the call ended.
         status: AgentStatus,
-        /// Token usage of a completed call; zero when the call failed or was
-        /// cancelled.
+        /// Token usage summed over every attempt of the call, including failed
+        /// attempts that reported usage; zero when no round trip reported any.
         usage: Usage,
         /// Wall-clock time from the first attempt through the last, including
         /// retry backoff but excluding queueing.

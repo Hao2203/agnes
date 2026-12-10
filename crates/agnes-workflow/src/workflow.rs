@@ -60,7 +60,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{WorkflowContext, WorkflowError};
+use crate::{NameProblem, WorkflowContext, WorkflowError};
 
 /// Static identity and documentation for a workflow.
 ///
@@ -143,12 +143,14 @@ impl<W: Workflow> ErasedWorkflow for W {
 
     async fn run_erased(&self, ctx: WorkflowContext, args: Value) -> Result<Value, WorkflowError> {
         let args: W::Args =
-            serde_json::from_value(args).map_err(|error| WorkflowError::InvalidArgs {
-                message: agnes_agent::Text::from(error.to_string()),
+            serde_json::from_value(args).map_err(|source| WorkflowError::InvalidArgs {
+                message: agnes_agent::Text::from(source.to_string()),
+                source,
             })?;
         let output = W::run(self, ctx, args).await?;
-        serde_json::to_value(output).map_err(|error| WorkflowError::Serialization {
-            message: agnes_agent::Text::from(error.to_string()),
+        serde_json::to_value(output).map_err(|source| WorkflowError::Serialization {
+            message: agnes_agent::Text::from(source.to_string()),
+            source,
         })
     }
 }
@@ -221,9 +223,9 @@ impl WorkflowRegistry {
 
 fn validate_name(name: &str) -> Result<(), WorkflowError> {
     let reason = if name.is_empty() {
-        Some("the name is empty")
+        Some(NameProblem::Empty)
     } else if name.chars().any(char::is_whitespace) {
-        Some("the name contains whitespace")
+        Some(NameProblem::ContainsWhitespace)
     } else {
         None
     };

@@ -247,7 +247,7 @@ impl Tool for WorkflowTool {
                 WorkflowRunError::Unknown(message) => ToolError::InvalidInput {
                     message: Text::from(message),
                 },
-                WorkflowRunError::Workflow(WorkflowError::InvalidArgs { message }) => {
+                WorkflowRunError::Workflow(WorkflowError::InvalidArgs { message, .. }) => {
                     ToolError::InvalidInput { message }
                 }
                 other => ToolError::CommandFailed {

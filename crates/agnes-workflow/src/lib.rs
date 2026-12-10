@@ -55,7 +55,7 @@ pub use agnes_agent::{
 };
 pub use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 pub use context::{AgentOpts, RunStats, WorkflowContext};
-pub use error::{AgentCallError, WorkflowError};
+pub use error::{AgentCallError, NameProblem, WorkflowError};
 pub use event::{AgentStatus, WorkflowEvent};
 pub use limits::WorkflowLimits;
 pub use run_log::{RunLog, RunMetadata, RunStatus};

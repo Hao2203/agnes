@@ -682,10 +682,16 @@ async fn retries_stop_at_the_attempt_limit() {
         .agent(prompt("hi"), AgentOpts::new())
         .await
         .expect_err("all attempts should fail");
-    assert!(matches!(
-        error,
-        AgentCallError::Turn(TurnError::Provider { .. })
-    ));
+    match error {
+        AgentCallError::RetriesExhausted { attempts, source } => {
+            assert_eq!(attempts, 2);
+            assert!(matches!(
+                *source,
+                AgentCallError::Turn(TurnError::Provider { .. })
+            ));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
     assert_eq!(provider.calls(), 2);
 
     let stats = context.stats();
@@ -928,6 +934,7 @@ async fn cancellation_rejects_new_calls() {
 #[tokio::test]
 async fn the_agent_budget_rejects_later_calls() {
     let context = echo_context(WorkflowLimits::default().with_max_agents(1));
+    let mut events = context.subscribe();
     context
         .agent(prompt("one"), AgentOpts::new())
         .await
@@ -947,6 +954,16 @@ async fn the_agent_budget_rejects_later_calls() {
     let stats = context.stats();
     assert_eq!(stats.agents_started, 1);
     assert_eq!(stats.agents_rejected, 1);
+
+    let mut rejection = None;
+    while let Ok(event) = events.try_recv() {
+        if let WorkflowEvent::AgentRejected { seq, error, .. } = event {
+            rejection = Some((seq, error));
+        }
+    }
+    let (seq, error) = rejection.expect("the rejection is reported as an event");
+    assert_eq!(seq, 2);
+    assert!(error.contains("at most 1 agent calls"));
 }
 
 #[tokio::test]
@@ -1058,6 +1075,7 @@ async fn a_queued_call_rechecks_the_token_budget() {
             .with_max_concurrent_agents(1)
             .with_max_total_tokens(5),
     );
+    let mut events = context.subscribe();
 
     let first = context.agent(prompt("first"), AgentOpts::new());
     let second = context.agent(prompt("second"), AgentOpts::new());
@@ -1080,6 +1098,15 @@ async fn a_queued_call_rechecks_the_token_budget() {
     let stats = context.stats();
     assert_eq!(stats.total_tokens(), 5);
     assert_eq!(stats.agents_rejected, 1);
+
+    let rejection = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|event| matches!(event, WorkflowEvent::AgentRejected { .. }));
+    match rejection {
+        Some(WorkflowEvent::AgentRejected { error, .. }) => {
+            assert!(error.contains("token budget"));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
 }
 
 #[tokio::test]

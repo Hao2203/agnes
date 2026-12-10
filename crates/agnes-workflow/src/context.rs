@@ -85,14 +85,16 @@ pub struct RunStats {
     /// Calls that ended without a result because the run was cancelled,
     /// whether they were waiting for a slot or already running.
     pub agents_cancelled: u64,
-    /// Calls rejected because an agent or token budget was exhausted.
+    /// Calls rejected because an agent or token budget was exhausted. Each
+    /// rejection also emits [`WorkflowEvent::AgentRejected`].
     pub agents_rejected: u64,
     /// Attempts that failed with a retryable error and were run again.
     pub retries: u64,
-    /// Usage reported by successful provider round trips.
+    /// Usage reported by provider round trips, including attempts that failed
+    /// after reporting usage.
     ///
-    /// Calls that failed or were cancelled mid-turn report no usage, so this
-    /// is a lower bound on the tokens the backend actually processed.
+    /// Calls cancelled before any round trip completed report none, so this is
+    /// a lower bound on the tokens the backend actually processed.
     pub usage: Usage,
 }
 
@@ -310,14 +312,17 @@ impl WorkflowContext {
     ///
     /// Returns [`AgentCallError::Cancelled`] when the run is cancelled before
     /// or during the call, [`AgentCallError::Workflow`] when a run-wide limit
-    /// rejects the call, [`AgentCallError::Config`] when a per-call system
-    /// prompt is invalid, [`AgentCallError::Timeout`] when every attempt
-    /// exceeded [`WorkflowLimits::agent_timeout`], and
-    /// [`AgentCallError::Turn`] when the provider or the tool loop fails.
+    /// rejects the call (which also emits [`WorkflowEvent::AgentRejected`]),
+    /// [`AgentCallError::Config`] when a per-call system prompt is invalid,
+    /// [`AgentCallError::Timeout`] when an attempt exceeded
+    /// [`WorkflowLimits::agent_timeout`], and [`AgentCallError::Turn`] when the
+    /// provider or the tool loop fails.
     ///
-    /// Transient failures are retried up to [`WorkflowLimits::max_attempts`];
-    /// the returned error is the last attempt's failure. A retry reruns the
-    /// whole turn from a fresh history, so tools may run more than once.
+    /// Retryable failures are retried up to [`WorkflowLimits::max_attempts`];
+    /// when every attempt fails the returned error is
+    /// [`AgentCallError::RetriesExhausted`] wrapping the last failure. A retry
+    /// reruns the whole turn from a fresh history, so tools may run more than
+    /// once.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
         let Applied {
             started,
@@ -481,6 +486,7 @@ impl WorkflowContext {
     {
         let max_attempts = self.inner.limits.max_attempts.max(1);
         let mut attempt = 1;
+        let mut failed_usage = Usage::default();
         loop {
             tracker.reset();
             let outcome = tokio::select! {
@@ -489,21 +495,34 @@ impl WorkflowContext {
                 () = self.cancelled() => Err(AgentCallError::Cancelled),
             };
             match outcome {
-                Ok(value) => return self.settle(started, Ok(value)),
+                Ok(value) => return self.settle(started, Ok(value), failed_usage),
                 Err(error)
                     if attempt < max_attempts && is_retryable(&error) && !tracker.saw_effect() =>
                 {
+                    // Count what the failed attempt consumed before retrying,
+                    // so the call's usage covers every attempt.
+                    failed_usage += error_usage(&error);
                     let delay = self.retry_delay(started.seq, attempt);
                     self.record_retry(started, attempt, delay, &error);
                     if self.sleep(delay).await.is_err() {
-                        return self.settle(started, Err(AgentCallError::Cancelled));
+                        return self.settle(started, Err(AgentCallError::Cancelled), failed_usage);
                     }
                     // Counted only once the backoff completes, so a retry
                     // interrupted by cancellation is not reported as run.
                     self.stats_mut().retries += 1;
                     attempt += 1;
                 }
-                Err(error) => return self.settle(started, Err(error)),
+                Err(error) => {
+                    let error = if attempt > 1 {
+                        AgentCallError::RetriesExhausted {
+                            attempts: attempt,
+                            source: Box::new(error),
+                        }
+                    } else {
+                        error
+                    };
+                    return self.settle(started, Err(error), failed_usage);
+                }
             }
         }
     }
@@ -570,10 +589,13 @@ impl WorkflowContext {
         &self,
         started: &Started,
         outcome: Result<(T, Usage), AgentCallError>,
+        failed_usage: Usage,
     ) -> Result<T, AgentCallError> {
         match outcome {
             Ok((value, usage)) => {
-                self.finish(started, AgentStatus::Completed, usage, None);
+                let mut total = failed_usage;
+                total += usage;
+                self.finish(started, AgentStatus::Completed, total, None);
                 Ok(value)
             }
             Err(error) => {
@@ -582,7 +604,9 @@ impl WorkflowContext {
                 } else {
                     AgentStatus::Failed
                 };
-                self.finish(started, status, Usage::default(), Some(error.to_string()));
+                let mut total = failed_usage;
+                total += error_usage(&error);
+                self.finish(started, status, total, Some(error.to_string()));
                 Err(error)
             }
         }
@@ -593,17 +617,20 @@ impl WorkflowContext {
             self.stats_mut().agents_cancelled += 1;
             return Err(AgentCallError::Cancelled);
         }
-        self.check_token_budget()?;
+        // Numbers are allocated before the budget checks and the concurrency
+        // wait, so a rejected call also consumes one and can be reported.
         let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let label = label.unwrap_or_else(|| format!("agent-{seq}"));
+        self.check_token_budget(seq, &label)?;
         if let Some(limit) = self.inner.limits.max_agents {
             let limit64 = u64::try_from(limit).unwrap_or(u64::MAX);
             if seq > limit64 {
-                self.stats_mut().agents_rejected += 1;
-                return Err(WorkflowError::AgentBudgetExceeded {
+                let error = WorkflowError::AgentBudgetExceeded {
                     limit,
                     requested: seq,
-                }
-                .into());
+                };
+                self.reject(seq, &label, &error);
+                return Err(error.into());
             }
         }
 
@@ -618,9 +645,8 @@ impl WorkflowContext {
             self.stats_mut().agents_cancelled += 1;
             return Err(AgentCallError::Cancelled);
         }
-        self.check_token_budget()?;
+        self.check_token_budget(seq, &label)?;
         let started = Instant::now();
-        let label = label.unwrap_or_else(|| format!("agent-{seq}"));
         self.stats_mut().agents_started += 1;
         self.emit(WorkflowEvent::AgentStarted {
             seq,
@@ -636,14 +662,27 @@ impl WorkflowContext {
         })
     }
 
-    fn check_token_budget(&self) -> Result<(), AgentCallError> {
+    /// Counts a budget rejection and reports it as
+    /// [`WorkflowEvent::AgentRejected`].
+    fn reject(&self, seq: u64, label: &str, error: &WorkflowError) {
+        self.stats_mut().agents_rejected += 1;
+        self.emit(WorkflowEvent::AgentRejected {
+            seq,
+            label: label.to_owned(),
+            phase: self.phase.to_vec(),
+            error: error.to_string(),
+        });
+    }
+
+    fn check_token_budget(&self, seq: u64, label: &str) -> Result<(), AgentCallError> {
         let Some(limit) = self.inner.limits.max_total_tokens else {
             return Ok(());
         };
         let used = self.stats().total_tokens();
         if used >= limit {
-            self.stats_mut().agents_rejected += 1;
-            return Err(WorkflowError::TokenBudgetExceeded { limit, used }.into());
+            let error = WorkflowError::TokenBudgetExceeded { limit, used };
+            self.reject(seq, label, &error);
+            return Err(error.into());
         }
         Ok(())
     }
@@ -667,6 +706,11 @@ impl WorkflowContext {
     }
 
     fn finish(&self, started: &Started, status: AgentStatus, usage: Usage, error: Option<String>) {
+        debug_assert_eq!(
+            error.is_some(),
+            status != AgentStatus::Completed,
+            "failed and cancelled calls carry an error, completed calls do not"
+        );
         let duration_ms = u64::try_from(started.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         {
             let mut counters = self.stats_mut();
@@ -693,6 +737,16 @@ impl WorkflowContext {
             .stats
             .lock()
             .expect("stats are updated only in non-panicking critical sections")
+    }
+}
+
+fn error_usage(error: &AgentCallError) -> Usage {
+    match error {
+        AgentCallError::Turn(error) | AgentCallError::Agent(AgentError::Turn(error)) => {
+            error.usage()
+        }
+        AgentCallError::RetriesExhausted { source, .. } => error_usage(source),
+        _ => Usage::default(),
     }
 }
 

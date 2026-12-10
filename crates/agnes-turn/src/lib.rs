@@ -343,6 +343,13 @@ impl TurnEngine {
                 self.emit(&AgentEvent::TurnFinished {
                     stop_reason: response.stop_reason.clone(),
                 });
+                // A plain-text answer cut off by the budget is a failed turn;
+                // an empty or partial string would look like a real answer.
+                // Structured turns report truncation through
+                // `TurnResult::parse` instead.
+                if output_schema.is_none() && response.stop_reason == StopReason::MaxTokens {
+                    return Err(TurnError::Truncated { usage });
+                }
                 self.emit(&AgentEvent::Result {
                     text: final_text.clone(),
                 });
@@ -354,33 +361,8 @@ impl TurnEngine {
                 });
             }
 
-            let mut result_blocks = Vec::with_capacity(calls.len());
-            for call in calls {
-                let ToolCall { id, name, input } = call;
-                self.emit(&AgentEvent::ToolStarted {
-                    id: id.clone(),
-                    name: name.clone(),
-                    input: input.clone(),
-                });
-                let (output, is_error) = self.execute(tools, &name, input.clone()).await;
-                self.emit(&AgentEvent::ToolFinished {
-                    id: id.clone(),
-                    name: name.clone(),
-                    output: output.clone(),
-                    is_error,
-                });
-                records.push(ToolCallRecord {
-                    name,
-                    input,
-                    output: output.clone(),
-                    is_error,
-                });
-                result_blocks.push(ContentBlock::ToolResult {
-                    tool_use_id: id,
-                    content: output,
-                    is_error,
-                });
-            }
+            let (result_blocks, call_records) = self.execute_calls(tools, calls).await;
+            records.extend(call_records);
             history.push(Message {
                 role: Role::User,
                 content: result_blocks,
@@ -391,6 +373,43 @@ impl TurnEngine {
             limit: self.max_iterations,
             usage,
         })
+    }
+
+    /// Runs the tool calls of one model response, emitting their events.
+    async fn execute_calls(
+        &self,
+        tools: &ToolRegistry,
+        calls: Vec<ToolCall>,
+    ) -> (Vec<ContentBlock>, Vec<ToolCallRecord>) {
+        let mut result_blocks = Vec::with_capacity(calls.len());
+        let mut records = Vec::with_capacity(calls.len());
+        for call in calls {
+            let ToolCall { id, name, input } = call;
+            self.emit(&AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+            });
+            let (output, is_error) = self.execute(tools, &name, input.clone()).await;
+            self.emit(&AgentEvent::ToolFinished {
+                id: id.clone(),
+                name: name.clone(),
+                output: output.clone(),
+                is_error,
+            });
+            records.push(ToolCallRecord {
+                name,
+                input,
+                output: output.clone(),
+                is_error,
+            });
+            result_blocks.push(ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: output,
+                is_error,
+            });
+        }
+        (result_blocks, records)
     }
 
     async fn execute(&self, tools: &ToolRegistry, name: &ToolName, input: Value) -> (Text, bool) {
@@ -543,6 +562,13 @@ pub enum TurnError {
         /// Tokens consumed by the abandoned turn.
         usage: Usage,
     },
+    /// The model reached the per-response token budget before finishing a
+    /// plain-text answer.
+    #[error("output was truncated by max_tokens")]
+    Truncated {
+        /// Tokens consumed before the truncation.
+        usage: Usage,
+    },
 }
 
 impl TurnError {
@@ -552,7 +578,8 @@ impl TurnError {
         match self {
             Self::Provider { usage, .. }
             | Self::Stalled { usage, .. }
-            | Self::TooManyIterations { usage, .. } => *usage,
+            | Self::TooManyIterations { usage, .. }
+            | Self::Truncated { usage } => *usage,
         }
     }
 }
@@ -1105,6 +1132,54 @@ mod tests {
             events.last(),
             Some(AgentEvent::Result { text }) if text.as_str() == "hello"
         ));
+    }
+
+    #[tokio::test]
+    async fn a_plain_turn_truncated_by_max_tokens_fails() {
+        let provider = MockProvider::with_responses([CompletionResponse {
+            content: vec![ContentBlock::Text {
+                text: Text::from("partial"),
+            }],
+            stop_reason: StopReason::MaxTokens,
+            usage: Usage {
+                input_tokens: 7,
+                output_tokens: 9,
+            },
+        }]);
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut history = History::new();
+        let observer = RecordingObserver::default();
+        let engine = engine(4).with_observer(Arc::new(observer.clone()));
+        let prompt = Prompt::try_from("write a lot").unwrap();
+
+        let error = engine
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .expect_err("a truncated plain answer is not a result");
+        match error {
+            TurnError::Truncated { usage } => {
+                assert_eq!(
+                    usage,
+                    Usage {
+                        input_tokens: 7,
+                        output_tokens: 9,
+                    }
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(history.len(), 0);
+        let events = observer.events();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Result { .. }))
+        );
     }
 
     #[tokio::test]
