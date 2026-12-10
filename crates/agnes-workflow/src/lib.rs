@@ -45,6 +45,7 @@ mod context;
 mod error;
 mod event;
 mod limits;
+mod runner;
 
 pub use agnes_agent::{
     AgentError, AgentRun, AgentSpec, BuildError, Prompt, PromptError, StructuredAgentRun,
@@ -55,3 +56,4 @@ pub use context::{AgentOpts, RunStats, WorkflowContext};
 pub use error::{AgentCallError, WorkflowError};
 pub use event::{AgentStatus, WorkflowEvent};
 pub use limits::WorkflowLimits;
+pub use runner::{SubagentOutput, SubagentRequest, SubagentRunner};

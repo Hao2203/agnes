@@ -683,7 +683,7 @@ async fn retries_stop_at_the_attempt_limit() {
         .expect_err("all attempts should fail");
     assert!(matches!(
         error,
-        AgentCallError::Turn(TurnError::Provider(_))
+        AgentCallError::Turn(TurnError::Provider { .. })
     ));
     assert_eq!(provider.calls(), 2);
 
@@ -703,7 +703,7 @@ async fn client_errors_are_not_retried() {
         .expect_err("a 400 response is not retryable");
     assert!(matches!(
         error,
-        AgentCallError::Turn(TurnError::Provider(_))
+        AgentCallError::Turn(TurnError::Provider { .. })
     ));
     assert_eq!(provider.calls(), 1);
     assert_eq!(context.stats().retries, 0);
@@ -793,7 +793,7 @@ async fn an_unrecovered_stall_reports_the_stall_error() {
         .expect_err("the only attempt should stall");
     assert!(matches!(
         error,
-        AgentCallError::Turn(TurnError::Stalled { after_ms: 10 })
+        AgentCallError::Turn(TurnError::Stalled { after_ms: 10, .. })
     ));
     assert_eq!(provider.calls(), 1);
     assert_eq!(context.stats().agents_failed, 1);

@@ -10,9 +10,11 @@ workspace = true
 [dependencies]
 agnes-agent = { path = "../agnes-agent" }
 agnes-provider = { path = "../agnes-provider" }
+async-trait = { workspace = true }
 futures-util = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 

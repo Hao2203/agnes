@@ -610,7 +610,7 @@ fn is_retryable(error: &AgentCallError) -> bool {
 fn is_retryable_turn(error: &TurnError) -> bool {
     match error {
         TurnError::Stalled { .. } => true,
-        TurnError::Provider(error) => match error {
+        TurnError::Provider { source, .. } => match source {
             ProviderError::Transport { .. } | ProviderError::Stream { .. } => true,
             ProviderError::Status { status, .. } => *status == 429 || *status >= 500,
             _ => false,
