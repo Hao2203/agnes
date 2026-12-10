@@ -274,16 +274,19 @@ impl TurnEngine {
     {
         use futures_util::StreamExt;
 
-        let mut events = provider.complete_stream(request).await?;
+        // The timer also covers the initial request: backends that open the
+        // response inside `complete_stream` would otherwise stall unobserved.
+        let mut events = match self.stall_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, provider.complete_stream(request))
+                .await
+                .map_err(|_| Self::stalled_after(timeout))??,
+            None => provider.complete_stream(request).await?,
+        };
         loop {
             let next = match self.stall_timeout {
-                Some(timeout) => {
-                    tokio::time::timeout(timeout, events.next())
-                        .await
-                        .map_err(|_| TurnError::Stalled {
-                            after_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                        })?
-                }
+                Some(timeout) => tokio::time::timeout(timeout, events.next())
+                    .await
+                    .map_err(|_| Self::stalled_after(timeout))?,
                 None => events.next().await,
             };
             let Some(event) = next else {
@@ -294,6 +297,12 @@ impl TurnEngine {
             if let StreamEvent::Finished(response) = event? {
                 return Ok(response);
             }
+        }
+    }
+
+    fn stalled_after(timeout: Duration) -> TurnError {
+        TurnError::Stalled {
+            after_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         }
     }
 }
@@ -518,6 +527,45 @@ mod tests {
         }
     }
 
+    struct SilentProvider {
+        model: ModelId,
+    }
+
+    impl SilentProvider {
+        fn new() -> Self {
+            Self {
+                model: ModelId::try_from("silent").expect("the test model id is valid"),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for SilentProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Stream {
+                message: Text::from("this provider only streams"),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _request: CompletionRequest<'a>,
+        ) -> Result<CompletionStream<'a>, ProviderError> {
+            std::future::pending().await
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
     #[tokio::test]
     async fn stall_detection_aborts_a_silent_stream() {
         let provider = StallingProvider::new();
@@ -531,6 +579,22 @@ mod tests {
             .await
             .expect("stall detection should fire")
             .expect_err("a silent stream should fail");
+        assert!(matches!(error, TurnError::Stalled { after_ms: 20 }));
+    }
+
+    #[tokio::test]
+    async fn stall_detection_covers_the_initial_request() {
+        let provider = SilentProvider::new();
+        let tools = ToolRegistry::new(std::iter::empty::<Echo>()).unwrap();
+        let mut history = History::new();
+        let prompt = Prompt::try_from("say something").unwrap();
+
+        let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
+        let run = engine.run(&provider, &tools, &mut history, None, &prompt);
+        let error = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("the initial request should be timed out")
+            .expect_err("a provider that never opens a stream should stall");
         assert!(matches!(error, TurnError::Stalled { after_ms: 20 }));
     }
 

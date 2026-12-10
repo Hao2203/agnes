@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use agnes_message::{ContentBlock, Message, Text, ToolId, ToolName, ToolSpec};
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -23,6 +24,7 @@ const ANTHROPIC_VERSION: &str = "2026-10-21";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_ERROR_BODY: usize = 8_192;
+const MAX_CONTENT_BLOCKS: usize = 1_024;
 
 /// How an Anthropic request authenticates.
 #[derive(Debug)]
@@ -89,7 +91,10 @@ impl AnthropicProvider {
         headers: Vec<(Text, Text)>,
     ) -> Result<Self, ProviderError> {
         let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(REQUEST_TIMEOUT)
+            // A per-read timeout, not a total deadline: streamed responses may
+            // run longer than `REQUEST_TIMEOUT` as long as events keep arriving.
+            .read_timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(transport_error)?;
         let endpoint = build_endpoint(base_url)?;
@@ -245,7 +250,7 @@ impl StreamAccumulator {
     fn ingest_chunk(
         &mut self,
         buffer: &mut Vec<u8>,
-        pending: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+        pending: &mut VecDeque<StreamEvent>,
     ) -> Result<(), ProviderError> {
         normalize_crlf(buffer);
         while let Some(end) = find_double_newline(buffer) {
@@ -265,16 +270,23 @@ impl StreamAccumulator {
     fn ingest(
         &mut self,
         payload: &Value,
-        pending: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+        pending: &mut VecDeque<StreamEvent>,
     ) -> Result<(), ProviderError> {
+        if self.completed {
+            return Ok(());
+        }
         match payload.get("type").and_then(Value::as_str) {
             Some("message_start") => {
                 if let Some(usage) = payload.pointer("/message/usage") {
                     self.usage.input_tokens = token_count(usage.get("input_tokens"));
                     self.usage.output_tokens = token_count(usage.get("output_tokens"));
                 }
+                pending.push_back(StreamEvent::Progress);
             }
-            Some("content_block_start") => self.start_block(payload, pending)?,
+            Some("content_block_start") => {
+                self.start_block(payload, pending)?;
+                pending.push_back(StreamEvent::Progress);
+            }
             Some("content_block_delta") => self.apply_delta(payload, pending)?,
             Some("message_delta") => {
                 if let Some(reason) = payload
@@ -286,21 +298,24 @@ impl StreamAccumulator {
                 if let Some(output) = payload.pointer("/usage/output_tokens") {
                     self.usage.output_tokens = token_count(Some(output));
                 }
-                pending.push_back(Ok(StreamEvent::Progress));
+                pending.push_back(StreamEvent::Progress);
             }
             Some("message_stop") => {
-                pending.push_back(Ok(StreamEvent::Finished(self.finish()?)));
+                pending.push_back(StreamEvent::Finished(self.finish()?));
                 self.completed = true;
             }
-            Some("ping") => pending.push_back(Ok(StreamEvent::Progress)),
             Some("error") => {
                 let message = payload
                     .pointer("/error/message")
                     .and_then(Value::as_str)
                     .unwrap_or("the provider reported a stream error");
-                return Err(malformed(message));
+                return Err(ProviderError::Stream {
+                    message: Text::from(message),
+                });
             }
-            _ => {}
+            // Keep-alives and any other event mean the connection is still
+            // alive, so they reset the consumer's stall timer.
+            _ => pending.push_back(StreamEvent::Progress),
         }
         Ok(())
     }
@@ -308,7 +323,7 @@ impl StreamAccumulator {
     fn start_block(
         &mut self,
         payload: &Value,
-        pending: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+        pending: &mut VecDeque<StreamEvent>,
     ) -> Result<(), ProviderError> {
         let index = event_index(payload)?;
         let block = payload.get("content_block").cloned().unwrap_or(Value::Null);
@@ -320,7 +335,7 @@ impl StreamAccumulator {
                     .unwrap_or_default()
                     .to_owned();
                 if !text.is_empty() {
-                    pending.push_back(Ok(StreamEvent::Delta(Text::from(text.clone()))));
+                    pending.push_back(StreamEvent::Delta(Text::from(text.clone())));
                 }
                 PartialBlock::Text(text)
             }
@@ -343,14 +358,14 @@ impl StreamAccumulator {
             }
             _ => PartialBlock::Raw(block),
         };
-        self.set_block(index, partial);
+        self.set_block(index, partial)?;
         Ok(())
     }
 
     fn apply_delta(
         &mut self,
         payload: &Value,
-        pending: &mut VecDeque<Result<StreamEvent, ProviderError>>,
+        pending: &mut VecDeque<StreamEvent>,
     ) -> Result<(), ProviderError> {
         let index = event_index(payload)?;
         let Some(delta) = payload.get("delta") else {
@@ -363,7 +378,7 @@ impl StreamAccumulator {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 if !text.is_empty() {
-                    pending.push_back(Ok(StreamEvent::Delta(Text::from(text))));
+                    pending.push_back(StreamEvent::Delta(Text::from(text)));
                 }
                 if let Some(PartialBlock::Text(buffer)) = self.block_mut(index) {
                     buffer.push_str(text);
@@ -377,18 +392,24 @@ impl StreamAccumulator {
                 if let Some(PartialBlock::ToolUse { input, .. }) = self.block_mut(index) {
                     input.push_str(fragment);
                 }
-                pending.push_back(Ok(StreamEvent::Progress));
+                pending.push_back(StreamEvent::Progress);
             }
-            _ => pending.push_back(Ok(StreamEvent::Progress)),
+            _ => pending.push_back(StreamEvent::Progress),
         }
         Ok(())
     }
 
-    fn set_block(&mut self, index: usize, block: PartialBlock) {
+    fn set_block(&mut self, index: usize, block: PartialBlock) -> Result<(), ProviderError> {
+        if index >= MAX_CONTENT_BLOCKS {
+            return Err(malformed(format!(
+                "content block index {index} exceeds the supported {MAX_CONTENT_BLOCKS}"
+            )));
+        }
         if self.content.len() <= index {
             self.content.resize_with(index + 1, || None);
         }
         self.content[index] = Some(block);
+        Ok(())
     }
 
     fn block_mut(&mut self, index: usize) -> Option<&mut PartialBlock> {
@@ -432,23 +453,19 @@ impl StreamAccumulator {
     }
 }
 
-type ChunkStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send + 'static>>;
+type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>;
 
 struct StreamState {
     chunks: ChunkStream,
     buffer: Vec<u8>,
-    pending: VecDeque<Result<StreamEvent, ProviderError>>,
+    pending: VecDeque<StreamEvent>,
     accumulator: StreamAccumulator,
     terminated: bool,
 }
 
 /// Streams a response body, decoding server-sent events as they arrive.
 fn sse_stream<'a>(response: Response) -> CompletionStream<'a> {
-    let chunks: ChunkStream = Box::pin(
-        response
-            .bytes_stream()
-            .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
-    );
+    let chunks: ChunkStream = Box::pin(response.bytes_stream());
     let state = StreamState {
         chunks,
         buffer: Vec::new(),
@@ -458,10 +475,15 @@ fn sse_stream<'a>(response: Response) -> CompletionStream<'a> {
     };
     Box::pin(stream::unfold(state, |mut state| async move {
         loop {
-            if let Some(event) = state.pending.pop_front() {
-                return Some((event, state));
+            // Checked first so an error or a short body never leaks events that
+            // were queued before it.
+            if state.terminated {
+                return None;
             }
-            if state.terminated || state.accumulator.completed {
+            if let Some(event) = state.pending.pop_front() {
+                return Some((Ok(event), state));
+            }
+            if state.accumulator.completed {
                 return None;
             }
             match state.chunks.next().await {
@@ -677,7 +699,7 @@ mod tests {
             buffer.extend_from_slice(chunk);
             accumulator.ingest_chunk(&mut buffer, &mut pending)?;
         }
-        pending.into_iter().collect()
+        Ok(pending.into_iter().collect())
     }
 
     fn chunked(sse: &str, size: usize) -> Vec<&[u8]> {
@@ -794,8 +816,11 @@ mod tests {
         assert_eq!(
             events,
             vec![
+                StreamEvent::Progress,
+                StreamEvent::Progress,
                 StreamEvent::Delta(Text::from("Hello")),
                 StreamEvent::Delta(Text::from(" world")),
+                StreamEvent::Progress,
                 StreamEvent::Progress,
                 StreamEvent::Finished(crate::CompletionResponse {
                     content: vec![ContentBlock::Text {
@@ -861,7 +886,7 @@ mod tests {
 
         let error = drive(&mut accumulator, &chunked(sse, 5)).unwrap_err();
         match error {
-            ProviderError::MalformedResponse { message } => {
+            ProviderError::Stream { message } => {
                 assert_eq!(message.as_str(), "overloaded");
             }
             other => panic!("unexpected error: {other:?}"),
@@ -869,7 +894,37 @@ mod tests {
     }
 
     #[test]
-    fn ignores_unknown_events_and_keep_alives() {
+    fn rejects_an_out_of_range_content_block_index() {
+        let sse = "data: {\"type\":\"content_block_start\",\"index\":1024,\"content_block\":{\"type\":\"text\"}}\n\n";
+        let mut accumulator = StreamAccumulator::default();
+
+        let error = drive(&mut accumulator, &chunked(sse, 7)).unwrap_err();
+        match error {
+            ProviderError::MalformedResponse { message } => {
+                assert!(message.as_str().contains("content block index"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ignores_events_after_message_stop() {
+        let sse = concat!(
+            "data: {\"type\":\"message_stop\"}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut accumulator = StreamAccumulator::default();
+
+        let events = drive(&mut accumulator, &chunked(sse, 13)).unwrap();
+        let finished = events
+            .iter()
+            .filter(|event| matches!(event, StreamEvent::Finished(_)))
+            .count();
+        assert_eq!(finished, 1);
+    }
+
+    #[test]
+    fn reports_unknown_events_as_progress() {
         let sse = concat!(
             "data: {\"type\":\"ping\"}\n\n",
             "data: {\"type\":\"future_event\",\"value\":1}\n\n",
@@ -878,8 +933,9 @@ mod tests {
         let mut accumulator = StreamAccumulator::default();
 
         let events = drive(&mut accumulator, &[sse.as_bytes()]).unwrap();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert_eq!(events[0], StreamEvent::Progress);
-        assert!(matches!(events[1], StreamEvent::Finished(_)));
+        assert_eq!(events[1], StreamEvent::Progress);
+        assert!(matches!(events[2], StreamEvent::Finished(_)));
     }
 }

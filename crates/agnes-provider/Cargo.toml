@@ -9,11 +9,12 @@ workspace = true
 
 [features]
 default = []
-anthropic = ["dep:reqwest", "dep:url"]
+anthropic = ["dep:bytes", "dep:reqwest", "dep:url"]
 
 [dependencies]
 agnes-message = { path = "../agnes-message" }
 async-trait = { workspace = true }
+bytes = { workspace = true, optional = true }
 cold-string = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true, optional = true }

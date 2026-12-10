@@ -58,6 +58,7 @@ version = "0.1.0"
 dependencies = [
  "agnes-message",
  "async-trait",
+ "bytes",
  "cold-string",
  "futures-util",
  "reqwest",
