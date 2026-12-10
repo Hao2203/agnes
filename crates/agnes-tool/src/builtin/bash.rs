@@ -265,15 +265,15 @@ fn shell_flag() -> &'static str {
 
 #[cfg(unix)]
 fn kill_group(pid: Option<u32>) {
-    let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) else {
+    let Some(pid) = pid
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    else {
         return;
     };
-    // SAFETY: `process_group(0)` made the child a process-group leader, so a
-    // negative pid addresses that group. `kill` has no memory-safety
-    // preconditions; a stale pid merely returns an error.
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
+    // `process_group(0)` made the child a process-group leader, so its own pid
+    // addresses that group. A stale pid merely makes this a no-op.
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
 }
 
 #[cfg(not(unix))]
