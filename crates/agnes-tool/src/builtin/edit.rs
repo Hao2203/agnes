@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::write::MAX_WRITE_BYTES;
+use super::write::MAX_WRITE_BYTES;
 use crate::{Tool, ToolError, ToolPreview, Workspace};
 
 /// Replaces an exact string in a UTF-8 text file.

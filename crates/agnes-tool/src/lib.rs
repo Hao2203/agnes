@@ -7,31 +7,26 @@
 //! that escapes through `..` or a symlink is rejected. Tools that mutate state
 //! declare `requires_approval`, and the turn engine consults an [`Approver`]
 //! before running them.
+//!
+//! The concrete tools live in the [`builtin`] module and are re-exported here.
 
 mod approver;
-mod bash;
-mod edit;
+pub mod builtin;
 mod error;
-mod glob_tool;
-mod grep;
 mod preview;
-mod read;
 mod registry;
 #[cfg(test)]
 mod test_support;
 mod tool;
 mod workspace;
-mod write;
 
 pub use approver::{AllowAll, Approval, ApprovalRequest, Approver, DenyAll};
-pub use bash::{Bash, DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES, MAX_TIMEOUT};
-pub use edit::Edit;
+pub use builtin::{
+    Bash, DEFAULT_TIMEOUT, Edit, Glob, Grep, MAX_BYTES, MAX_FILE_BYTES, MAX_LINE_BYTES,
+    MAX_MATCHES, MAX_OUTPUT_BYTES, MAX_RESULTS, MAX_TIMEOUT, MAX_WRITE_BYTES, Read, Write,
+};
 pub use error::{RegistryError, ToolError};
-pub use glob_tool::{Glob, MAX_RESULTS};
-pub use grep::{Grep, MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_MATCHES};
 pub use preview::{MAX_PREVIEW_BYTES, ToolPreview};
-pub use read::{MAX_BYTES, Read};
 pub use registry::ToolRegistry;
 pub use tool::Tool;
 pub use workspace::Workspace;
-pub use write::{MAX_WRITE_BYTES, Write};
