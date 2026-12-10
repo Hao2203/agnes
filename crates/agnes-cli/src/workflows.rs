@@ -129,7 +129,12 @@ impl WorkflowRunner {
             }
             Err(error) => {
                 let message = error.to_string();
-                log.finish(RunStatus::Failed, stats, Some(&message))
+                let run_status = if matches!(error, WorkflowError::Cancelled) {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Failed
+                };
+                log.finish(run_status, stats, Some(&message))
                     .map_err(WorkflowRunError::Log)?;
                 Err(WorkflowRunError::Workflow(error))
             }
@@ -247,8 +252,10 @@ impl Tool for WorkflowTool {
                 WorkflowRunError::Unknown(message) => ToolError::InvalidInput {
                     message: Text::from(message),
                 },
-                WorkflowRunError::Workflow(WorkflowError::InvalidArgs { message, .. }) => {
-                    ToolError::InvalidInput { message }
+                WorkflowRunError::Workflow(WorkflowError::InvalidArgs { source }) => {
+                    ToolError::InvalidInput {
+                        message: Text::from(source.to_string()),
+                    }
                 }
                 other => ToolError::CommandFailed {
                     message: Text::from(other.to_string()),

@@ -1,3 +1,4 @@
+use std::error::Error as StdError;
 use std::fmt;
 
 use agnes_agent::{AgentError, BuildError, PromptError, Text, TurnError};
@@ -22,11 +23,16 @@ impl fmt::Display for NameProblem {
     }
 }
 
+impl StdError for NameProblem {}
+
 /// Failures that abort a whole workflow operation.
 ///
 /// Authors return this type from [`Workflow::run`](crate::Workflow::run). Use
 /// [`WorkflowError::failed`] for a workflow-specific failure that has no more
-/// specific variant.
+/// specific variant, and [`WorkflowError::failed_with`] to keep the underlying
+/// cause in the error chain. Propagating an [`AgentCallError`] with `?` also
+/// works: it converts into [`WorkflowError::Agent`] (or
+/// [`WorkflowError::Cancelled`] when the run was cancelled).
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum WorkflowError {
@@ -63,6 +69,7 @@ pub enum WorkflowError {
         /// The offending name.
         name: String,
         /// Why the name was rejected.
+        #[source]
         reason: NameProblem,
     },
     /// Two workflows declared the same name.
@@ -73,20 +80,16 @@ pub enum WorkflowError {
     },
     /// The argument object could not be decoded into the workflow's argument
     /// type.
-    #[error("invalid workflow arguments: {message}")]
+    #[error("invalid workflow arguments: {source}")]
     InvalidArgs {
-        /// The decoding failure.
-        message: Text,
         /// The underlying serde error, kept as the error source.
         #[source]
         source: serde_json::Error,
     },
     /// A workflow's output could not be serialized to JSON.
-    #[error("could not serialize the workflow output: {message}")]
+    #[error("could not serialize the workflow output: {source}")]
     Serialization {
         /// The serialization failure.
-        message: Text,
-        /// The underlying serde error, kept as the error source.
         #[source]
         source: serde_json::Error,
     },
@@ -95,18 +98,51 @@ pub enum WorkflowError {
     Failed {
         /// The author-supplied failure.
         message: Text,
+        /// The underlying cause, when one is available.
+        #[source]
+        source: Option<Box<dyn StdError + Send + Sync + 'static>>,
     },
+    /// The run was cancelled before it finished.
+    #[error("workflow run was cancelled")]
+    Cancelled,
+    /// An agent call failed while the workflow awaited its result.
+    #[error("{0}")]
+    Agent(#[source] Box<AgentCallError>),
     /// A prompt could not be built, typically via `?` in a workflow body.
-    #[error(transparent)]
+    #[error("{0}")]
     Prompt(#[from] PromptError),
 }
 
 impl WorkflowError {
-    /// Builds a workflow-specific failure.
+    /// Builds a workflow-specific failure with no underlying cause.
     #[must_use]
     pub fn failed(message: impl Into<Text>) -> Self {
         Self::Failed {
             message: message.into(),
+            source: None,
+        }
+    }
+
+    /// Builds a workflow-specific failure that keeps `source` in the error
+    /// chain.
+    #[must_use]
+    pub fn failed_with(
+        message: impl Into<Text>,
+        source: impl StdError + Send + Sync + 'static,
+    ) -> Self {
+        Self::Failed {
+            message: message.into(),
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+impl From<AgentCallError> for WorkflowError {
+    fn from(error: AgentCallError) -> Self {
+        match error {
+            AgentCallError::Cancelled => Self::Cancelled,
+            AgentCallError::Workflow(error) => error,
+            other => Self::Agent(Box::new(other)),
         }
     }
 }
@@ -122,19 +158,19 @@ pub enum AgentCallError {
     #[error("workflow run was cancelled")]
     Cancelled,
     /// The provider or the tool loop failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Turn(#[from] TurnError),
     /// Structured output could not be produced.
-    #[error(transparent)]
+    #[error("{0}")]
     Agent(#[from] AgentError),
     /// A per-call system prompt override was invalid.
-    #[error(transparent)]
+    #[error("{0}")]
     Config(#[from] BuildError),
     /// A prompt could not be built, typically via `?` in a workflow body.
-    #[error(transparent)]
+    #[error("{0}")]
     Prompt(#[from] PromptError),
     /// The call was rejected by a workflow limit.
-    #[error(transparent)]
+    #[error("{0}")]
     Workflow(#[from] WorkflowError),
     /// Every attempt of a retried call failed.
     #[error("agent call failed after {attempts} attempts: {source}")]
@@ -157,22 +193,35 @@ pub enum AgentCallError {
 mod tests {
     use std::error::Error as _;
 
-    use agnes_agent::{PromptError, Text};
+    use agnes_agent::{BuildError, PromptError, Text};
 
     use super::{AgentCallError, NameProblem, WorkflowError};
 
     #[test]
-    fn failure_messages_are_stable() {
+    fn workflow_error_messages_are_stable() {
+        assert_eq!(
+            WorkflowError::AgentBudgetExceeded {
+                limit: 2,
+                requested: 3,
+            }
+            .to_string(),
+            "workflow allows at most 2 agent calls, but attempt 3 exceeds it"
+        );
         assert_eq!(
             WorkflowError::TooManyItems { limit: 2, count: 3 }.to_string(),
             "pipeline received at least 3 items, above the limit of 2"
         );
         assert_eq!(
-            WorkflowError::DuplicateWorkflow {
-                name: "x".to_owned(),
+            WorkflowError::InvalidConcurrency.to_string(),
+            "pipeline concurrency must be at least 1"
+        );
+        assert_eq!(
+            WorkflowError::TokenBudgetExceeded {
+                limit: 100,
+                used: 40,
             }
             .to_string(),
-            "duplicate workflow name `x`"
+            "workflow token budget of 100 is exhausted (40 used)"
         );
         assert_eq!(
             WorkflowError::InvalidWorkflowName {
@@ -181,6 +230,64 @@ mod tests {
             }
             .to_string(),
             "invalid workflow name \"a b\": the name contains whitespace"
+        );
+        assert_eq!(
+            WorkflowError::DuplicateWorkflow {
+                name: "x".to_owned(),
+            }
+            .to_string(),
+            "duplicate workflow name `x`"
+        );
+        assert_eq!(WorkflowError::failed("boom").to_string(), "boom");
+        assert_eq!(
+            WorkflowError::Cancelled.to_string(),
+            "workflow run was cancelled"
+        );
+        assert_eq!(
+            WorkflowError::Prompt(PromptError::Empty).to_string(),
+            "prompt is empty"
+        );
+        assert_eq!(
+            WorkflowError::Agent(Box::new(AgentCallError::Timeout { after_ms: 5 })).to_string(),
+            "agent call exceeded the timeout of 5 ms"
+        );
+
+        let source = serde_json::from_str::<u32>("nope").unwrap_err();
+        let rendered = source.to_string();
+        assert_eq!(
+            WorkflowError::InvalidArgs { source }.to_string(),
+            format!("invalid workflow arguments: {rendered}")
+        );
+
+        let source = serde_json::from_str::<u32>("nope").unwrap_err();
+        let rendered = source.to_string();
+        assert_eq!(
+            WorkflowError::Serialization { source }.to_string(),
+            format!("could not serialize the workflow output: {rendered}")
+        );
+    }
+
+    #[test]
+    fn agent_call_error_messages_are_stable() {
+        assert_eq!(
+            AgentCallError::Cancelled.to_string(),
+            "workflow run was cancelled"
+        );
+        assert_eq!(
+            AgentCallError::Timeout { after_ms: 120_000 }.to_string(),
+            "agent call exceeded the timeout of 120000 ms"
+        );
+        assert_eq!(
+            AgentCallError::Config(BuildError::InvalidMaxOutput).to_string(),
+            "max_output must be greater than zero"
+        );
+        assert_eq!(
+            AgentCallError::RetriesExhausted {
+                attempts: 3,
+                source: Box::new(AgentCallError::Prompt(PromptError::Empty)),
+            }
+            .to_string(),
+            "agent call failed after 3 attempts: prompt is empty"
         );
     }
 
@@ -194,20 +301,68 @@ mod tests {
     }
 
     #[test]
+    fn failed_with_keeps_its_source() {
+        let error = WorkflowError::failed_with("summary failed", PromptError::Empty);
+        assert_eq!(error.to_string(), "summary failed");
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some("prompt is empty")
+        );
+    }
+
+    #[test]
+    fn wrapped_variants_expose_their_source() {
+        assert!(WorkflowError::Prompt(PromptError::Empty).source().is_some());
+        assert!(
+            AgentCallError::Prompt(PromptError::Empty)
+                .source()
+                .is_some()
+        );
+        assert!(
+            AgentCallError::Config(BuildError::InvalidMaxOutput)
+                .source()
+                .is_some()
+        );
+        assert!(
+            WorkflowError::InvalidWorkflowName {
+                name: String::new(),
+                reason: NameProblem::Empty,
+            }
+            .source()
+            .is_some()
+        );
+    }
+
+    #[test]
     fn serde_failures_keep_their_source() {
         let source = serde_json::from_str::<u32>("nope").unwrap_err();
-        let error = WorkflowError::InvalidArgs {
-            message: Text::from("bad"),
-            source,
-        };
+        let error = WorkflowError::InvalidArgs { source };
         assert!(error.source().is_some());
 
         let source = serde_json::from_str::<u32>("nope").unwrap_err();
-        let error = WorkflowError::Serialization {
-            message: Text::from("bad"),
-            source,
-        };
+        let error = WorkflowError::Serialization { source };
         assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn agent_errors_convert_to_workflow_errors() {
+        let error: WorkflowError = AgentCallError::Cancelled.into();
+        assert!(matches!(error, WorkflowError::Cancelled));
+
+        let error: WorkflowError = AgentCallError::Timeout { after_ms: 1 }.into();
+        assert!(matches!(error, WorkflowError::Agent(_)));
+        assert!(error.source().is_some());
+
+        // A nested workflow rejection is unwrapped rather than boxed twice.
+        let error: WorkflowError =
+            AgentCallError::Workflow(WorkflowError::InvalidConcurrency).into();
+        assert!(matches!(error, WorkflowError::InvalidConcurrency));
+    }
+
+    #[test]
+    fn name_problem_is_an_error_value() {
+        let error: &dyn std::error::Error = &NameProblem::Empty;
+        assert_eq!(error.to_string(), "the name is empty");
     }
 
     #[test]
@@ -221,5 +376,11 @@ mod tests {
             "agent call failed after 3 attempts: prompt is empty"
         );
         assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn failed_display_still_formats_text() {
+        let error = WorkflowError::failed(Text::from("boom"));
+        assert_eq!(error.to_string(), "boom");
     }
 }

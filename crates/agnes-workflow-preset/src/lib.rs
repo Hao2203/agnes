@@ -99,9 +99,10 @@ impl Workflow for ReviewFiles {
             match result {
                 Ok(review) => reviews.push(FileReview { file, review }),
                 Err(error) => {
-                    return Err(WorkflowError::failed(format!(
-                        "review of `{file}` failed: {error}"
-                    )));
+                    return Err(WorkflowError::failed_with(
+                        format!("review of `{file}` failed"),
+                        error,
+                    ));
                 }
             }
         }
@@ -121,7 +122,7 @@ impl Workflow for ReviewFiles {
                 AgentOpts::new().with_label("summary"),
             )
             .await
-            .map_err(|error| WorkflowError::failed(format!("summary failed: {error}")))?;
+            .map_err(|error| WorkflowError::failed_with("summary failed", error))?;
 
         Ok(ReviewFilesOutput { reviews, summary })
     }

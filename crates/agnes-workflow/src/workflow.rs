@@ -43,8 +43,7 @@
 //!                 agnes_workflow::Prompt::try_from(format!("Summarize {}", args.subject))?,
 //!                 agnes_workflow::AgentOpts::new(),
 //!             )
-//!             .await
-//!             .map_err(|error| WorkflowError::failed(error.to_string()))?;
+//!             .await?;
 //!         Ok(Output { summary })
 //!     }
 //! }
@@ -143,15 +142,9 @@ impl<W: Workflow> ErasedWorkflow for W {
 
     async fn run_erased(&self, ctx: WorkflowContext, args: Value) -> Result<Value, WorkflowError> {
         let args: W::Args =
-            serde_json::from_value(args).map_err(|source| WorkflowError::InvalidArgs {
-                message: agnes_agent::Text::from(source.to_string()),
-                source,
-            })?;
+            serde_json::from_value(args).map_err(|source| WorkflowError::InvalidArgs { source })?;
         let output = W::run(self, ctx, args).await?;
-        serde_json::to_value(output).map_err(|source| WorkflowError::Serialization {
-            message: agnes_agent::Text::from(source.to_string()),
-            source,
-        })
+        serde_json::to_value(output).map_err(|source| WorkflowError::Serialization { source })
     }
 }
 
