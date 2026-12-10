@@ -18,6 +18,10 @@ agnes-provider = { path = "../agnes-provider", features = ["anthropic"] }
 agnes-skill = { path = "../agnes-skill" }
 agnes-tool = { path = "../agnes-tool" }
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "rt-multi-thread", "sync"] }
+toml = { workspace = true }

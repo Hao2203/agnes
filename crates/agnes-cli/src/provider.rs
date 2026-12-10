@@ -44,9 +44,10 @@ enum AnthropicRequest {
 }
 
 impl ProviderConfig {
-    /// Reads configuration from the process environment.
+    /// Reads provider configuration through `lookup`, which the CLI layers as
+    /// flags, environment, then project file.
     ///
-    /// Recognised variables:
+    /// Recognised keys:
     ///
     /// - `AGNES_PROVIDER`: `mock` or `anthropic` (optional)
     /// - `ANTHROPIC_API_KEY`: sent as `x-api-key` (optional)
@@ -63,11 +64,9 @@ impl ProviderConfig {
     /// Returns [`ProviderConfigError`] for an unknown `AGNES_PROVIDER` value,
     /// explicitly requested Anthropic without credentials, or an invalid
     /// model id, key, or header line.
-    pub(crate) fn from_env() -> Result<Self, ProviderConfigError> {
-        Self::from_lookup(|key| std::env::var(key).ok())
-    }
-
-    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ProviderConfigError> {
+    pub(crate) fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ProviderConfigError> {
         let requested = lookup("AGNES_PROVIDER").as_deref().and_then(non_empty);
         if let Some(value) = requested.as_deref() {
             match value {

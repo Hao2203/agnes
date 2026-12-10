@@ -66,6 +66,18 @@ impl<P: Provider> AgentBuilder<P> {
         self
     }
 
+    /// Adds tools that are already shared.
+    ///
+    /// This is the entry point for a heterogeneous tool list.
+    #[must_use]
+    pub fn with_shared_tools<I>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = Arc<dyn Tool>>,
+    {
+        self.spec = self.spec.with_shared_tools(tools);
+        self
+    }
+
     /// Seeds the conversation with existing messages.
     #[must_use]
     pub fn with_history(mut self, history: History) -> Self {
@@ -77,6 +89,13 @@ impl<P: Provider> AgentBuilder<P> {
     #[must_use]
     pub fn max_output(mut self, max_output: u32) -> Self {
         self.spec = self.spec.max_output(max_output);
+        self
+    }
+
+    /// Sets the round-trip cap for one turn.
+    #[must_use]
+    pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
+        self.spec = self.spec.with_max_iterations(max_iterations);
         self
     }
 
@@ -323,8 +342,8 @@ pub use agnes_tool::{
     RegistryError, Tool, ToolError, ToolPreview, ToolRegistry, Workspace, Write,
 };
 pub use agnes_turn::{
-    AgentEvent, StructuredOutputError, ToolCall, ToolCallRecord, TurnEngine, TurnError,
-    TurnObserver, TurnResult,
+    AgentEvent, DEFAULT_MAX_ITERATIONS, StructuredOutputError, ToolCall, ToolCallRecord,
+    TurnEngine, TurnError, TurnObserver, TurnResult,
 };
 pub use spec::{AgentRun, AgentSpec, AgentSpecBuilder, StructuredAgentRun};
 

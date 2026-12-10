@@ -12,6 +12,7 @@ use agnes_provider::{
     CompletionRequest, CompletionResponse, Provider, ProviderError, StopReason, StreamEvent, Usage,
 };
 use agnes_tool::{Approval, ApprovalRequest, Approver, ToolRegistry};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
@@ -35,7 +36,7 @@ pub struct ToolCall {
 }
 
 /// The recorded outcome of one tool invocation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolCallRecord {
     /// Name of the invoked tool.
     pub name: ToolName,
@@ -48,7 +49,7 @@ pub struct ToolCallRecord {
 }
 
 /// The outcome of one full turn.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TurnResult {
     /// Text produced by the final model response.
     pub final_text: Text,
