@@ -65,11 +65,11 @@ struct Cli {
     #[arg(long)]
     system: Option<String>,
 
-    /// Per-response output token budget.
+    /// Per-response output token budget [default: 32000].
     #[arg(long)]
     max_output: Option<u32>,
 
-    /// Model round trips allowed per turn.
+    /// Model round trips allowed per turn [default: no limit].
     #[arg(long)]
     max_iterations: Option<usize>,
 
@@ -276,8 +276,10 @@ fn build_spec(
         .with_skills(skills)
         .with_observer(observer)
         .with_approver(approver)
-        .max_output(settings.max_output)
-        .with_max_iterations(settings.max_iterations);
+        .max_output(settings.max_output);
+    if let Some(max_iterations) = settings.max_iterations {
+        builder = builder.with_max_iterations(max_iterations);
+    }
     if let Some(system) = &settings.system {
         builder = builder.with_system_prompt(
             Prompt::try_from(system.as_str()).context("the system prompt is too long")?,

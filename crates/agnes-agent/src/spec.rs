@@ -56,7 +56,7 @@ pub struct AgentSpec {
     tools: ToolRegistry,
     skills: SkillSet,
     max_output: NonZeroU32,
-    max_iterations: usize,
+    max_iterations: Option<usize>,
     stall_timeout: Option<Duration>,
     observer: Option<Arc<dyn TurnObserver>>,
     approver: Option<Arc<dyn Approver>>,
@@ -109,9 +109,9 @@ impl AgentSpec {
         self.max_output.get()
     }
 
-    /// The round-trip cap for one turn.
+    /// The round-trip cap for one turn, or `None` when uncapped.
     #[must_use]
-    pub fn max_iterations(&self) -> usize {
+    pub fn max_iterations(&self) -> Option<usize> {
         self.max_iterations
     }
 
@@ -198,13 +198,26 @@ impl AgentSpec {
     #[must_use = "the derived spec is the result"]
     pub fn with_max_iterations(&self, max_iterations: usize) -> Self {
         Self {
-            max_iterations,
+            max_iterations: Some(max_iterations),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a copy with no round-trip cap.
+    #[must_use = "the derived spec is the result"]
+    pub fn without_max_iterations(&self) -> Self {
+        Self {
+            max_iterations: None,
             ..self.clone()
         }
     }
 
     fn engine(&self) -> TurnEngine {
-        let engine = TurnEngine::new(self.max_output).with_max_iterations(self.max_iterations);
+        let engine = TurnEngine::new(self.max_output);
+        let engine = match self.max_iterations {
+            Some(max_iterations) => engine.with_max_iterations(max_iterations),
+            None => engine,
+        };
         let engine = match self.stall_timeout {
             Some(timeout) => engine.with_stall_timeout(timeout),
             None => engine,
@@ -509,7 +522,7 @@ impl AgentSpecBuilder {
             tools,
             skills: self.skills,
             max_output: max_tokens,
-            max_iterations: self.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
+            max_iterations: self.max_iterations.or(DEFAULT_MAX_ITERATIONS),
             stall_timeout: self.stall_timeout,
             observer: self.observer,
             approver: self.approver,

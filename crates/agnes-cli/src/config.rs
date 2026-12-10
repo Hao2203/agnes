@@ -5,13 +5,15 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use agnes_agent::DEFAULT_MAX_ITERATIONS;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::Deserialize;
 
 /// Agent output written when `--max-output` is not set.
-pub(crate) const DEFAULT_MAX_OUTPUT: u32 = 2_048;
+///
+/// Claude Code falls back to 32000 output tokens for model ids it does not
+/// recognise; this CLI has no per-model table, so it uses that fallback.
+pub(crate) const DEFAULT_MAX_OUTPUT: u32 = 32_000;
 
 /// Context-window estimate used for warning thresholds.
 pub(crate) const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
@@ -113,7 +115,7 @@ pub(crate) struct Settings {
     pub(crate) provider: Option<String>,
     pub(crate) system: Option<String>,
     pub(crate) max_output: u32,
-    pub(crate) max_iterations: usize,
+    pub(crate) max_iterations: Option<usize>,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) output_format: OutputFormat,
     pub(crate) skills: Vec<PathBuf>,
@@ -143,8 +145,7 @@ impl Settings {
         let max_iterations = overrides
             .max_iterations
             .or(env_parsed(lookup, "AGNES_MAX_ITERATIONS")?)
-            .or(file.max_iterations)
-            .unwrap_or(DEFAULT_MAX_ITERATIONS);
+            .or(file.max_iterations);
         let permission_mode = match overrides.permission_mode {
             Some(mode) => mode,
             None => match env_string(lookup, "AGNES_PERMISSION_MODE") {
@@ -405,7 +406,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings.provider.as_deref(), Some("anthropic"));
-        assert_eq!(settings.max_iterations, 7);
+        assert_eq!(settings.max_iterations, Some(7));
     }
 
     #[test]
@@ -414,6 +415,8 @@ mod tests {
         assert_eq!(settings.permission_mode, PermissionMode::WorkspaceWrite);
         assert_eq!(settings.output_format, OutputFormat::Text);
         assert_eq!(settings.max_output, super::DEFAULT_MAX_OUTPUT);
+        assert_eq!(settings.max_output, 32_000);
+        assert_eq!(settings.max_iterations, None);
         assert_eq!(settings.context_window, super::DEFAULT_CONTEXT_WINDOW);
     }
 

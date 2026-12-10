@@ -23,7 +23,11 @@ mod observer;
 pub use observer::{AgentEvent, TurnObserver};
 
 /// Default cap on model round trips inside one turn.
-pub const DEFAULT_MAX_ITERATIONS: usize = 16;
+///
+/// Claude Code's `--max-turns` has no limit by default, so neither does the
+/// engine; hosts that need a guard set one with
+/// [`TurnEngine::with_max_iterations`].
+pub const DEFAULT_MAX_ITERATIONS: Option<usize> = None;
 
 /// System prompts at least this long are offered to providers for caching.
 const CACHE_SYSTEM_AFTER_BYTES: usize = 2_000;
@@ -98,7 +102,7 @@ impl TurnResult {
 #[derive(Clone)]
 pub struct TurnEngine {
     max_tokens: NonZeroU32,
-    max_iterations: usize,
+    max_iterations: Option<usize>,
     stall_timeout: Option<Duration>,
     model: Option<ModelId>,
     observer: Option<Arc<dyn TurnObserver>>,
@@ -145,7 +149,14 @@ impl TurnEngine {
     /// Overrides the round-trip cap.
     #[must_use]
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
-        self.max_iterations = max_iterations;
+        self.max_iterations = Some(max_iterations);
+        self
+    }
+
+    /// Removes the round-trip cap.
+    #[must_use]
+    pub fn without_max_iterations(mut self) -> Self {
+        self.max_iterations = None;
         self
     }
 
@@ -198,9 +209,10 @@ impl TurnEngine {
         self.max_tokens.get()
     }
 
-    /// The round-trip cap.
+    /// The round-trip cap, or `None` when the turn may run until the model
+    /// answers.
     #[must_use]
-    pub fn max_iterations(&self) -> usize {
+    pub fn max_iterations(&self) -> Option<usize> {
         self.max_iterations
     }
 
@@ -213,8 +225,8 @@ impl TurnEngine {
     /// Runs one turn, appending every message to `history`.
     ///
     /// The loop stops when the model answers without requesting tools, when
-    /// the provider fails, or after [`TurnEngine::with_max_iterations`] round
-    /// trips.
+    /// the provider fails, or after the cap set by
+    /// [`TurnEngine::with_max_iterations`]. There is no cap by default.
     ///
     /// # Errors
     ///
@@ -293,7 +305,14 @@ impl TurnEngine {
 
         let mut records = Vec::new();
         let mut usage = Usage::default();
-        for _ in 0..self.max_iterations {
+        let mut round = 0_usize;
+        loop {
+            if let Some(limit) = self.max_iterations {
+                if round >= limit {
+                    return Err(TurnError::TooManyIterations { limit, usage });
+                }
+            }
+            round += 1;
             let response = {
                 let system_block = system.map(|prompt| {
                     let text = prompt.as_str();
@@ -368,11 +387,6 @@ impl TurnEngine {
                 content: result_blocks,
             });
         }
-
-        Err(TurnError::TooManyIterations {
-            limit: self.max_iterations,
-            usage,
-        })
     }
 
     /// Runs the tool calls of one model response, emitting their events.
@@ -1180,6 +1194,26 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::Result { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn the_default_engine_has_no_round_trip_cap() {
+        let mut responses: Vec<CompletionResponse> = (0..17)
+            .map(|i| tool_use_response(&format!("call_{i}"), "Echo", json!({"value": "hi"})))
+            .collect();
+        responses.push(text_response("done"));
+        let provider = MockProvider::with_responses(responses);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut history = History::new();
+        let engine = TurnEngine::new(NonZeroU32::new(100).unwrap());
+        let prompt = Prompt::try_from("keep going").unwrap();
+
+        let result = engine
+            .run(&provider, &tools, &mut history, None, &prompt)
+            .await
+            .expect("the default engine never gives up on tool round trips");
+        assert_eq!(result.final_text.as_str(), "done");
+        assert_eq!(result.tool_calls.len(), 17);
     }
 
     #[tokio::test]
