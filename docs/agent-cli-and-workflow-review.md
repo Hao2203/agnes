@@ -1,7 +1,8 @@
 # Agnes：Agent CLI 与工作流设计评审（决策版）
 
-> 状态：v1 范围已冻结
-> 日期：2026-12-10
+> 状态：v1 范围已冻结；S1 + S2 + S3-light 已实施（2026-12-11 核对）
+> 架构准则：见根目录 `DESIGN.md`；本文件是决策日志，保留 Q1–Q32 与当时的取舍。
+> 日期：2026-12-10（§1 为设计时快照，不代表 HEAD）
 > 决策来源：本轮设计评审与逐项确认（Q1–Q32）
 > 范围：`agnes-*` 全部 crate，以及 HEAD 中的 `docs/workflow-design.md`
 > 目标：用本项目实现 agent CLI，v1 支持「手动编写工作流」；「agent 编写自动化工作流」放 v2
@@ -31,6 +32,8 @@ agent 在会话内编写并执行工作流、会话持久化/resume、RunStore/r
 
 ## 1. 现状快照
 
+> 以下是 2026-12-10 设计时的快照，不代表 HEAD。HEAD 已实现 S1–S3-light：工具为 6 个，已有流式 `AgentEvent`/`TurnObserver`、请求级模型、能力声明与 prompt caching。当前内核尚未实现 `docs/backend-agent-kernel.md` 的 J1/K1。以代码与 `CLAUDE.md` 为准。
+
 ### 1.1 已具备
 
 | 能力 | 位置 | 说明 |
@@ -42,7 +45,7 @@ agent 在会话内编写并执行工作流、会话持久化/resume、RunStore/r
 | 工作流运行时 | `crates/agnes-workflow/src/context.rs` | `agent` / `agent_as` / 有序 `pipeline`、并发信号量、取消、重试、事件、统计 |
 | 限额 | `crates/agnes-workflow/src/limits.rs` | agent 数、pipeline 项数、token、超时、停滞 |
 | Skills | `crates/agnes-skill`、`agnes-agent/src/skill_tool.rs` | SKILL.md 发现、目录注入、`Skill` 工具 |
-| 工具 | `crates/agnes-tool` | 只有 `Read`；registry 构造期校验 |
+| 工具 | `crates/agnes-tool` | 设计时只有 `Read`；HEAD 为 6 个，registry 构造期校验 |
 
 ### 1.2 尚未具备
 
@@ -51,7 +54,7 @@ agent 在会话内编写并执行工作流、会话持久化/resume、RunStore/r
 - turn 层的流式回调与工具生命周期事件。
 - prompt caching、请求级模型、能力声明、上下文估算。
 
-> 注：HEAD 中设计文档的「现状」表落后于代码（`TurnResult.usage`、`Arc<P>` 的 `Provider`、`AgentSpec::run_once` 均已完成）。本文以代码为准。
+> HEAD 已完成前两项与 turn 层事件、请求级模型、能力声明、prompt caching；上下文估算仍未实现。
 
 ---
 
@@ -167,6 +170,10 @@ S1 是 S2 与 S3-light 的共同前置；S3-light 的 trait/registry 部分可�
 
 ### 5.1 TurnObserver 与 AgentEvent
 
+> 勘误（2026-12-11）：实施时没有采用下面的拆分回调，而是统一的
+> `TurnObserver::on_event(&AgentEvent)`（见 `crates/agnes-turn/src/observer.rs`）。
+> `AgentEvent` 的实际变体以该文件为准。本节保留为评审时的草案。
+
 ```rust
 pub trait TurnObserver: Send + Sync {
     fn on_delta(&self, text: &str) {}
@@ -219,6 +226,8 @@ pub struct ApprovalRequest<'a> {
 静态策略（路径 jail、只读、Bash 命令策略）先于 `Approver` 执行；`AllowForSession` 按「工具 + 规范化命令前缀 / 路径 glob」缓存。分类器、决策模型以后实现同一 trait。
 
 ### 5.3 Tool
+
+> K1 目标签名以 `docs/backend-agent-kernel.md` §8.2 为准（`call/preview` 带 `&RequestContext`，`name/description -> &str`）。本节是 v1 评审草案。
 
 ```rust
 #[async_trait]
@@ -446,6 +455,8 @@ pub trait SubagentRunner: Send + Sync {
 ---
 
 ## 附录：关键文件索引
+
+> 行号会随代码演进漂移；以符号名和文件为准。
 
 | 主题 | 文件 |
 | --- | --- |

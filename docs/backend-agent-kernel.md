@@ -1,7 +1,8 @@
 # Agnes：后端 Agent 内核与事件溯源契约
 
-> 状态：定稿，待实施（J1a → J1b → K1）
-> 日期：2026-12-11
+> 状态：契约修订版，待实施（J1a → J1b → K1）
+> 架构准则：见根目录 `DESIGN.md`；实施计划见 `docs/plans/`。本文件是内核契约与决策日志。
+> 日期：2026-12-11（同日审阅后修订：恢复/对账入口、预算触发输入、下游事件类型、审计元数据、K1 配置出口；随后按根目录 `DESIGN.md` 收敛摘要能力边界）
 > 前置文档：`docs/agent-cli-and-workflow-review.md`（v1 CLI/工作流决策，已冻结）
 > 需求：后端服务嵌入 agent 工具库，对外提供**数据分析**与**客服**能力；工具需能调用后端 API、访问数据库
 > 范围：`agnes-*` 内核 crate；`agnes-cli` 只做签名与生命周期适配，不新增服务端入口
@@ -24,12 +25,12 @@
 | 读模型 | `History` | 物化后的上下文来源，只保留能派生上下文的条目 | 内存；可快照、可恢复 |
 | 策略 | `HistoryPolicy` | 无状态；流式读日志，输出新的 `History` 投影 | `Arc` 共享，可替换 |
 
-核心事件 = 消息 + turn 标记；下游事件 = `Downstream { kind, payload }`。核心不解释压缩、不关心是否发生压缩，只校验**当前 turn 如何影响上下文**。
+核心事件 = 消息 + turn 标记；下游事件 = `DownstreamEvent { kind, payload }`。核心不解释压缩、不关心是否发生压缩，只校验**当前 turn 如何影响上下文**。
 
 ### 三条主线
 
-1. **事实层可持久化**：`EventLog` 一次写一条、`flush` 作为持久化边界、Stream 读取。默认 `InMemoryEventLog`，宿主可实现 SQL/Redis/file。
-2. **上下文可派生、可裁剪**：`History` 只是物化读模型；`HistoryPolicy` 决定保留、摘要、替代哪些事件，压缩状态以 `Downstream` 事件写回日志。
+1. **事实层可持久化**：`EventLog` 一次写一条、`flush` 作为持久化边界、Stream 读取。默认 `InMemoryEventLog`，宿主可实现 SQL/Redis/file。服务端每请求用 `TurnSession::resume` 从日志恢复（§10.1）。
+2. **上下文可派生、可裁剪**：`History` 只是物化读模型；`HistoryPolicy` 决定保留、摘要、替代哪些事件，压缩状态以 `Downstream` 事件写回日志。恢复以日志为准，尾追加不得跨过缺口（§4.3）。
 3. **运行时受控**：`RequestContext`（trace/deadline/cancellation/extensions）贯穿 Tool、Approver、Observer；turn 超时/取消、工具超时、工具结果上限、token 预算、错误分类与共享 HTTP 客户端。
 
 ### 不做
@@ -40,7 +41,7 @@ HTTP 服务框架、鉴权、限流、计费、租户模型、RAG/向量库、SQ
 
 | 阶段 | 目标 | 是否破坏 API |
 | --- | --- | --- |
-| **J1a** | `EventLog` + 核心事件 + 物化 `History` + 默认 raw 策略 + `TurnAborted` 回滚 + Agent/引擎集成 | 是（0.2） |
+| **J1a** | `EventLog` + 核心事件 + 物化 `History` + `TurnSession::resume` + 默认 raw 策略 + `TurnAborted` 回滚 + Agent/引擎集成 | 是（0.2） |
 | **J1b** | `Downstream` 事件 + 投影校验 + 预算触发 + 假压缩策略端到端 | 增量 |
 | **K1** | `RequestContext`、Tool/Approver/Observer 签名、超时/取消、结果上限、预算、错误分类、共享 client、工作流/CLI 取消 | 是（0.2） |
 | **K2** | 反应式 `ContextOverflow` 压缩、`RetryingProvider`、prompt 缓存、tracing、工具筛选 | 增量 |
@@ -151,11 +152,24 @@ impl Seq {
     pub const ZERO: Self = Self(0);
     /// 第一条事件的序号。
     pub const START: Self = Self(1);
+    /// 原始序号值。
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for Seq {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredEvent {
     pub seq: Seq,
+    /// store 接收事件时的时间戳（Unix 毫秒）。宿主实现负责填写；
+    /// 默认内存实现取 `SystemTime::now()`。用于审计与保留策略。
+    pub recorded_at_millis: i64,
     pub event: Event,
 }
 
@@ -173,15 +187,29 @@ pub enum Event {
     /// turn 正常结束。
     TurnFinished { turn_start: Seq },
     /// turn 失败或被取消；物化时跳过 turn_start..本事件。
-    TurnAborted { turn_start: Seq },
+    ///
+    /// `reason` 是尽力而为的失败摘要，可能包含 provider 错误文本；
+    /// 宿主写入前可脱敏，也可以留空。
+    TurnAborted {
+        turn_start: Seq,
+        reason: Option<Text>,
+    },
     /// 下游事件：内核不解释 kind/payload。
-    Downstream { kind: Text, payload: Value },
+    Downstream(DownstreamEvent),
+}
+
+/// 下游事件的信封。`kind` 由写入方命名（建议带版本）；
+/// 内核只负责持久化与回放，不解释 `payload`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownstreamEvent {
+    pub kind: Text,
+    pub payload: Value,
 }
 ```
 
 - 核心事件只表达“发生了什么消息/哪个 turn 开始或结束”，不表达“为什么压缩”“压缩成什么”。
-- `Downstream` 的 `kind` 由策略命名（建议带版本，如 `compact.summary@v1`），`payload` 由策略定义。内核只负责持久化与回放。
-- 核心事件 serde 在核内；下游 payload 的版本/信封由宿主负责。**不要**把内核事件格式当成跨服务协议。
+- `Downstream` 的 `kind` 由策略或引擎命名（建议带版本，如 `compact.summary@v1`、`kernel.usage@v1`），`payload` 由写入方定义。内核只负责持久化与回放；未知 `kind` 必须被忽略。
+- 核心事件 serde 在核内；下游 payload 的版本/信封由写入方（策略或引擎）负责。**不要**把内核事件格式当成跨服务协议；但它是持久化格式，见 §3.7。
 
 ### 3.2 trait
 
@@ -211,6 +239,8 @@ pub trait EventLog: Send + Sync {
 
 - **一次一个事件**：`append` 只接受一个 `Event`，返回分配的 `Seq`。没有批量接口。
 - **可见性**：`append` 返回后，同一 store 实例的读者立即可见；`flush` 不改变可见性，只保证持久化。
+- **时间戳**：store 在 `append` 时分配 `recorded_at_millis`；同一 store 内单调不减即可，不要求与 `Seq` 同源。
+- **持久化强度由实现决定**：`append` 可以同步落盘（更安全、更慢），也可以只写内存并由 `flush` 落盘。宿主若需要 turn 中途崩溃不丢事件，应让 `append` 自身持久化；即便如此，未完成的 turn 在恢复时仍按 aborted 处理（§6.4）。
 - **持久化边界**：引擎只在 turn 成功/失败边界调用 `flush`。崩溃可能丢失未 flush 的事件；该 turn 按未完成处理。
 - **单写者**：一个 `EventLog` 实例对应一个会话；同一时刻只有一个引擎在写。宿主负责串行化同一会话的并发请求；store 可以用内部锁或 CAS 实现，但内核不提供会话锁。
 - **`&self` + 内部可变性**：引擎写、策略读共享同一个 `Arc<dyn EventLog>`。默认 `InMemoryEventLog` 用 `std::sync::Mutex<Vec<StoredEvent>>`，`agnes-history` 不引入 tokio。
@@ -259,7 +289,9 @@ K1 只对 store 错误分类，不自动重试；宿主决定是整轮重试还�
 
 - `Event`、`Seq`、`StoredEvent` 派生 serde；`Message` / `ContentBlock` / `Text` 已有 serde。
 - `History` **不**派生 serde，也不承诺落库格式；持久化的是事件日志，不是物化结果。
-- `Downstream` 的 `payload` 是 `serde_json::Value`；策略自己负责版本字段与向后兼容。宿主若把事件转发到外部系统，自己在信封里加版本/来源。
+- `Downstream` 的 `payload` 是 `serde_json::Value`；写入方自己负责版本字段与向后兼容。未知 `kind` 必须被忽略，这样策略切换和新 kind 不会破坏旧会话。
+- `Event` 是**持久化 schema**：新增变体是兼容的，修改/删除变体需要版本迁移。内核升级时要么保留读旧格式的路径，要么在宿主侧迁移；不要把旧的 0.x 日志当作可跨版本读取的格式。
+- 宿主若把事件转发到外部系统，自己在信封里加版本/来源。
 
 ---
 
@@ -290,7 +322,8 @@ pub enum EntrySource {
 ```
 
 - `messages()` / `context()` 与今天一致：provider 只看到连续的 `Message`。
-- `entries()` 暴露 provenance；`materialized_through()` 是最后并入的事件 Seq；`summarized_through()` 是策略的提示（最后一条摘要覆盖到哪里），内核不解释。
+- `entries()` 暴露 provenance；`materialized_through()` 是最后**连续**并入的事件 Seq；`summarized_through()` 是策略的提示（最后一条摘要覆盖到哪里），内核不解释。
+- `materialized_through` 只能推进到与当前值连续的事件；存在缺口时保持原值，由策略补齐（见 §4.3）。
 - `History` 的**消息顺序**与 provenance 的 Seq 顺序不一定一致：压缩摘要是后追加的事件（Seq 较大），但消息位置在保留的尾部之前。校验只要求 `Event` 条目之间 Seq 严格递增，`Downstream` 条目不参与该顺序。
 - 旧的 `Marker` / `truncate` / `push_user_text` / `push_assistant_text` 被替换；失败回滚用 turn 起点快照（见 §6）。`messages()`、`context()`、`len()`、`is_empty()` 保留。
 
@@ -316,7 +349,16 @@ impl History {
 
 - 引擎只有在**校验通过**后才用策略的 `Projection` 替换当前 `History`。
 - 失败时用 turn 起点的 `History::clone()` 恢复；这比按消息数截断正确，因为压缩可能重排了旧条目。
+- `History::clone()` 是 O(n)；长会话/大工具结果每 turn 复制一次。当前接受这个成本；K3 压测时再评估 Arc/持久化结构。
 - 读模型不跨进程共享；持久化由 `EventLog` 承担。
+
+### 4.3 尾追加与缺口
+
+引擎对自己产生的事件做尾追加，但**不得跨过缺口**推进 `materialized_through`：
+
+- 追加的 `Seq` 正好是 `materialized_through + 1` 时，尾追加并推进。新会话由 `TurnSession::new` 把 `materialized_through` 初始化为 `Some(Seq::ZERO)`，所以第一条事件（`START`）是连续的。
+- 否则（`materialized_through` 为 `None` 但 History 非空、或日志中存在未物化区间），只把消息留在 history，**不**推进 `materialized_through`；下一次 `materialize` 必须从缺口起点重建。
+- `History` 不得声称自己表示了未从日志物化的事件。恢复的会话必须先经过 `TurnSession::resume`（§10.1），再接受 `run`。
 
 ---
 
@@ -327,14 +369,30 @@ impl History {
 ```rust
 #[async_trait]
 pub trait HistoryPolicy: Send + Sync {
-    /// 物化/裁剪上下文。允许调用 provider 生成摘要。
+    /// 纯日志重放：不摘要、不追加事件。用于会话恢复与尾追加对账。
+    async fn restore(
+        &self,
+        log: &dyn EventLog,
+        request: RestoreRequest<'_>,
+    ) -> Result<Projection, ContextError>;
+
+    /// turn 内物化：可以保留、摘要或替换，通过能力接口生成摘要。
     async fn materialize(
         &self,
         history: &History,
         log: &dyn EventLog,
         request: MaterializeRequest<'_>,
-        provider: &dyn Provider,
+        capabilities: PolicyCapabilities<'_>,
     ) -> Result<Projection, ContextError>;
+}
+
+/// 恢复请求：没有 model、没有 provider，恢复不产生摘要。
+pub struct RestoreRequest<'a> {
+    /// 恢复后的下一条 turn 起点；空日志为 `Seq::START`。
+    pub turn_start: Seq,
+    /// 物化到哪个 Seq；`None` 表示 `latest_seq`。
+    pub through: Option<Seq>,
+    pub trace_id: &'a str,
 }
 
 #[non_exhaustive]
@@ -344,6 +402,8 @@ pub enum Trigger {
     TurnStart,
     /// 请求边界检测到上下文预算压力。
     BudgetPressure,
+    /// provider 返回上下文超长（K2）。
+    Overflow,
 }
 
 pub struct MaterializeRequest<'a> {
@@ -352,7 +412,12 @@ pub struct MaterializeRequest<'a> {
     pub turn_start: Seq,
     pub model: &'a str,
     pub max_output_tokens: u32,
+    /// 上下文预算（输入 token）；由宿主/引擎配置。
     pub context_budget: Option<u64>,
+    /// 最近一次 provider 响应报告的 input tokens；预算触发的默认依据。
+    pub last_input_tokens: Option<u64>,
+    /// 模型上下文窗口；宿主可传入，引擎也可在 K1 后维护模型表。
+    pub context_window: Option<u64>,
 }
 
 pub struct Projection {
@@ -360,10 +425,14 @@ pub struct Projection {
     pub entries: Vec<ProjectedEntry>,
     /// 被摘要/裁剪替代的事件区间；引擎检查账本自洽。
     pub superseded: Vec<SeqRange>,
-    /// 策略希望追加的下游事件；引擎按索引解析为 Seq。
-    pub appended: Vec<Event>,
+    /// 策略希望追加的下游事件；引擎校验后写成 `Event::Downstream`。
+    /// 类型上不允许注入核心事件。
+    pub appended: Vec<DownstreamEvent>,
     /// 最后一条摘要覆盖到的 Seq（提示）。
     pub summarized_through: Option<Seq>,
+    /// 策略声明“已处理到”的事件 Seq，通常是从日志读取到的最后一条。
+    /// 引擎会校验它并据此推进 `History::materialized_through`。
+    pub materialized_through: Seq,
     /// 本次策略调用中 provider 摘要请求的用量。
     pub usage: Usage,
 }
@@ -387,21 +456,27 @@ pub struct SeqRange {
 }
 ```
 
+- 策略拿不到 `Provider`：`PolicyCapabilities` 只暴露 `Summarizer`（以及 K1 的 cancellation/deadline/trace）；摘要的实现（provider、工作流、外部服务）由宿主注入。完整类型与落地细节见根目录 `DESIGN.md` §3.5。摘要结果以 `kernel.compaction@v1` 下游事件写回日志；恢复只认最新检查点，不重新摘要（`DESIGN.md` §3.5）。
 - **策略无状态**：压缩历史、摘要位置、覆盖范围都以 `Downstream` 事件存在日志里；策略实例可被多个会话共享。
-- `AgentSpec` 持有 `Arc<dyn HistoryPolicy>`；默认 `RawHistoryPolicy` 只物化、不压缩、不调用 provider。
-- 策略从 `history` 增量物化，也可从 `log` 重建；`materialized_through` 之后的缺口由策略流式补齐。
-- `Projection::appended` 在**校验通过前不会写入日志**；非法投影不会留下下游事件。
-- K1 会给 `materialize` 增加 `context: &RequestContext`（破坏性变更，允许）。
+- `AgentSpec` 持有 `Arc<dyn HistoryPolicy>`；默认 `RawHistoryPolicy` 只物化、不压缩、不需要摘要能力。
+- 策略从 `history` 增量物化，也可从 `log` 重建；`materialized_through` 之后的缺口由策略流式补齐。重建时以日志为准，history 只提供已物化前缀，按 `Event(Seq)` 去重（§4.3）。
+- `Projection::appended` 在**校验通过前不会写入日志**；非法投影不会留下下游事件。`appended` 只能是 `DownstreamEvent`，引擎不会替策略写核心事件。
+- `Projection.materialized_through` 是策略声明“已处理到”的 Seq；引擎校验它不小于所有保留条目的 Seq、不大于 `latest_seq`。写入 `appended` 后，引擎再把新 Seq 并入，更新 History。策略不能靠“丢弃事件”把 `materialized_through` 推过未处理的区间。
+- `restore` 的投影必须 `appended.is_empty()`、`usage` 为 0；恢复路径不写入。
+- K1 的取消与截止时间通过 `PolicyCapabilities` 传入 `materialize`，不再新增 `context` 参数。
 
 ### 5.2 调用时机
 
 | 时机 | Trigger | 说明 |
 | --- | --- | --- |
+| 会话恢复（`TurnSession::resume`） | `restore` 方法 | 只读日志重建读模型；不要求最后一条是 user，不摘要、不写日志 |
 | turn 开始，第一条 provider 请求前 | `TurnStart` | 压缩历史、恢复缺失事件 |
 | 工具循环中，下一次请求前估算超预算 | `BudgetPressure` | 允许压缩当前 turn 已产生的工具结果 |
 | provider 返回上下文超长（K2） | `Overflow`（K2 新增） | 反应式压缩后重试一次 |
 
 - 不是每个请求都调用策略。引擎对自己产生的新事件做**尾追加**（消息 + provenance），只在上述边界调用策略。
+- `restore` 应只读日志，不调用摘要能力；需要摘要的压缩策略把它留到随后的 `TurnStart`。这样恢复阶段没有未记账的 usage。
+- `BudgetPressure` 的默认判定（J1b）：`context_budget` 已设置且 `last_input_tokens >= context_budget` 时触发；若只给了 `context_window`，用 `context_window - max_output_tokens` 作为隐含预算。`last_input_tokens` 来自最近一次 provider 响应，不引入 tokenizer；精确估算留到 K2/§13。引擎维护这个值：`TurnStart` 取上一 turn 最后一次响应，`BudgetPressure` 取本 turn 最近一次响应。策略仍可自行判断，但引擎只在上述条件成立时调用它。
 - 引擎在等待策略时不会写日志，因此策略看到的是稳定前缀。
 - 如果预算压力下策略无法再压缩，引擎照常发请求；provider 可能返回 `ContextOverflow`（K2 处理）。
 
@@ -409,10 +484,11 @@ pub struct SeqRange {
 
 `RawHistoryPolicy`：
 
-- 原样返回 `history` 的条目；
-- 若 `materialized_through` 之后还有事件（重启/缺口），按 turn 区间流式读取并追加；
+- 以 `materialized_through` 为界：history 的条目是已物化前缀；
+- 若 `materialized_through` 为 `None` 或之后还有事件（重启/缺口），从缺口起点按 turn 区间流式读取并重建；重建结果里已有的 `Event(Seq)` 不再重复追加（以日志为准，按 Seq 去重）；
+- 未知 `Downstream` kind 忽略；
 - `appended` 为空，`superseded` 为空，`usage` 为默认值；
-- 不调用 provider。
+- `restore` 与 `materialize` 共用同一套重放逻辑；都不调用摘要能力。
 
 ### 5.4 恢复与流式读取
 
@@ -420,9 +496,9 @@ pub struct SeqRange {
 after = materialized_through.unwrap_or(Seq::ZERO)
 buffer = []
 for event in log.stream_from(after):
-    TurnStarted               -> buffer = [start = seq]
+    TurnStarted               -> 若已有 open buffer，前一个 turn 视为 aborted 并丢弃；buffer = [start = seq]
     User/Assistant/ToolResult -> buffer.push(message)
-    Downstream                -> 策略按自己的 payload 生成摘要消息
+    Downstream                -> 认识的 kind 按 payload 生成消息；未知 kind 忽略
     TurnFinished(start)       -> commit buffer
     TurnAborted(start)        -> drop buffer
 EOF:
@@ -434,6 +510,8 @@ EOF:
 - aborted turn 内的 `Downstream` 也一起丢弃；下次物化自动修正。
 - 策略可用 `stream_reverse` 先找自己最后一条压缩记录，从其 `through + 1` 开始正向读，避免重启时全量重放。
 - 没有终止标记的 turn 视为 aborted；唯一例外是 `request.turn_start` 指向的当前 turn。
+- 重建（`after = materialized_through.unwrap_or(ZERO)`）时，结果以日志为唯一来源；history 只作为已物化前缀的缓存。按 `Event(Seq)` 去重，避免当前 turn 的 `TurnStarted`/`UserMessage` 被重复计入。
+- 投影的 `Projection.materialized_through` 取本次读取到的最后一条事件 Seq；没有缺口时取 history 的当前值。`restore` 读完后取 `latest_seq`。
 
 ### 5.5 压缩策略的约束
 
@@ -443,14 +521,20 @@ EOF:
 2. 以**完整 turn 段**或**完整工具配对**为单位替代；不要留下孤立的 `tool_result`。
 3. **最新 prompt 不可替代**，必须逐字保留。
 4. 摘要消息建议用 `role = User` 且带明确前缀（如 `[conversation summary]`），避免某些后端对首条消息角色的限制。
-5. 摘要请求是一次独立的 provider 调用；其 `Usage` 通过 `Projection.usage` 计入 turn。
-6. 原始 transcript 永远留在日志里；摘要只是读模型的替代，不是删除事实。
+5. 摘要请求是一次独立的 `Summarizer::summarize` 调用（实现可以是 provider、工作流或外部服务）；其 `Usage` 通过 `Projection.usage` 计入 turn。
+6. 压缩前的事件原文永远留在日志里；摘要只是读模型的替代，不是删除事实。注意引擎的工具结果上限（§8.4）截断发生在写日志之前，日志存的是模型实际看到的内容；全量工具输出需要工具或宿主旁路保存。
 
 ### 5.6 失败与回退
 
-- 摘要 provider 调用失败时，由策略决定：返回未压缩投影，或返回 `ContextError::Policy` 让 turn 失败。内核不静默降级。
+- 摘要能力调用失败时，由策略决定：返回未压缩投影，或返回 `ContextError::Policy` 让 turn 失败。内核不静默降级。
 - 策略返回非法投影 → `ContextError::InvalidProjection`，turn 失败，当前 `History` 保持 turn 起点快照。
 - 流式读取失败 → `ContextError::Store` / `TurnError::Store`。
+
+### 5.7 策略切换与未知下游事件
+
+- 未知的 `Downstream.kind` 必须忽略；新策略不得假设旧策略的 `payload` 格式。
+- 策略实例可替换，但同一会话建议固定策略。若从压缩策略切到 `RawHistoryPolicy`，raw 不认识旧摘要，会按日志重新展开被替代的原始事件；这是“上下文变长”而不是数据损坏，但宿主应知道这一语义。
+- 需要跨策略兼容时，把策略标识/版本写进 `kind`（如 `compact.summary@v1`），并保持 payload 向后兼容。
 
 ---
 
@@ -458,46 +542,52 @@ EOF:
 
 ### 6.1 成功
 
+`run` 开始前，session 必须已经恢复（`TurnSession::resume`，§10.1）。如果 `latest_seq > materialized_through`（日志里有未物化事件，例如宿主用 `TurnSession::new` 接了一个非空日志），引擎先调用一次 `reload()`（即 `restore`）再取 snapshot；恢复失败则返回 `TurnError::Context`，不写任何 turn 事件。
+
 ```
-snapshot = history.clone()
+snapshot = history.clone()                  // 恢复之后取
 turn_start = append(TurnStarted)
-append(UserMessage(prompt))                 -> history.tail
-materialize(Trigger::TurnStart)             -> validate -> append(appended) -> history = projection
+append(UserMessage(prompt))                 -> history.tail（仅在连续时推进 materialized_through）
+materialize(TurnStart, capabilities)         -> validate -> append(appended) -> history = projection
 loop:
     provider request(history.context())
     append(AssistantMessage)                -> history.tail
+    append(kernel.usage@v1 Downstream)       -> 每次 provider 返回后（含摘要调用）
     if final 且非截断:
         append(TurnFinished { turn_start }); flush; return
     execute tools
     append(ToolResult(msg))                 -> history.tail
     if budget pressure:
-        materialize(Trigger::BudgetPressure) -> validate -> append -> history = projection
+        materialize(BudgetPressure, capabilities) -> validate -> append -> history = projection
 ```
 
-- 尾追加同步推进 `materialized_through`。
-- `flush` 只在 turn 成功/失败边界调用。
+- 尾追加只在**连续**时推进 `materialized_through`（§4.3）；无消息事件（`TurnStarted`、`kernel.usage@v1`）也计入连续性，但它们不产生 `HistoryEntry`。存在缺口时留给策略。
+- `flush` 只在 turn 成功/失败边界调用；`append` 是否同步落盘由 store 决定（§3.3）。
 - 纯文本 + `MaxTokens` 是失败 turn；结构化输出 + `MaxTokens` 是成功 turn，由 `TurnResult::parse` 报截断。
+- `kernel.usage@v1` 的 payload 建议为 `{ "input_tokens": u64, "output_tokens": u64, "model": string }`；内核不解释它，但宿主可以据此从日志重建成本。策略回放时必须忽略这个未知 kind（除非它自己认识）。
 
 ### 6.2 失败
 
 ```
-best-effort append(TurnAborted { turn_start })
+best-effort append(TurnAborted { turn_start, reason })
 best-effort flush
-history = snapshot            // 不是 truncate(len)
+history = snapshot            // 不是 truncate(len)；snapshot 在恢复之后取
 emit Error + usage
 return 原错误（store 失败则 TurnError::Store）
 ```
 
 - 用快照而非按消息数截断：mid-turn 压缩可能重排旧条目，`truncate` 回滚不正确。
-- 已 append 的事件留在日志；`TurnAborted` 让物化器跳过整个区间。abort 标记写不进去也没关系：未终止 turn 按 aborted 处理。
-- 失败后尽量把恢复的 `History` 的 `materialized_through` 推进到 `TurnAborted` 的 Seq；否则下一次物化会重放并丢弃该区间（正确，但多一次扫描）。
+- 已 append 的事件留在日志；`TurnAborted` 让物化器跳过整个区间。abort 标记写不进去也没关系：未终止 turn 按 aborted 处理。`reason` 是最佳努力，可为空或脱敏。
+- 失败后尽量把恢复的 `History` 的 `materialized_through` 推进到 `TurnAborted` 的 Seq（仅当连续）；否则下一次物化会重放并丢弃该区间（正确，但多一次扫描）。
+- 如果失败发生在恢复阶段（还没有 `TurnStarted`），不写 abort 事件；session 保持未物化，下一次 `run` 或 `resume` 重新恢复。
 - 工具副作用不撤销（现有语义）。
 
 ### 6.3 存储失败
 
 - `append` / `flush` / `stream` 失败 → `TurnError::Store` / `ContextError::Store`。
 - turn 失败、`History` 回滚；日志中可能留下部分事件，物化器按未完成 turn 处理。
-- `TurnFinished` 写入或 flush 失败时，turn 不宣称成功，返回 `Store`；宿主按“存储不可用”处理（重载/对账）。
+- `TurnFinished` 写入或 flush 失败时，turn 不宣称成功，返回 `Store`。此时 store 的实际状态未知：`TurnFinished` 可能已经持久化。宿主必须用 `TurnSession::resume`/`reload`（§10.1）重新物化并对账，**不能**直接把同一个请求重试为新一轮；否则日志会出现重复的 `TurnStarted`/`UserMessage`。宿主侧应用幂等键去重客户端重试（§9）。
+- 内核不提供“这个 turn 是否已提交”的查询；`latest_seq` + 恢复后的 `History` 是唯一可用的对账依据。需要更强保证时，宿主在存储层用请求 id / turn 键做幂等。
 - 内核不做 store 重试；K2 之后宿主可基于 typed error 决定。
 
 ### 6.4 可见性与崩溃
@@ -506,19 +596,28 @@ return 原错误（store 失败则 TurnError::Store）
 - 崩溃丢未 flush 事件：该 turn 没有 `TurnFinished`，恢复时按 aborted 处理。
 - 如果 store 自行持久化了未 flush 的事件，恢复时看到的就是实际写入的内容；日志是事实，读模型据此重建。
 
+### 6.5 结构化输出的修复轮
+
+`Agent::run_turn_as` / `AgentSpec::run_once_as` 在最终文本不是合法 JSON（`InvalidJson`）时会追加一个修复 prompt，再跑一次 turn；`Refused` / `Truncated` 不修复。事件意义上这是**两个 turn**：第一个 turn 成功（`TurnFinished`），第二个 turn 是新的 `TurnStarted`；两者都留在日志里。
+
+- 修复轮必须使用同一个 `TurnSession`，不能新建历史；否则修复 prompt 看不到上一次的无效输出。
+- `StructuredTurn` 目前只携带第二个 turn 的 `TurnResult`。服务端计费/预算需要把两轮 usage 相加；实现 J1a 时让 `StructuredTurn` 或调用方累计两轮 usage，避免第一轮 token 丢失。
+- 预算检查按每个 turn 独立执行；如果第一个 turn 已超预算，不开始修复轮。
+
 ---
 
 ## 7. 校验与信任边界
 
 引擎在替换 `History` **之前**校验 `Projection`（`Appended` 事件尚未写入；失败不会留下下游事件）：
 
-1. **来源唯一**：每个 `Seq` 最多出现一次；`Appended(usize)` 索引有效且不重复。
+1. **来源唯一**：每个 `Seq` 最多出现一次；`Appended(usize)` 索引有效且不重复。`appended` 的类型是 `DownstreamEvent`，引擎只写成 `Event::Downstream`；策略无法借投影注入核心事件。
 2. **事件顺序**：`Event` 条目的 Seq 严格递增；`Downstream` 条目不参与该顺序（摘要天然后写前放）。
-3. **覆盖记账**：`superseded` 区间有序、不重叠、`start <= end`、上界不超过 `latest_seq`；保留的 `Event(Seq)` 不得落在任何被替代区间内。内核不逐条回读验证旧区间确实存在——信任策略。
+3. **覆盖记账**：`superseded` 区间有序、不重叠、`start <= end`、上界不超过 `latest_seq`；保留的 `Event(Seq)` 不得落在任何被替代区间内。`Projection.materialized_through` 不小于所有保留的 `Event` 条目 Seq，且不超过 `latest_seq`；`appended` 的 Seq 在写入后由引擎并入；空日志时必须是 `Seq::ZERO`。内核不逐条回读验证旧区间确实存在——信任策略。
 4. **最新 prompt**：当前 turn 的 `UserMessage` 必须逐字保留，不能被替代或改写。
 5. **当前 turn 内容相等**：当前 turn 内仍保留的 `Event(Seq)`，其消息必须与引擎内存中的事件逐字相等。旧事件只做结构校验，不比对内容。
 6. **工具配对**：对投影后的消息序列，每个 assistant `tool_use` 后必须紧跟一个 user 消息，`tool_result` 集合与 id 完全匹配；不得有孤儿 `tool_result`；工具结果消息只能出现在这种位置。
-7. **形状**：非空、最后是 user/工具结果消息、角色顺序符合 provider 约束（与现状一致）。
+7. **形状**（仅当投影用于下一次 provider 请求时）：非空、最后是 user/工具结果消息、角色顺序符合 provider 约束（与现状一致）。`restore` 的恢复投影只做 1–6，不要求最后一条是 user。
+8. **恢复不写入**：`restore` 的投影 `appended` 必须为空、`usage` 为 0；违反即 `ContextError::InvalidProjection`。
 
 为什么没有 `read_range`：本契约选择“结构 + 信任”。内核不为了验证旧事件内容回读整个日志；这既避免 O(history) 校验，也承认策略是宿主/下游的可信代码。代价是：策略声明的旧事件内容与替代区间不被逐条核对。
 
@@ -634,10 +733,11 @@ pub trait TurnObserver: Send + Sync {
 }
 ```
 
-- `name()/description() -> &str`：运行时生成的工具（OpenAPI、每表一工具、MCP 适配）不必 `Box::leak`；`ToolRegistry` 在构造时已复制名字/描述。
+- `name()/description() -> &str`：运行时生成的工具（OpenAPI、每表一工具、MCP 适配）不必 `Box::leak`；`ToolRegistry` 在构造时已复制名字/描述。这个改动会波及所有 `Tool` impl（内置 6 个、`SkillTool`、测试），不只是把 `call/preview` 的参数改成 `_context`。
 - 所有签名一次改完，不保留“忽略 context”的兼容层；默认实现会静默丢上下文，是多租户最危险的路径。
 - 内置工具把参数改为 `_context` 即可，行为不变。
 - `TurnObserver` 仍必须廉价：转发到 channel，不做终端/文件/网络 I/O。context 是引用，观察者需要什么就复制什么。
+- K1 的 `TurnEngine::run` / `run_with_schema` 增加 `context: &RequestContext` 参数（§10.1）；`Agent` 的 `run_turn_with_context` / `run_once_with_context` 只是薄封装。`HistoryPolicy` 不再接收 provider；`PolicyCapabilities` 只带 `Summarizer`，因此 `run<P: Provider + ?Sized>` 不需要为策略做强制转换。
 
 ### 8.3 超时、取消与工具执行
 
@@ -650,6 +750,8 @@ pub trait TurnObserver: Send + Sync {
 
 - turn 的生效截止时间取 `RequestContext.deadline` 与 `turn_timeout` 中更早者。
 - provider 请求与 `stall_timeout` 取更早的截止。
+- `Approver::approve` 的等待与 `Summarizer::summarize` 调用（通过 `PolicyCapabilities` 注入）也受同一个 turn 截止时间/取消约束：审批超时按 `DeadlineExceeded` 处理；摘要超时/取消映射为 `ContextError::Policy`，再由引擎转成 `TurnError::Context`。
+- `tool_timeout` 默认不设；工具自己的上限（如 Bash 120s）与引擎上限取更早者。
 - 取消/超时会 drop 正在执行的工具 future；**工具副作用不回滚**。
 - 工具执行仍默认串行；并行在 K3。
 - CLI 第一次 SIGINT 创建/触发 `Cancellation`，取消当前 turn 并回到 REPL；第二次退出。
@@ -657,7 +759,7 @@ pub trait TurnObserver: Send + Sync {
 `ToolError` 同时增加 `External { message }`、`Timeout { after_ms }`、`Cancelled`：
 
 - `External` 用于上游 API 5xx、数据库连接失败等，避免自定义工具把外部失败塞进 `InvalidInput`。
-- 三者都作为 `tool_result` 错误回给模型（`is_error = true`），不失败 turn；只有 turn 级取消/超时才失败 turn。
+- `Timeout`/`External` 作为 `tool_result` 错误回给模型（`is_error = true`），不失败 turn；`Cancelled` 只用于工具**自己**决定放弃（例如工具内部有独立的取消源），同样作为 tool_result 返回。turn 级取消由引擎 drop future 并返回 `TurnError::Cancelled`，不会走到 `ToolError::Cancelled`。
 
 ### 8.4 工具结果上限
 
@@ -668,7 +770,8 @@ impl TurnEngine {
 ```
 
 - 在字符边界截断，追加 `\n\n[tool output truncated: N of M bytes omitted]`。
-- 模型与宿主都看得到截断标志；`ToolCallRecord.truncated` 同步标记。
+- 模型与宿主都看得到截断标志；`ToolCallRecord.truncated` 同步标记。观察者通过 `ToolFinished.output` 里的标记文本看到截断；为了保持 `AgentEvent` NDJSON 契约不变，K1 不给事件加字段，需要结构化标志的宿主读 `TurnResult.tool_calls[].truncated`。
+- 截断发生在**写日志之前**：`Event::ToolResult` 存的是模型实际看到的截断文本。全量输出必须由工具或宿主旁路保存；日志不是大结果的备份。
 - 内置工具自己的上限（如 Bash 30 KB）保留；引擎上限是兜底。
 - 工具内部仍应做分页/行数限制；引擎上限不是查询策略。
 
@@ -688,7 +791,6 @@ pub struct TurnBudget {
 pub enum BudgetLimit {
     Tokens,
     ToolCalls,
-    Iterations,
 }
 
 impl TurnError {
@@ -698,6 +800,8 @@ impl TurnError {
 
 - 默认不设；服务端应显式配置。
 - 超限失败并回滚历史；已消耗的 token 通过 `TurnError::usage()` 上报。
+- 轮数上限仍由 `max_iterations` / `TurnError::TooManyIterations` 表达，不并入 `BudgetExceeded`，避免两套语义。
+- `max_tool_calls` 在每次工具调用**完成后**检查；超过时失败并回滚 turn（已执行的工具副作用不撤销）。
 - `max_iterations` 默认仍是 `None`（与 Claude Code 一致）；服务端应显式设置。
 - `context_budget` 是上下文治理的提示，传给 `MaterializeRequest`；它不直接失败 turn。
 
@@ -713,12 +817,16 @@ impl ProviderError {
 
 | 错误 | 可重试 |
 | --- | --- |
-| HTTP 408 / 409 / 425 / 429 / 500 / 502 / 503 / 504 | 是 |
+| HTTP 408 / 425 / 429 / 500 / 502 / 503 / 504 | 是 |
 | `Transport` | 是 |
-| `Stream`（尚未收到任何 `Delta`/`Finished`） | 是（由包装层判断时机） |
+| `Stream`（尚未收到任何 `Delta`/`Finished`） | 是（错误本身不带时机，由包装层记录是否见过 delta） |
 | `MalformedResponse` / `InvalidBaseUrl` / `InvalidHeader` | 否 |
 
+409 默认不重试：它通常表示并发冲突，重试可能重复副作用；宿主确认幂等后可自行处理。
+
 `ProviderError::Status` 增加 `retry_after: Option<Duration>`；只解析 `Retry-After` 的秒数形式，HTTP-date 暂不支持。
+
+`is_retryable()` 只是单个错误的分类，不知道流是否已经输出。`RetryingProvider` 必须自己记录“是否见过 `Delta`”：见过就不再重试 `Stream`。工作流的 turn 级重试分类要把 `TurnError::DeadlineExceeded` / `Cancelled` / `BudgetExceeded` 一律视为不可重试。
 
 K2 的 `RetryingProvider` 只重试 `complete`/`complete_stream` 的建立阶段；流开始输出后不重试，避免重复文本。**整轮重试仍由宿主决定**：工具可能已经执行，重跑会重复副作用。
 
@@ -740,10 +848,35 @@ impl OpenAiProvider {
 
 ### 8.8 工作流与 CLI
 
-- `WorkflowContext::agent` 的取消继续用 watch/drop；K1 把 `RequestContext` 的取消信号接进去，subagent turn 可被整体取消。
+- `WorkflowContext::agent` 的取消继续用 watch/drop；K1 把 `RequestContext` 的取消信号接进去，subagent turn 可被整体取消。`SubagentRequest` 保持可序列化，`RequestContext` 不可序列化，因此 `SubagentRunner::run` 增加 `context: &RequestContext` 参数（或由 `WorkflowContext` 持有并在 runner 内应用）；不要把 context 塞进 `SubagentRequest`。
+- 摘要调用的 usage 通过 `Projection.usage` 计入 turn；引擎为每次摘要调用也发一个 `AgentEvent::Usage`，保证观察者/计费看到的总额与 `TurnResult.usage` 一致。
 - 工作流已有的重试规则保留：失败尝试只有在**没有启动任何非只读工具**时才允许重试（前置文档 Q6）。
 - CLI 的 `--print` 一次性运行和 REPL 都使用默认上下文；REPL 第一次 Ctrl-C 取消当前 turn，第二次退出。
 - CLI 不为每个请求新增事件；`AgentEvent` 的 NDJSON 契约不变。
+
+### 8.9 配置出口
+
+K1 的新旋钮不能只挂在 `TurnEngine` 上：CLI 和工作流都经由 `AgentSpec` 构造引擎（`AgentSpec::engine` 是私有实现细节）。`AgentSpec` / `AgentSpecBuilder` 需要对应 setter：
+
+```rust
+impl AgentSpecBuilder {
+    pub fn with_turn_timeout(self, timeout: Duration) -> Self;
+    pub fn with_tool_timeout(self, timeout: Duration) -> Self;
+    pub fn with_max_tool_result_bytes(self, limit: usize) -> Self;
+    pub fn with_turn_budget(self, budget: TurnBudget) -> Self;
+    pub fn with_context_budget(self, budget: u64) -> Self;
+    pub fn with_history_policy(self, policy: Arc<dyn HistoryPolicy>) -> Self;
+    pub fn with_summarizer(self, summarizer: Arc<dyn Summarizer>) -> Self;
+}
+
+impl AgentSpec {
+    pub fn with_history_policy(&self, policy: Arc<dyn HistoryPolicy>) -> Self;
+    pub fn with_summarizer(&self, summarizer: Arc<dyn Summarizer>) -> Self;
+    // 其余旋钮同样提供 copy-with 方法
+}
+```
+
+每个 setter 在 `AgentSpec::engine()` 里转成对应的 `TurnEngine::with_*`。没有这些出口，服务端只能绕过 `AgentSpec` 直接建引擎，CLI/工作流的配置会分叉。
 
 ---
 
@@ -768,9 +901,11 @@ impl OpenAiProvider {
 3. HTTP 工具：目标域名 allowlist、禁止跟随重定向到内网、超时、响应体上限、幂等键。
 4. 工具输出进入模型前不做安全过滤；提示注入防护靠系统提示词、工具设计与输出约束，不靠内核。
 5. `Workspace` 文档已明确“是路径策略，不是沙箱”；不要把它当多租户隔离手段。
-6. **事件日志含原始 prompt、工具输入与输出**，可能含 PII。宿主负责加密、保留期与访问控制；`TurnObserver` 在落外部审计前脱敏。
-7. 一个会话同一时间只允许一个活跃 turn；宿主要么用进程内锁，要么用分布式租约。内核不提供会话锁。
+6. **事件日志含原始 prompt、工具输入与输出，以及下游 payload**，可能含 PII/凭据。宿主负责加密、保留期与访问控制；`TurnObserver` 在落外部审计前脱敏，工具输入也要脱敏。
+7. 一个会话同一时间只允许一个活跃 turn；宿主要么用进程内锁，要么用分布式租约。内核不提供会话锁。客户端重试要用请求幂等键去重；flush 失败后先 `resume`/对账（§6.3），不要直接重跑。
 8. 不要在工具已经执行副作用后自动重试整个 turn；只有在没有启动任何非只读工具时才安全。
+9. 工具结果上限截断后，日志里只有截断文本（§8.4）；需要完整输出的场景由工具写对象存储/日志，事件日志不承担大结果备份。
+10. 事件日志现在带 `recorded_at_millis` 和可选的 `kernel.usage@v1`；但 `stop_reason`、失败细节等仍不在核心事件里，完整审计应由宿主旁路记录。
 
 ---
 
@@ -788,9 +923,21 @@ pub struct TurnSession {
 }
 
 impl TurnSession {
+    /// 新建一个空会话；日志应为空，`materialized_through = Some(Seq::ZERO)`。
     pub fn new(log: Arc<dyn EventLog>, policy: Arc<dyn HistoryPolicy>) -> Self;
     pub fn in_memory() -> Self;                    // RawHistoryPolicy + InMemoryEventLog
     pub fn in_memory_with_policy(policy: Arc<dyn HistoryPolicy>) -> Self;
+
+    /// 从已有日志恢复：先 `restore` 到 `latest_seq`，再返回可运行的 session。
+    /// 服务端每个请求加载会话时用这个入口。恢复不摘要、不调用 provider。
+    pub async fn resume(
+        log: Arc<dyn EventLog>,
+        policy: Arc<dyn HistoryPolicy>,
+    ) -> Result<Self, ContextError>;
+
+    /// 在 store 失败/对账后从零重新恢复；失败时保持原 History 不变。
+    pub async fn reload(&mut self) -> Result<(), ContextError>;
+
     pub fn history(&self) -> &History;
     pub fn log(&self) -> &Arc<dyn EventLog>;
     pub fn into_history(self) -> History;
@@ -808,14 +955,35 @@ impl TurnEngine {
     where P: Provider + ?Sized;
 
     pub async fn run_with_schema<P>(/* 同上 + output_schema */) -> Result<TurnResult, TurnError>;
+
+    // K1：上面的两个方法增加 `context: &RequestContext` 参数。
+    // 策略只通过 `PolicyCapabilities` 拿摘要能力，不需要把 `P` 收窄为 `Sized`。
 }
 ```
 
 - `TurnEngine::run` 的 `&mut History` 参数被 `&mut TurnSession` 取代；旧签名不保留兼容层。
+- `resume` 内部构造 `RestoreRequest`（`turn_start` 取 `latest_seq + 1`，空日志取 `START`；`through = None` 表示到 `latest_seq`），调用策略的 `restore`，投影通过 §7 的规则 1–6 与 8；恢复阶段的失败返回 `ContextError`，不写 turn 事件。恢复不摘要、不调用 provider（§5.2）。
+- `run` 只应在已恢复的 session 上调用；如果 `latest_seq > materialized_through`（含 `None` 或 `Some(ZERO)` 但日志非空），`run` 先调用一次 `reload`/恢复，否则返回 `TurnError::Context`。
 - `TurnSession` 在引擎内部拆分字段，同时拿到 `&mut history`、`&log`、`&policy`。
 - `history` 只在一次 turn 内可变；跨 turn 由 `Agent` 持有 session。
 
 ### 10.2 Agent / AgentSpec
+
+现有入口仍是 `AgentBuilder`，不在 `Agent` 上新增 `new`。`AgentBuilder` 增加：
+
+```rust
+impl<P: Provider> AgentBuilder<P> {
+    /// 在 build 之前替换事件日志；日志必须为空（新会话）。
+    /// 已有日志请用 `with_session(TurnSession::resume(...))`。
+    pub fn with_event_log(self, log: Arc<dyn EventLog>) -> Self;
+    /// 使用这个策略；默认 RawHistoryPolicy。
+    pub fn with_history_policy(self, policy: Arc<dyn HistoryPolicy>) -> Self;
+    /// 注入摘要能力；策略只通过 `PolicyCapabilities` 使用它，拿不到 provider。
+    pub fn with_summarizer(self, summarizer: Arc<dyn Summarizer>) -> Self;
+    /// 直接注入已恢复的 session（优先级最高）。
+    pub fn with_session(self, session: TurnSession) -> Self;
+}
+```
 
 ```rust
 pub struct Agent<P> {
@@ -825,16 +993,19 @@ pub struct Agent<P> {
 }
 
 impl<P: Provider> Agent<P> {
-    pub fn new(provider: P) -> Self;                       // 内存日志 + raw 策略
-    /// 在第一次 turn 之前替换事件日志；会重置 session。
-    pub fn with_event_log(self, log: Arc<dyn EventLog>) -> Self;
     pub async fn run_turn(&mut self, prompt: Prompt) -> Result<TurnResult, TurnError>;
+    pub async fn run_turn_with_context(
+        &mut self,
+        context: &RequestContext,
+        prompt: Prompt,
+    ) -> Result<TurnResult, TurnError>;
     pub fn history(&self) -> &History;
     pub fn session(&self) -> &TurnSession;
 }
 
 impl AgentSpec {
     pub fn with_history_policy(&self, policy: Arc<dyn HistoryPolicy>) -> Self;
+    pub fn with_summarizer(&self, summarizer: Arc<dyn Summarizer>) -> Self;
     pub async fn run_once<P>(&self, provider: &P, prompt: Prompt) -> Result<AgentRun, TurnError>;
     pub async fn run_once_with_session<P>(
         &self,
@@ -842,10 +1013,19 @@ impl AgentSpec {
         session: &mut TurnSession,
         prompt: Prompt,
     ) -> Result<TurnResult, TurnError>;
+    pub async fn run_once_with_context<P>(
+        &self,
+        provider: &P,
+        context: &RequestContext,
+        prompt: Prompt,
+    ) -> Result<AgentRun, TurnError>;
 }
 ```
 
 - `AgentSpec` 持有 `Arc<dyn HistoryPolicy>`；一次 `run_once` 使用新的 `TurnSession::in_memory_with_policy(...)`，不跨调用泄漏状态。
+- `AgentSpecBuilder` 也提供 `with_history_policy`、`with_summarizer` 和 §8.9 的 K1 旋钮；`AgentSpec` 的 copy-with 方法只用于已构建的 spec。
+- `run_once_with_session` 使用 session 自带的策略；`AgentSpec` 的 policy 只用于 `run_once` 新建的 session。两者不一致时以 session 为准。
+- `AgentBuilder::with_history` 被移除：新模型下 History 必须由日志派生。已有消息要么在构造时写成 `UserMessage`/`AssistantMessage` 事件，要么继续留在旧 API（0.2 不支持两者混用）。
 - 工作流 subagent 每次独立 session（独立日志），满足隔离。
 - `AgentRun` / `StructuredAgentRun` 继续返回 `history`；需要事件日志的宿主用 `run_once_with_session`。
 
@@ -853,6 +1033,8 @@ impl AgentSpec {
 
 - `AgentEvent` 仍是观察者契约与 `stream-json` 载荷，**不**把 `EventLog` 的事件直接暴露给终端消费者。
 - J1 不新增 `AgentEvent` 变体；K1 的 `TurnObserver::on_event` 增加 `&RequestContext` 参数。
+- 当前 `AgentEvent` 没有 `ApprovalRequested`。服务端审批按 §8.2 以 `Approver` 策略同步完成；如果以后需要人工在环的异步审批，再增加事件与挂起/恢复协议，不在 K1 范围。
+- 摘要调用的 usage 也发 `AgentEvent::Usage`（§8.8），宿主计费不需要读内核内部。
 - 宿主若要做审计，读 `EventLog` 或实现一个 observer；两者职责不同：日志是事实，事件是实时流。
 
 ---
@@ -865,8 +1047,8 @@ impl AgentSpec {
 
 | crate | 改动 |
 | --- | --- |
-| `agnes-history` | `Seq` / `Event` / `StoredEvent` / `EventLog` / `InMemoryEventLog` / `History` 物化模型 / `HistoryEntry` / `EntrySource` / `EventLogError` |
-| `agnes-turn` | `TurnSession`；`HistoryPolicy` trait；`Trigger` / `MaterializeRequest` / `Projection` / `ProjectedSource` / `SeqRange` / `ContextError`；`RawHistoryPolicy`；引擎 append/stream/flush；`TurnAborted` + 快照；`TurnError::{Store, Context}`；`History` 替换与尾追加 |
+| `agnes-history` | `Seq` / `Event` / `DownstreamEvent` / `StoredEvent`（含 `recorded_at_millis`）/ `EventLog` / `InMemoryEventLog` / `History` 物化模型 / `HistoryEntry` / `EntrySource` / `EventLogError` |
+| `agnes-turn` | `TurnSession`（`resume`/`reload`）；`HistoryPolicy` trait；`Trigger` / `MaterializeRequest` / `Projection` / `ProjectedSource` / `SeqRange` / `ContextError`；`RawHistoryPolicy`；引擎 append/stream/flush；`TurnAborted { reason }` + 快照；`TurnError::{Store, Context}`；`History` 替换与尾追加（§4.3） |
 | `agnes-agent` | `Agent` 持有 `TurnSession`；`AgentSpec` 默认 raw 策略；one-shot 新 session |
 | `agnes-cli` | 内部适配 `History` 新 API；行为不变 |
 
@@ -879,13 +1061,21 @@ impl AgentSpec {
 | 成功事件序列 | TurnStarted…TurnFinished；`turn_start` 匹配 |
 | provider 失败 | TurnAborted；History 回快照；usage 保留 |
 | 工具失败 | tool_result error；turn 继续；日志记录 |
-| 恢复 | 新 History + raw policy 重放 = 原消息序列 |
+| 恢复 | `TurnSession::resume` 后 History = 全量重放；`latest_seq > materialized_through` 时 `run` 先恢复，不丢日志 |
+| 尾追加重建 | 有缺口时不推进 `materialized_through`；重建不重复当前 prompt |
+| 恢复后失败 | snapshot 是恢复后的 History；失败回滚不丢旧会话 |
+| restore 不摘要 | `restore` 期间 `Summarizer` 调用次数为 0；`resume`/`reload` 签名不带 provider |
+| 恢复检查点 | 最新 `kernel.compaction@v1` 决定基线；旧检查点不生效；未知 `policy_version` 全量重放 |
+| 时间戳 | `StoredEvent.recorded_at_millis` 单调不减 |
+| abort 原因 | `TurnAborted.reason` 可为空；物化跳过区间不受影响 |
+| usage 下游 | 每次 provider 返回后有 `kernel.usage@v1`；未知 kind 被 raw policy 忽略 |
 | 增量 | `materialized_through` 推进；第二次无事件可读 |
 | 未终止 turn | 非当前 turn 丢弃；当前 turn 保留 |
 | aborted 区间 | 区间内消息与 Downstream 全部跳过 |
 | store 注入失败 | `TurnError::Store`；快照恢复 |
 | flush 边界 | 成功/失败各一次 |
 | one-shot/Agent | 每次独立日志；Agent 跨 turn 保留 |
+| 结构化修复轮 | 日志有两个 turn；`StructuredTurn` / 错误累计两轮 usage |
 
 ### 11.2 J1b：下游事件与投影校验
 
@@ -893,7 +1083,7 @@ impl AgentSpec {
 
 | crate | 改动 |
 | --- | --- |
-| `agnes-turn` | 投影校验；`Trigger::BudgetPressure` 的触发逻辑；测试用 `SummarizePrefixPolicy`（追加 `Downstream`、声明 `superseded`） |
+| `agnes-turn` | 投影校验；`Trigger::BudgetPressure` 的触发逻辑；`Summarizer` + `ProviderSummarizer`；`SummaryHistoryPolicy`（调用摘要、追加 `kernel.compaction@v1`、声明 superseded）；`restore` 投影校验 |
 | `agnes-history` | 无结构变化；补充 `Downstream` 回放测试 |
 
 **测试**
@@ -903,15 +1093,21 @@ impl AgentSpec {
 | 合法 raw 投影 | 接受 |
 | 重复/乱序 Event Seq | 拒绝 |
 | superseded 覆盖保留 Seq / 重叠 / 越界 | 拒绝 |
+| materialized_through 低于保留 Seq / 高于 latest_seq | 拒绝 |
 | 最新 prompt 缺失/改写/被替代 | 拒绝 |
 | 工具配对破坏 | 拒绝（缺结果/孤儿/错 id） |
 | 非法 Appended 索引 | 拒绝 |
+| 注入核心事件 | 类型系统保证：`appended` 只接受 `DownstreamEvent` |
+| 未知 Downstream | raw policy 忽略，不报错 |
+| 策略切换 | raw 接旧摘要日志时重新展开原文；消息序列仍是合法上下文 |
 | 当前 turn 内容不等 | 拒绝 |
 | Downstream 摘要前放且 Seq 较大 | 接受 |
-| 端到端压缩 | 日志有 summary；History = summary + tail；恢复一致 |
+| 端到端压缩 | 日志有 `kernel.compaction@v1`；History = summary + tail；恢复只读最新检查点，不重新摘要；`Projection.usage` 计入 turn |
 | mid-turn 压缩后失败 | TurnAborted；恢复跳过 summary |
 | 摘要 usage | 计入 turn |
-| 摘要 provider 失败 | `ContextError::Policy` → `TurnError::Context` |
+| 摘要能力失败 | `ContextError::Policy` → `TurnError::Context` |
+| 摘要溢出重试 | `SummarizeError::Overflow` 裁旧消息后重试，次数有界 |
+| restore 写入 | `appended` 非空或 `usage` 非 0 的恢复投影被拒绝（规则 8） |
 
 ### 11.3 K1：运行时护栏
 
@@ -923,8 +1119,8 @@ impl AgentSpec {
 | `agnes-tool` | `Tool::call/preview`、`Approver::approve` 加 context；`ToolError::{External, Timeout, Cancelled}`；`name/description -> &str` |
 | `agnes-turn` | `TurnObserver::on_event` 加 context；`HistoryPolicy::materialize` 加 context；turn/tool timeout；取消；工具结果上限；`TurnBudget`；`TurnError::{DeadlineExceeded, Cancelled, BudgetExceeded}`；`ToolCallRecord.truncated` |
 | `agnes-provider` | `ProviderError::is_retryable`；`Status.retry_after`；`default_client()`；`with_client()` |
-| `agnes-agent` | context 透传；`run_turn_with_context` / `run_once_with_context`；re-export `RequestContext` |
-| `agnes-workflow` | subagent 取消传播；重试分类去重 |
+| `agnes-agent` | context 透传；`run_turn_with_context` / `run_once_with_context`；re-export `RequestContext`；`AgentSpec` / `AgentSpecBuilder` 增加 §8.9 的旋钮 setter |
+| `agnes-workflow` | subagent 取消传播（`SubagentRunner::run` 带 context）；重试分类去重 |
 | `agnes-cli` | 适配新签名；SIGINT → `Cancellation` |
 
 **测试**
@@ -933,11 +1129,13 @@ impl AgentSpec {
 | --- | --- |
 | context 透传 | Tool/Approver/Observer/Policy 拿到同一 context |
 | deadline | turn 中止；History 回滚 |
+| 审批/摘要超时 | approver 等待受 deadline 约束；摘要取消 → `TurnError::Context` |
 | cancellation | provider/工具中取消；中止 |
 | 工具 timeout | 作为 tool_result 错误；turn 继续 |
-| 64 KiB cap | 截断并标注 |
-| 预算 | 可选；默认无限制 |
-| retryable | 408/429/5xx/transport/stream 分类；retry_after |
+| 64 KiB cap | 截断并标注；日志存截断文本 |
+| 预算 | 可选；默认无限制；轮数仍走 `TooManyIterations` |
+| retryable | 408/425/429/5xx/transport 分类；stream 见 delta 后不重试；retry_after |
+| 配置出口 | 通过 `AgentSpecBuilder` 设置的 timeout/budget/cap 在引擎上生效 |
 | 共享 client | `with_client` 生效 |
 | workflow/CLI | 取消传播；第一次 Ctrl-C 回 REPL |
 
@@ -960,7 +1158,7 @@ impl AgentSpec {
 
 ### 11.5 提交顺序与门禁
 
-1. `事件溯源契约与 J1/K1 计划`（本文）
+1. `事件溯源契约与 J1/K1 计划（含 2026-12-11 审阅修订）`（本文）
 2. `EventLog 与物化 History（J1a）`
 3. `下游事件、投影校验与压缩策略（J1b）`
 4. `请求上下文、超时取消与预算（K1）`
@@ -980,9 +1178,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 - 版本升到 0.2；不提供旧签名兼容层。
 - `TurnEngine::run` 的 `&mut History` 改为 `&mut TurnSession`；`History` 的内部形状与 `push_*`/`truncate`/`Marker` 变化。CLI、Agent、工作流同步改。
-- `Tool::name/description -> &str`、`Tool::call/preview`、`Approver::approve`、`TurnObserver::on_event`、`HistoryPolicy::materialize` 在 K1 一次性破坏。
-- `AgentEvent` 的 NDJSON 契约不变；J1 不新增事件。
+- `Tool::name/description -> &str`、`Tool::call/preview`、`Approver::approve`、`TurnObserver::on_event` 在 K1 一次性破坏；`HistoryPolicy::{restore, materialize}`、`Trigger`、`PolicyCapabilities`、`TurnSession::resume`/`reload` 在 0.2 破坏（见下）。
+- `AgentEvent` 的 `non_exhaustive` 契约不变；J1b 新增 `CompactionStarted` / `CompactionFinished`，旧观察者无需改动。
 - `History` 不再是持久化格式；持久化契约是 `EventLog`。
+- 0.2 的事件形状变化：`StoredEvent.recorded_at_millis`、`Event::Downstream(DownstreamEvent)`、`TurnAborted { reason }`、`Seq::get`。没有旧版本日志需要迁移（0.1 尚未实现事件日志）。
+- `Projection.appended` 从 `Vec<Event>` 改为 `Vec<DownstreamEvent>`；`Projection` 增加 `materialized_through`；`MaterializeRequest` 增加 `last_input_tokens` / `context_window`。
+- `TurnSession::resume` / `reload` 是新增入口，且不再接收 provider；`AgentBuilder` 增加 `with_event_log` / `with_history_policy` / `with_summarizer` / `with_session`，移除 `with_history`（History 必须由日志派生）。`AgentSpec` / `AgentSpecBuilder` 增加 `with_summarizer`；`HistoryPolicy` 不再接收 `&dyn Provider`，改为 `PolicyCapabilities`。
 - 前置文档 v1 的 Q1–Q32 决策不变；本文只影响内核路径，CLI 接入节奏不变。
 - 前置文档 Q6（首个非只读工具后禁用整轮重试）继续有效。
 - 前置文档 §5.2/§5.3 的 `Approver`/`Tool` 签名是 v1 评审版本；本文 §8.2 是 K1 目标契约，冲突处以本文为准。
@@ -991,8 +1192,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 ## 13. 未决事项
 
-1. 精确 token 估算：启发式 + usage 校准，还是引入 tokenizer。
-2. 模型上下文窗口表由内核维护还是宿主传入（前置文档 Q4 未决）。
+1. 精确 token 估算：J1b 先用最近一次 `usage.input_tokens` 与 `context_budget` 的简单比较；是否引入 tokenizer/校准留到 K2。
+2. 模型上下文窗口表由内核维护还是宿主传入（前置文档 Q4 未决）；K1 之前由宿主填 `context_window`。
 3. 是否在 K2 提供持久化 `EventLog` 参考实现，还是只留 trait。
 4. 物化快照的落点与失效策略（事件日志仍是事实）。
 5. 同一会话并发请求的宿主方案：进程内锁、分布式租约，还是队列。
@@ -1005,6 +1206,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 ---
 
 ## 附录 A：关键文件索引
+
+> 行号会随代码演进漂移；以符号名和文件为准。
 
 | 主题 | 文件 |
 | --- | --- |
