@@ -1,66 +1,78 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+本文件为 Claude Code 在本仓库中处理代码时提供指引。
 
-## Commands
+## 命令
 
-The `anthropic` and `openai` provider features are **off by default**, so use `--all-features` for full checks:
+`anthropic` 和 `openai` provider 特性**默认关闭**，完整检查请使用 `--all-features`：
 
-- Build: `cargo build --workspace --all-features`
-- Format: `cargo fmt --all`
-- Lint (CI gate): `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- Test all: `cargo test --workspace --all-features`
-- Single test: `cargo test -p agnes-turn streams_deltas -- --nocapture`
-- Docs (CI gate): `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`
-- Run the CLI: `cargo run -p agnes-cli -- <args>` (binary name is `agnes`)
-- Offline smoke test: `cargo run -q -p agnes-cli -- --provider mock --print "hi"`
+- 构建：`cargo build --workspace --all-features`
+- 格式化：`cargo fmt --all`
+- Lint（CI 门禁）：`cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- 运行全部测试：`cargo test --workspace --all-features`
+- 单个测试：`cargo test -p agnes-turn streams_deltas -- --nocapture`
+- 文档（CI 门禁）：`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`
+- 运行 CLI：`cargo run -p agnes-cli -- <args>`（二进制名为 `agnes`）
+- 离线冒烟测试：`cargo run -q -p agnes-cli -- --provider mock --print "hi"`
 
-CI (`.github/workflows/ci.yml`) runs fmt check, clippy with `-D warnings`, the full test suite, and rustdoc with warnings denied. Workspace lints live in the root `Cargo.toml`; `clippy.toml` sets `max-fn-params-bools = 0`, so public APIs use enums or separate methods instead of `bool` parameters.
+CI（`.github/workflows/ci.yml`）会执行 fmt 检查、带 `-D warnings` 的 clippy、完整测试套件，以及将警告视为错误的 rustdoc。工作区 lint 配置位于根 `Cargo.toml`；`clippy.toml` 设置 `max-fn-params-bools = 0`，因此公共 API 使用枚举或独立方法，而不是 `bool` 参数。
 
-## Version control: jj
+## 版本控制：jj
 
-The repository is a git repo, but work is committed with **jj** (`.jj/`). `@` is the working-copy commit and `@-` its parent.
+本仓库是 git 仓库，但提交使用 **jj**（`.jj/`）。`@` 是工作副本提交，`@-` 是其父提交。
 
-- Inspect with `jj status` / `jj log`.
-- Commit only the paths that belong to the change: `jj commit -m "..." <paths>`. Changes outside those paths stay in the new working-copy commit.
-- Do not use `git commit`/`checkout`/`reset`; they bypass jj's working-copy model. Keep unrelated dirty files (for example a stray deleted document) out of commits.
+- 用 `jj status` / `jj log` 查看状态。
+- 只提交属于本次改动的路径：`jj commit -m "..." <paths>`。这些路径之外的改动会留在新的工作副本提交中。
+- 不要使用 `git commit`/`checkout`/`reset`；它们会绕过 jj 的工作副本模型。把无关的脏文件（例如误删的文档）排除在提交之外。
 
-## Architecture
+## 架构
 
-Dependency direction, leaf to top:
+依赖方向，从叶子到顶层：
 
-`agnes-message` → `agnes-provider`, `agnes-tool`, `agnes-history`, `agnes-skill` → `agnes-turn` → `agnes-agent` → `agnes-workflow` → `agnes-workflow-preset` → `agnes-cli`
+`agnes-message` → `agnes-provider`、`agnes-tool`、`agnes-history`、`agnes-skill` → `agnes-turn` → `agnes-agent` → `agnes-workflow` → `agnes-workflow-preset` → `agnes-cli`
 
-- **`agnes-message`**: provider-agnostic `Message`, `ContentBlock`, `Context`, `Prompt`, `ToolSpec`, and IDs. Uses a compact string type; never depends on a provider crate.
-- **`agnes-provider`**: object-safe `Provider` trait (`complete` plus streaming `complete_stream` over SSE), `CompletionRequest` (borrows model override, system blocks, history view, tools, token budget, optional schema), `ProviderCapabilities`, `MockProvider`, and `ProviderBackend` for runtime selection. Anthropic and OpenAI-compatible backends share `http.rs` and `sse.rs`.
-- **`agnes-tool`**: `Tool` trait and `ToolRegistry` (validates names once at construction). File tools resolve every path through `Workspace`, which canonicalizes roots and rejects `..`/symlink escapes — a path policy, not a sandbox. Tools declare `is_read_only` / `requires_approval` and can return a `ToolPreview` (text or diff). `Bash` runs under `bash -c` with a process-group kill, 120 s default timeout, and 30 KB output cap.
-- **`agnes-history`**: append-only `History`; `Context` is a borrowed read-only view for providers; `mark`/`truncate` support turn rollback.
-- **`agnes-turn`**: `TurnEngine` runs the tool-use loop. Each request carries the model override, system blocks (≥2000 bytes marked cacheable), tools, token budget, and schema. It emits `AgentEvent`s to a `TurnObserver`, gates mutating tools through an `Approver`, enforces a stall timeout, and on failure truncates history back to the turn start while reporting accumulated `Usage`.
-- **`agnes-agent`**: `Agent` = provider + `AgentSpec` + persistent `History` (used by the CLI REPL). `AgentSpec` is a reusable one-shot configuration that runs with a fresh history (used by workflows). Structured output generates a JSON Schema with `schemars` and allows one repair turn.
-- **`agnes-workflow`**: `WorkflowContext` runs isolated subagents against an `AgentSpec` with limits, bounded `pipeline` fan-out, cancellation, retry/backoff, stats, and events. `agent` goes through the `SubagentRunner` seam (`AgentSpecRunner` is the default). A failed attempt is retried only if no non-read-only tool started, since a retry reruns the turn. Also holds the author surface — `Workflow`/`ErasedWorkflow`, `WorkflowRegistry` — and the write-only `RunLog` (`run.json` + `events.jsonl`, timestamped with `jiff`).
-- **`agnes-workflow-preset`**: the repository's preset workflows and the explicit `register_all(&mut WorkflowRegistry)` entry point. Ships `review-files`; add new presets here.
-- **`agnes-cli`**: composition root. `main.rs` assembles provider, tools, approver, observer, agent, and workflow registry; `workflows.rs` holds `WorkflowRunner` and the main-agent `Workflow` tool (registered only with `--workflows`); `config.rs` holds layered settings; `provider.rs` maps environment to a backend; `approver.rs` implements permission modes; `observer.rs` forwards events to a rendering task through an unbounded channel (with an explicit flush barrier).
+- **`agnes-message`**：与 provider 无关的 `Message`、`ContentBlock`、`Context`、`Prompt`、`ToolSpec` 和 ID。使用紧凑的字符串类型；绝不依赖 provider crate。
+- **`agnes-provider`**：对象安全的 `Provider` trait（`complete` 以及基于 SSE 的流式 `complete_stream`）、`CompletionRequest`（借用模型覆盖、system 块、历史视图、工具、token 预算、可选 schema）、`ProviderCapabilities`、`MockProvider`，以及用于运行时选择的 `ProviderBackend`。Anthropic 与 OpenAI 兼容后端共用 `http.rs` 和 `sse.rs`。
+- **`agnes-tool`**：`Tool` trait 与 `ToolRegistry`（构造时一次性校验名称）。文件工具的所有路径都经 `Workspace` 解析，后者规范化根目录并拒绝 `..`/符号链接逃逸——这是路径策略，不是沙箱。工具声明 `is_read_only` / `requires_approval`，并可返回 `ToolPreview`（文本或 diff）。`Bash` 在 `bash -c` 下运行，支持进程组终止、默认 120 秒超时和 30 KB 输出上限。
+- **`agnes-history`**：只追加的 `History`；`Context` 是供 provider 使用的借用只读视图；`mark`/`truncate` 支持轮次回滚。
+- **`agnes-turn`**：`TurnEngine` 运行工具使用循环。每个请求携带模型覆盖、system 块（≥2000 字节标记为可缓存）、工具、token 预算和 schema。它向 `TurnObserver` 发送 `AgentEvent`，通过 `Approver` 管控变更类工具，强制执行停滞超时；失败时把历史截断回轮次起点，同时报告累计的 `Usage`。
+- **`agnes-agent`**：`Agent` = provider + `AgentSpec` + 持久 `History`（供 CLI REPL 使用）。`AgentSpec` 是可复用的一次性配置，使用全新历史运行（供工作流使用）。结构化输出用 `schemars` 生成 JSON Schema，并允许一次修复轮。
+- **`agnes-workflow`**：`WorkflowContext` 依据 `AgentSpec` 运行隔离子代理，支持限制、有界 `pipeline` 扇出、取消、重试/退避、统计和事件。`agent` 经由 `SubagentRunner` 接缝（默认 `AgentSpecRunner`）。仅当没有非只读工具启动过才会重试失败的尝试，因为重试会重新运行该轮。这里还包含作者接口——`Workflow`/`ErasedWorkflow`、`WorkflowRegistry`——以及只写的 `RunLog`（`run.json` + `events.jsonl`，用 `jiff` 打时间戳）。
+- **`agnes-workflow-preset`**：本仓库的预设工作流，以及显式的 `register_all(&mut WorkflowRegistry)` 入口。内置 `review-files`；新预设加在这里。
+- **`agnes-cli`**：组合根。`main.rs` 组装 provider、工具、审批器、观察者、agent 和工作流注册表；`workflows.rs` 持有 `WorkflowRunner` 和主 agent 的 `Workflow` 工具（仅在 `--workflows` 时注册）；`config.rs` 持有分层配置；`provider.rs` 把环境映射到后端；`approver.rs` 实现权限模式；`observer.rs` 通过无界 channel 把事件转发给渲染任务（带有显式 flush 屏障）。
 
-### Turn semantics worth knowing
+### 值得了解的轮次语义
 
-- A failed turn rolls history back to the turn start; tool side effects are not undone.
-- Tool failures are returned to the model as `tool_result` text and the turn continues.
-- `AgentEvent` is the observer contract (also the `stream-json` payload); observers run inline on the turn task and must be cheap — forward to a channel, don't do terminal/file/network I/O.
-- There is no provider fallback: the configured backend either answers or the turn fails.
+- 轮次失败会把历史回滚到轮次起点；工具副作用不会撤销。
+- 工具失败会以 `tool_result` 文本返回给模型，轮次继续。
+- `AgentEvent` 是观察者契约（也是 `stream-json` 的载荷）；观察者在轮次任务上内联运行，必须廉价——只转发到 channel，不要做终端/文件/网络 I/O。
+- 没有 provider 回退：配置的后端要么应答，要么该轮失败。
 
-### CLI configuration
+### CLI 配置
 
-Precedence: **CLI flags > environment > nearest `.agnes/config.toml` (searched upward) > defaults**. `.env` is loaded at startup via `dotenvy` and is gitignored.
+优先级：**CLI 参数 > 环境变量 > 最近的 `.agnes/config.toml`（向上查找）> 默认值**。`.env` 在启动时通过 `dotenvy` 加载，且已被 gitignore。
 
-- Provider selection: `AGNES_PROVIDER=mock|anthropic|openai`. With no provider and no Anthropic credentials the CLI uses `MockProvider`.
-- Anthropic: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_CUSTOM_HEADERS`.
-- OpenAI-compatible: `OPENAI_API_KEY` (optional, for local servers), `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), `OPENAI_MODEL` (required unless `AGNES_MODEL` is set), `OPENAI_CUSTOM_HEADERS`.
-- Permission modes: `plan`/`read-only` deny mutating tools; `workspace-write` auto-allows `Write`/`Edit` and asks for the rest; `danger` allows everything. Headless runs (`--print` or non-TTY stdin) cannot prompt, so other mutating tools require `--allow-tool NAME` or `danger`.
-- Output formats: `text` (default), `json` (one turn-result object), `stream-json` (one NDJSON event per line).
-- Workflows: `agnes workflow list [--json]` and `agnes workflow run NAME [--args JSON | --args-file FILE] [--json]`. Run logs go to `--run-dir` / `AGNES_RUN_DIR` (default `.agnes/runs`, gitignored). The main agent's `Workflow` tool is off unless `--workflows` (or `workflows = true` in the project file) is set, and each run needs one tool approval.
+- Provider 选择：`AGNES_PROVIDER=mock|anthropic|openai`。没有 provider 且没有 Anthropic 凭据时，CLI 使用 `MockProvider`。
+- Anthropic：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`、`ANTHROPIC_CUSTOM_HEADERS`。
+- OpenAI 兼容：`OPENAI_API_KEY`（可选，用于本地服务器）、`OPENAI_BASE_URL`（默认 `https://api.openai.com/v1`）、`OPENAI_MODEL`（除非设置了 `AGNES_MODEL`，否则必填）、`OPENAI_CUSTOM_HEADERS`。
+- 权限模式：`plan`/`read-only` 拒绝变更类工具；`workspace-write` 自动允许 `Write`/`Edit`，其余会询问；`danger` 允许一切。无头运行（`--print` 或非 TTY stdin）无法提示，因此其他变更类工具需要 `--allow-tool NAME` 或 `danger`。
+- 输出格式：`text`（默认）、`json`（一个轮次结果对象）、`stream-json`（每行一个 NDJSON 事件）。
+- 工作流：`agnes workflow list [--json]` 和 `agnes workflow run NAME [--args JSON | --args-file FILE] [--json]`。运行日志写入 `--run-dir` / `AGNES_RUN_DIR`（默认 `.agnes/runs`，已 gitignore）。主 agent 的 `Workflow` 工具默认关闭，除非设置 `--workflows`（或项目文件中的 `workflows = true`）；每次运行需要一次工具审批。
 
-## Design document
+## 设计文档
 
-`docs/agent-cli-and-workflow-review.md` is the frozen v1 design and decision log. v1 = S1 (turn seams) + S2 (CLI harness) + S3-light (workflows), all implemented: `Workflow` trait/registry, `agnes workflow list/run`, the main-agent `Workflow` tool, and write-only run logs. Read it before changing public interfaces or adding features outside the current stage.
+`docs/agent-cli-and-workflow-review.md` 是冻结的 v1 设计与决策日志。v1 = S1（轮次接缝）+ S2（CLI 承载层）+ S3-light（工作流），均已实现：`Workflow` trait/注册表、`agnes workflow list/run`、主 agent 的 `Workflow` 工具，以及只写运行日志。修改公共接口或添加当前阶段之外的功能前，请先读它。
 
-`docs/backend-agent-kernel.md` is the backend-embedding requirement and event-sourced kernel contract: `EventLog` as the durable source of truth, materialized `History`, extensible `HistoryPolicy`, request context, timeouts/cancellation, budgets, and retry classification. J1a/J1b/K1 are planned but not yet implemented; the current code still uses the in-memory `History` and `truncate` rollback. Read it before changing `Tool`, `TurnEngine`, `History`, or `ProviderError` signatures.
+`docs/backend-agent-kernel.md` 是后端嵌入需求与事件溯源内核契约：`EventLog` 作为持久事实来源、物化 `History`、可扩展 `HistoryPolicy`、请求上下文、超时/取消、预算与重试分类。J1a/J1b/K1 已规划但尚未实现；当前代码仍使用内存 `History` 和 `truncate` 回滚。修改 `Tool`、`TurnEngine`、`History` 或 `ProviderError` 签名前，请先读它。
+
+`DESIGN.md` 是项目的架构设计准则：分层与依赖方向、事件溯源的事实/读模型拆分、`HistoryPolicy`/`Summarizer` 能力边界、工具与工作流规则、护栏，以及宿主/内核边界。它刻意不包含代码、API 签名、状态或实现步骤。上面两份文档是决策日志；当它们与 `DESIGN.md` 冲突时，以架构准则为准。实现计划位于 `docs/plans/`（先看 `J1a.md`）。修改 `HistoryPolicy`、`Summarizer`、`TurnSession` 或事实/读模型拆分前，请先读 `DESIGN.md`。
+
+## Agent skills
+
+### 问题跟踪
+
+Issues 和规格文档以 Markdown 文件存放在 `.scratch/<feature>/` 下。见 `docs/agents/issue-tracker.md`。
+
+### 领域文档
+
+单上下文布局：根目录 `GLOSSARY.md` + `docs/adr/`。见 `docs/agents/domain.md`。
