@@ -5,6 +5,7 @@
 > 决策来源：本轮设计评审与逐项确认（Q1–Q32）
 > 范围：`agnes-*` 全部 crate，以及 HEAD 中的 `docs/workflow-design.md`
 > 目标：用本项目实现 agent CLI，v1 支持「手动编写工作流」；「agent 编写自动化工作流」放 v2
+> 后续：后端服务嵌入需求与事件溯源内核契约见 `docs/backend-agent-kernel.md`；本文 v1 决策保持不变
 
 ---
 
@@ -426,6 +427,8 @@ pub trait SubagentRunner: Send + Sync {
 
 - agent 在会话内编写并执行工作流：JSON DSL（推荐默认）或嵌入式 JS（表达力不足时）。
 - 沙箱、Bedrock/Vertex、plugins/marketplace。
+
+> 后端服务嵌入需求会把 `EventLog`、上下文压缩、`tracing`、USD 预算中的一部分提前到内核 J1/K1；`SessionStore` 的角色由 `EventLog` 承担。CLI 接入节奏不变。见 `docs/backend-agent-kernel.md`。
 
 ---
 

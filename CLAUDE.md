@@ -62,3 +62,5 @@ Precedence: **CLI flags > environment > nearest `.agnes/config.toml` (searched u
 ## Design document
 
 `docs/agent-cli-and-workflow-review.md` is the frozen v1 design and decision log. v1 = S1 (turn seams) + S2 (CLI harness) + S3-light (workflows), all implemented: `Workflow` trait/registry, `agnes workflow list/run`, the main-agent `Workflow` tool, and write-only run logs. Read it before changing public interfaces or adding features outside the current stage.
+
+`docs/backend-agent-kernel.md` is the backend-embedding requirement and event-sourced kernel contract: `EventLog` as the durable source of truth, materialized `History`, extensible `HistoryPolicy`, request context, timeouts/cancellation, budgets, and retry classification. J1a/J1b/K1 are planned but not yet implemented; the current code still uses the in-memory `History` and `truncate` rollback. Read it before changing `Tool`, `TurnEngine`, `History`, or `ProviderError` signatures.
