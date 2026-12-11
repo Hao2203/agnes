@@ -21,7 +21,7 @@
 
 | 层 | 类型 | 职责 | 生命周期 |
 | --- | --- | --- | --- |
-| 事实层 | `EventLog` / `Event` / `Seq` | 追加式记录全部事件，唯一事实来源 | 会话级；宿主提供，默认内存 |
+| 事实层 | `EventReader` / `EventWriter` / `Event` / `Seq` | 追加式记录全部事件，唯一事实来源；读写分离 | 会话级；宿主提供，默认内存 |
 | 读模型 | `History` | 物化后的上下文来源，只保留能派生上下文的条目 | 内存；可快照、可恢复 |
 | 策略 | `HistoryPolicy` | 无状态；流式读日志，输出新的 `History` 投影 | `Arc` 共享，可替换 |
 
@@ -29,7 +29,7 @@
 
 ### 三条主线
 
-1. **事实层可持久化**：`EventLog` 一次写一条、`flush` 作为持久化边界、Stream 读取。默认 `InMemoryEventLog`，宿主可实现 SQL/Redis/file。服务端每请求用 `TurnSession::resume` 从日志恢复（§10.1）。
+1. **事实层可持久化**：`EventWriter` 一次写一条、`flush` 作为持久化边界；`EventReader` 提供增量流。默认 `InMemoryEventLog` 同时实现两者，宿主可分别实现 SQL/Redis/file。服务端每请求用 `TurnSession::resume` 从日志恢复（§10.1）。
 2. **上下文可派生、可裁剪**：`History` 只是物化读模型；`HistoryPolicy` 决定保留、摘要、替代哪些事件，压缩状态以 `Downstream` 事件写回日志。恢复以日志为准，尾追加不得跨过缺口（§4.3）。
 3. **运行时受控**：`RequestContext`（trace/deadline/cancellation/extensions）贯穿 Tool、Approver、Observer；turn 超时/取消、工具超时、工具结果上限、token 预算、错误分类与共享 HTTP 客户端。
 
@@ -41,7 +41,7 @@ HTTP 服务框架、鉴权、限流、计费、租户模型、RAG/向量库、SQ
 
 | 阶段 | 目标 | 是否破坏 API |
 | --- | --- | --- |
-| **J1a** | `EventLog` + 核心事件 + 物化 `History` + `TurnSession::resume` + 默认 raw 策略 + `TurnAborted` 回滚 + Agent/引擎集成 | 是（0.2） |
+| **J1a** | `EventReader`/`EventWriter` + 核心事件 + 物化 `History` + `TurnSession::resume` + 默认 raw 策略 + `TurnAborted` 回滚 + Agent/引擎集成 | 是（0.2） |
 | **J1b** | `Downstream` 事件 + 投影校验 + 预算触发 + 假压缩策略端到端 | 增量 |
 | **K1** | `RequestContext`、Tool/Approver/Observer 签名、超时/取消、结果上限、预算、错误分类、共享 client、工作流/CLI 取消 | 是（0.2） |
 | **K2** | 反应式 `ContextOverflow` 压缩、`RetryingProvider`、prompt 缓存、tracing、工具筛选 | 增量 |
@@ -56,7 +56,7 @@ HTTP 服务框架、鉴权、限流、计费、租户模型、RAG/向量库、SQ
 ```
 HTTP 请求
   → 鉴权：得到 tenant / user / session
-  → 选定或创建该会话的 EventLog
+  → 选定或创建该会话的事件存储（读端 + 写端）
   → 载入/物化 History（策略从日志流式读取）
   → 组装本次可用工具（租户绑定的 DB 池、API 客户端、知识库检索）
   → 驱动 agent turn（流式事件推给 SSE/WebSocket）
@@ -79,7 +79,7 @@ HTTP 请求
 | 多步分析 | 单 agent 工具循环，或固定 `Workflow` 流水线 | 已具备 |
 | 结果整形 | 结构化输出（表格/图表数据/结论） | `run_turn_as` |
 | 大结果控制 | 工具结果上限、分页、行数限制 | K1 引擎级上限 + 工具内部策略 |
-| 长分析会话 | 历史持久化、上下文压缩 | `EventLog` + `HistoryPolicy` |
+| 长分析会话 | 历史持久化、上下文压缩 | `EventReader`/`EventWriter` + `HistoryPolicy` |
 | 成本控制 | turn 级 token 预算、超时 | K1 |
 
 **客服**
@@ -90,7 +90,7 @@ HTTP 请求
 | 知识库检索 | 自定义 `SearchKnowledge` 工具 | `Tool`；RAG 本身不在本项目 |
 | 工单/CRM 操作 | 自定义工具 + 审批策略 | `Tool` + `Approver` + 上下文 |
 | 意图/字段抽取 | 结构化输出 + 修复轮 | `run_turn_as` |
-| 会话恢复 | 持久化 `EventLog` + 策略物化 | 宿主实现 EventLog |
+| 会话恢复 | 持久化事件存储 + 策略物化 | 宿主实现读写端 |
 | 长会话上下文 | 压缩/摘要 | `HistoryPolicy` |
 | 租户隔离 | 上下文 + 工具内策略 | 内核只提供机制；隔离由宿主/工具保证 |
 | PII 与审计 | 事件脱敏、审计日志 | 事件可 serde；脱敏是宿主职责 |
@@ -112,8 +112,8 @@ HTTP 请求
 ### 1.4 宿主负责
 
 - HTTP/gRPC 入口、鉴权、租户解析、限流、计费。
-- 会话串行化：同一会话同一时间只有一个活跃 turn（内核的 `EventLog` 是单写者模型）。
-- 持久化 `EventLog` 的实现、键设计、加密、保留策略。
+- 会话串行化：同一会话同一时间只有一个活跃 turn（`EventWriter` 是单写者模型）。
+- 持久化事件存储的实现、键设计、加密、保留策略。
 - 数据库连接池、只读账号、行级安全、statement timeout、SQL 白名单。
 - 后端 API 的域名 allowlist、凭据管理、SSRF 防护、幂等键。
 - RAG/向量库、工单系统、CRM 集成。
@@ -138,12 +138,12 @@ HTTP 请求
 
 ---
 
-## 3. 事实层：EventLog
+## 3. 事实层：事件存储（读/写分离）
 
 ### 3.1 核心类型
 
 ```rust
-/// 单调递增的事件序号，1-based，由 EventLog 分配。
+/// 单调递增的事件序号，1-based，由写端分配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Seq(u64);
 
@@ -188,14 +188,28 @@ pub enum Event {
     TurnFinished { turn_start: Seq },
     /// turn 失败或被取消；物化时跳过 turn_start..本事件。
     ///
-    /// `reason` 是尽力而为的失败摘要，可能包含 provider 错误文本；
-    /// 宿主写入前可脱敏，也可以留空。
+    /// `category` 是尽力而为的类型化原因；崩溃导致事件未写出时缺失。
+    /// 恢复只依赖“区间已中止”这一边界，不依赖它。
+    /// `reason` 是细节摘要，可能包含 provider 错误文本；宿主写入前可脱敏。
     TurnAborted {
         turn_start: Seq,
+        category: Option<AbortCategory>,
         reason: Option<Text>,
     },
     /// 下游事件：内核不解释 kind/payload。
     Downstream(DownstreamEvent),
+}
+
+/// turn 中止原因的分类；best-effort，崩溃时可能缺失。
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AbortCategory {
+    Cancelled,
+    DeadlineExceeded,
+    BudgetExceeded,
+    TooManyIterations,
+    Provider,
+    Internal,
 }
 
 /// 下游事件的信封。`kind` 由写入方命名（建议带版本）；
@@ -208,54 +222,69 @@ pub struct DownstreamEvent {
 ```
 
 - 核心事件只表达“发生了什么消息/哪个 turn 开始或结束”，不表达“为什么压缩”“压缩成什么”。
+- `TurnAborted.category` 只做 best-effort 分类；恢复/物化只依赖 `TurnAborted` 或未完成尾部这一边界，不依赖 `category`。崩溃时事件可能完全没写出，`category` 缺失是正常的。
 - `Downstream` 的 `kind` 由策略或引擎命名（建议带版本，如 `compact.summary@v1`、`kernel.usage@v1`），`payload` 由写入方定义。内核只负责持久化与回放；未知 `kind` 必须被忽略。
 - 核心事件 serde 在核内；下游 payload 的版本/信封由写入方（策略或引擎）负责。**不要**把内核事件格式当成跨服务协议；但它是持久化格式，见 §3.7。
 
-### 3.2 trait
+### 3.2 trait：读与写分离
+
+公开异步接口使用 `async fn` / RPITIT，并声明 `Send`；需要运行时多态时，用私有的对象安全适配 trait + 公开句柄承载（见 `DESIGN.md` §16.1）。内核不定义合并的 `EventLog` trait。
 
 ```rust
-#[async_trait]
-pub trait EventLog: Send + Sync {
-    /// 追加一个事件，返回 store 分配的 Seq。
-    async fn append(&self, event: Event) -> Result<Seq, EventLogError>;
-
-    /// 持久化边界：调用返回后，appended 事件应当已经落盘。
-    async fn flush(&self) -> Result<(), EventLogError>;
-
+pub trait EventReader: Send + Sync {
     /// 正向流：只产出 seq > after 的事件，按 Seq 升序。
-    fn stream_from<'a>(&'a self, after: Seq)
-        -> BoxStream<'a, Result<StoredEvent, EventLogError>>;
+    fn stream_from(&self, after: Seq)
+        -> impl Future<Output = Result<EventStream, EventLogError>> + Send;
 
     /// 反向流：产出 seq < before 的事件（before 为 None 则从最新开始），按 Seq 降序。
-    fn stream_reverse<'a>(&'a self, before: Option<Seq>)
-        -> BoxStream<'a, Result<StoredEvent, EventLogError>>;
+    fn stream_reverse(&self, before: Option<Seq>)
+        -> impl Future<Output = Result<EventStream, EventLogError>> + Send;
 
-    /// 当前最新 Seq；空日志返回 None。
-    async fn latest_seq(&self) -> Result<Option<Seq>, EventLogError>;
+    /// 当前最新 Seq；空日志返回 Seq::ZERO。
+    fn latest_seq(&self) -> impl Future<Output = Result<Seq, EventLogError>> + Send;
 }
+
+pub trait EventWriter: Send + Sync {
+    /// 追加一个事件，返回 store 分配的 Seq。
+    fn append(&self, event: Event)
+        -> impl Future<Output = Result<Seq, EventLogError>> + Send;
+
+    /// 持久化边界：调用返回后，appended 事件应当已经落盘。
+    fn flush(&self) -> impl Future<Output = Result<(), EventLogError>> + Send;
+}
+
+pub type EventStream =
+    Pin<Box<dyn Stream<Item = Result<StoredEvent, EventLogError>> + Send>>;
 ```
+
+- 默认 `InMemoryEventLog` 同时实现两个 trait；`TurnSession` 持有 `EventReaderHandle` 与 `EventWriterHandle`。
+- 句柄是公开类型，内部持有私有的对象安全适配 trait（`DynEventReader` / `DynEventWriter`）；公开签名不出现 `#[async_trait]` 或私有 trait。
+- **read-your-writes**：注入同一 `TurnSession` 的读端必须能观察到写端已成功追加的序号；`latest_seq` 单调不减。跨进程或延迟副本不一致由宿主负责。
+- `latest_seq` 空日志返回 `Seq::ZERO`，使 `turn_start = latest_seq + 1` 无需分支。
 
 ### 3.3 写入语义
 
 - **一次一个事件**：`append` 只接受一个 `Event`，返回分配的 `Seq`。没有批量接口。
-- **可见性**：`append` 返回后，同一 store 实例的读者立即可见；`flush` 不改变可见性，只保证持久化。
+- **可见性**：写端 `append` 返回后，配对的读端必须立即可见（read-your-writes）；`flush` 不改变可见性，只保证持久化。
 - **时间戳**：store 在 `append` 时分配 `recorded_at_millis`；同一 store 内单调不减即可，不要求与 `Seq` 同源。
 - **持久化强度由实现决定**：`append` 可以同步落盘（更安全、更慢），也可以只写内存并由 `flush` 落盘。宿主若需要 turn 中途崩溃不丢事件，应让 `append` 自身持久化；即便如此，未完成的 turn 在恢复时仍按 aborted 处理（§6.4）。
 - **持久化边界**：引擎只在 turn 成功/失败边界调用 `flush`。崩溃可能丢失未 flush 的事件；该 turn 按未完成处理。
-- **单写者**：一个 `EventLog` 实例对应一个会话；同一时刻只有一个引擎在写。宿主负责串行化同一会话的并发请求；store 可以用内部锁或 CAS 实现，但内核不提供会话锁。
-- **`&self` + 内部可变性**：引擎写、策略读共享同一个 `Arc<dyn EventLog>`。默认 `InMemoryEventLog` 用 `std::sync::Mutex<Vec<StoredEvent>>`，`agnes-history` 不引入 tokio。
+- **单写者**：一个会话对应一对读/写端；同一时刻只有一个引擎在写。宿主负责串行化同一会话的并发请求；store 可以用内部锁或 CAS 实现，但内核不提供会话锁。
+- **`&self` + 内部可变性**：引擎持写端，策略只持读端。默认 `InMemoryEventLog` 用 `std::sync::Mutex<Vec<StoredEvent>>` 同时实现两者，`agnes-history` 不引入 tokio。
 
 ### 3.4 读取语义
 
 - `stream_from(after)` 用于增量物化：从上次 `materialized_through` 之后读。
 - `stream_reverse(before)` 用于定位策略自己最新的压缩记录：先找到最后一条 `Downstream`，再从其 `through + 1` 正向读，避免重启时全量重放。
-- 调用方按预算提前停止（`take_while` / `take`）；traits 不提供分页，流本身就是增量。
+- 调用方按预算提前停止（`take_while` / `take`）；接口不提供分页，流本身就是增量。
 - 流是**快照式**的：开始流式读取时看到的前缀不会被后续 `append` 改变；引擎在等待策略时不会写日志，因此一次物化看到的是一致的。
 - `latest_seq` 给校验提供上界；它不与流构成事务，只作为“当前已知的最新”。
+- **读端没有写方法**：策略只拿 `&EventReaderHandle`，在类型上无法写日志；它要追加的下游事件只能通过 `Projection.appended` 交给引擎。
 
 ### 3.5 默认实现与会话边界
 
 ```rust
+// InMemoryEventLog 同时实现 EventReader + EventWriter。
 pub struct InMemoryEventLog { /* Mutex<Vec<StoredEvent>> */ }
 
 impl InMemoryEventLog {
@@ -265,7 +294,8 @@ impl InMemoryEventLog {
 ```
 
 - `flush` 为 no-op（数据已在内存）。
-- 一个 `EventLog` 实例就是一个会话；内核**不**在事件里写 session/tenant ID。宿主要关联会话，就在构造/查找 `EventLog` 时按 session key 做，不改变事件形状。
+- 一个会话对应一对读/写端；内核**不**在事件里写 session/tenant ID。宿主要关联会话，就在构造/查找读写端时按 session key 做，不改变事件形状。
+- 默认场景下，`TurnSession::in_memory()` 用同一个 `Arc<InMemoryEventLog>` 同时充当读端和写端，天然满足 read-your-writes。
 - 进程重启后，内存日志丢失；这是本阶段的明确限制。持久化实现由宿主提供，K2 可附一个参考实现。
 
 ### 3.6 错误
@@ -283,14 +313,16 @@ pub enum EventLogError {
 }
 ```
 
-K1 只对 store 错误分类，不自动重试；宿主决定是整轮重试还是让请求失败。
+读端与写端共享同一个错误类型；宿主把底层读写错误映射进来。K1 只对 store 错误分类，不自动重试；宿主决定是整轮重试还是让请求失败。
 
 ### 3.7 序列化与版本
 
 - `Event`、`Seq`、`StoredEvent` 派生 serde；`Message` / `ContentBlock` / `Text` 已有 serde。
 - `History` **不**派生 serde，也不承诺落库格式；持久化的是事件日志，不是物化结果。
 - `Downstream` 的 `payload` 是 `serde_json::Value`；写入方自己负责版本字段与向后兼容。未知 `kind` 必须被忽略，这样策略切换和新 kind 不会破坏旧会话。
-- `Event` 是**持久化 schema**：新增变体是兼容的，修改/删除变体需要版本迁移。内核升级时要么保留读旧格式的路径，要么在宿主侧迁移；不要把旧的 0.x 日志当作可跨版本读取的格式。
+- `Event` 是**持久化 schema**，也是稳定契约；底层存储格式（JSONL/文件/表结构）不是协议，宿主不得把它当作跨服务协议。
+- 新增变体是兼容的，修改/删除变体需要版本迁移。内核升级时要么保留读旧格式的路径，要么在宿主侧迁移；不要把旧的 0.x 日志当作可跨版本读取的格式。
+- `TurnAborted.category` 是 best-effort；事件未写出时缺失，恢复把未完成尾部推断为中止。
 - 宿主若把事件转发到外部系统，自己在信封里加版本/来源。
 
 ---
@@ -350,7 +382,7 @@ impl History {
 - 引擎只有在**校验通过**后才用策略的 `Projection` 替换当前 `History`。
 - 失败时用 turn 起点的 `History::clone()` 恢复；这比按消息数截断正确，因为压缩可能重排了旧条目。
 - `History::clone()` 是 O(n)；长会话/大工具结果每 turn 复制一次。当前接受这个成本；K3 压测时再评估 Arc/持久化结构。
-- 读模型不跨进程共享；持久化由 `EventLog` 承担。
+- 读模型不跨进程共享；持久化由读/写端承担。
 
 ### 4.3 尾追加与缺口
 
@@ -367,23 +399,47 @@ impl History {
 ### 5.1 trait 与类型
 
 ```rust
-#[async_trait]
 pub trait HistoryPolicy: Send + Sync {
     /// 纯日志重放：不摘要、不追加事件。用于会话恢复与尾追加对账。
-    async fn restore(
+    fn restore(
         &self,
-        log: &dyn EventLog,
+        reader: &EventReaderHandle,
         request: RestoreRequest<'_>,
-    ) -> Result<Projection, ContextError>;
+    ) -> impl Future<Output = Result<Projection, ContextError>> + Send;
 
     /// turn 内物化：可以保留、摘要或替换，通过能力接口生成摘要。
-    async fn materialize(
+    fn materialize(
         &self,
         history: &History,
-        log: &dyn EventLog,
+        reader: &EventReaderHandle,
         request: MaterializeRequest<'_>,
         capabilities: PolicyCapabilities<'_>,
-    ) -> Result<Projection, ContextError>;
+    ) -> impl Future<Output = Result<Projection, ContextError>> + Send;
+}
+
+pub struct PolicyCapabilities<'a> {
+    /// 摘要能力；J1a 恒为 None，J1b 由宿主注入。
+    pub summarizer: Option<&'a SummarizerHandle>,
+    pub trace_id: &'a str,
+}
+
+pub trait Summarizer: Send + Sync {
+    fn summarize(&self, request: SummarizeRequest<'_>)
+        -> impl Future<Output = Result<Summary, SummarizeError>> + Send;
+}
+
+pub struct SummarizeRequest<'a> {
+    pub messages: &'a [Message],
+    pub model: &'a str,
+    pub max_output_tokens: u32,
+    /// 策略生成的稳定幂等键；宿主实现负责缓存/复用。
+    pub idempotency_key: &'a str,
+}
+
+pub struct Summary {
+    pub text: Text,
+    pub model: Text,
+    pub usage: Usage,
 }
 
 /// 恢复请求：没有 model、没有 provider，恢复不产生摘要。
@@ -456,10 +512,12 @@ pub struct SeqRange {
 }
 ```
 
-- 策略拿不到 `Provider`：`PolicyCapabilities` 只暴露 `Summarizer`（以及 K1 的 cancellation/deadline/trace）；摘要的实现（provider、工作流、外部服务）由宿主注入。完整类型与落地细节见根目录 `DESIGN.md` §3.5。摘要结果以 `kernel.compaction@v1` 下游事件写回日志；恢复只认最新检查点，不重新摘要（`DESIGN.md` §3.5）。
+- 策略拿不到 `Provider`：`PolicyCapabilities` 只暴露 `SummarizerHandle`（以及 K1 的 cancellation/deadline/trace）；摘要的实现（provider、工作流、外部服务）由宿主注入。完整类型与落地细节见根目录 `DESIGN.md` §3.5。摘要结果以 `kernel.compaction@v1` 下游事件写回日志；恢复只认最新检查点，不重新摘要（`DESIGN.md` §3.5）。
+- 策略只拿 `&EventReaderHandle`，**在类型上无法写日志**。它要追加的下游事件只能通过 `Projection.appended` 交给引擎；非法投影不会留下下游事件。
+- `HistoryPolicy` / `Summarizer` 是公开的 RPITIT trait；`TurnSession` 与 `AgentSpec` 持有 `HistoryPolicyHandle`，`PolicyCapabilities` 持有 `SummarizerHandle`。私有 `DynHistoryPolicy` / `DynSummarizer` 负责对象安全适配，`async-trait` 只出现在那里。
 - **策略无状态**：压缩历史、摘要位置、覆盖范围都以 `Downstream` 事件存在日志里；策略实例可被多个会话共享。
-- `AgentSpec` 持有 `Arc<dyn HistoryPolicy>`；默认 `RawHistoryPolicy` 只物化、不压缩、不需要摘要能力。
-- 策略从 `history` 增量物化，也可从 `log` 重建；`materialized_through` 之后的缺口由策略流式补齐。重建时以日志为准，history 只提供已物化前缀，按 `Event(Seq)` 去重（§4.3）。
+- `AgentSpec` 持有 `HistoryPolicyHandle`；默认 `RawHistoryPolicy` 只物化、不压缩、不需要摘要能力。
+- 策略从 `history` 增量物化，也可从 `reader` 重建；`materialized_through` 之后的缺口由策略流式补齐。重建时以日志为准，history 只提供已物化前缀，按 `Event(Seq)` 去重（§4.3）。
 - `Projection::appended` 在**校验通过前不会写入日志**；非法投影不会留下下游事件。`appended` 只能是 `DownstreamEvent`，引擎不会替策略写核心事件。
 - `Projection.materialized_through` 是策略声明“已处理到”的 Seq；引擎校验它不小于所有保留条目的 Seq、不大于 `latest_seq`。写入 `appended` 后，引擎再把新 Seq 并入，更新 History。策略不能靠“丢弃事件”把 `materialized_through` 推过未处理的区间。
 - `restore` 的投影必须 `appended.is_empty()`、`usage` 为 0；恢复路径不写入。
@@ -495,7 +553,7 @@ pub struct SeqRange {
 ```
 after = materialized_through.unwrap_or(Seq::ZERO)
 buffer = []
-for event in log.stream_from(after):
+for event in reader.stream_from(after):
     TurnStarted               -> 若已有 open buffer，前一个 turn 视为 aborted 并丢弃；buffer = [start = seq]
     User/Assistant/ToolResult -> buffer.push(message)
     Downstream                -> 认识的 kind 按 payload 生成消息；未知 kind 忽略
@@ -534,7 +592,8 @@ EOF:
 
 - 未知的 `Downstream.kind` 必须忽略；新策略不得假设旧策略的 `payload` 格式。
 - 策略实例可替换，但同一会话建议固定策略。若从压缩策略切到 `RawHistoryPolicy`，raw 不认识旧摘要，会按日志重新展开被替代的原始事件；这是“上下文变长”而不是数据损坏，但宿主应知道这一语义。
-- 需要跨策略兼容时，把策略标识/版本写进 `kind`（如 `compact.summary@v1`），并保持 payload 向后兼容。
+- 需要跨策略兼容时，把策略标识/版本写进 `kind`（如 `kernel.compaction@v1`），并保持 payload 向后兼容。
+- `kernel.compaction@v1` 是默认策略与跨策略恢复的标准信封；自定义策略可以用自己的 `kind`，但失去跨策略互操作。换回默认策略时不认识旧 `kind`，按未知下游事件忽略并全量重放。
 
 ---
 
@@ -737,7 +796,7 @@ pub trait TurnObserver: Send + Sync {
 - 所有签名一次改完，不保留“忽略 context”的兼容层；默认实现会静默丢上下文，是多租户最危险的路径。
 - 内置工具把参数改为 `_context` 即可，行为不变。
 - `TurnObserver` 仍必须廉价：转发到 channel，不做终端/文件/网络 I/O。context 是引用，观察者需要什么就复制什么。
-- K1 的 `TurnEngine::run` / `run_with_schema` 增加 `context: &RequestContext` 参数（§10.1）；`Agent` 的 `run_turn_with_context` / `run_once_with_context` 只是薄封装。`HistoryPolicy` 不再接收 provider；`PolicyCapabilities` 只带 `Summarizer`，因此 `run<P: Provider + ?Sized>` 不需要为策略做强制转换。
+- K1 的 `TurnEngine::run` / `run_with_schema` 增加 `context: &RequestContext` 参数（§10.1）；`Agent` 的 `run_turn_with_context` / `run_once_with_context` 只是薄封装。`HistoryPolicy` 不再接收 provider；`PolicyCapabilities` 只带 `SummarizerHandle`，因此 `run<P: Provider + ?Sized>` 不需要为策略做强制转换。
 
 ### 8.3 超时、取消与工具执行
 
@@ -865,13 +924,13 @@ impl AgentSpecBuilder {
     pub fn with_max_tool_result_bytes(self, limit: usize) -> Self;
     pub fn with_turn_budget(self, budget: TurnBudget) -> Self;
     pub fn with_context_budget(self, budget: u64) -> Self;
-    pub fn with_history_policy(self, policy: Arc<dyn HistoryPolicy>) -> Self;
-    pub fn with_summarizer(self, summarizer: Arc<dyn Summarizer>) -> Self;
+    pub fn with_history_policy(self, policy: HistoryPolicyHandle) -> Self;
+    pub fn with_summarizer(self, summarizer: SummarizerHandle) -> Self;
 }
 
 impl AgentSpec {
-    pub fn with_history_policy(&self, policy: Arc<dyn HistoryPolicy>) -> Self;
-    pub fn with_summarizer(&self, summarizer: Arc<dyn Summarizer>) -> Self;
+    pub fn with_history_policy(&self, policy: HistoryPolicyHandle) -> Self;
+    pub fn with_summarizer(&self, summarizer: SummarizerHandle) -> Self;
     // 其余旋钮同样提供 copy-with 方法
 }
 ```
@@ -918,28 +977,36 @@ impl AgentSpec {
 ```rust
 pub struct TurnSession {
     history: History,
-    log: Arc<dyn EventLog>,
-    policy: Arc<dyn HistoryPolicy>,
+    reader: EventReaderHandle,
+    writer: EventWriterHandle,
+    policy: HistoryPolicyHandle,
 }
 
 impl TurnSession {
     /// 新建一个空会话；日志应为空，`materialized_through = Some(Seq::ZERO)`。
-    pub fn new(log: Arc<dyn EventLog>, policy: Arc<dyn HistoryPolicy>) -> Self;
+    /// reader/writer 必须是 read-your-writes 一致的配对。
+    pub fn new(
+        reader: EventReaderHandle,
+        writer: EventWriterHandle,
+        policy: HistoryPolicyHandle,
+    ) -> Self;
     pub fn in_memory() -> Self;                    // RawHistoryPolicy + InMemoryEventLog
-    pub fn in_memory_with_policy(policy: Arc<dyn HistoryPolicy>) -> Self;
+    pub fn in_memory_with_policy(policy: HistoryPolicyHandle) -> Self;
 
     /// 从已有日志恢复：先 `restore` 到 `latest_seq`，再返回可运行的 session。
     /// 服务端每个请求加载会话时用这个入口。恢复不摘要、不调用 provider。
     pub async fn resume(
-        log: Arc<dyn EventLog>,
-        policy: Arc<dyn HistoryPolicy>,
+        reader: EventReaderHandle,
+        writer: EventWriterHandle,
+        policy: HistoryPolicyHandle,
     ) -> Result<Self, ContextError>;
 
     /// 在 store 失败/对账后从零重新恢复；失败时保持原 History 不变。
     pub async fn reload(&mut self) -> Result<(), ContextError>;
 
     pub fn history(&self) -> &History;
-    pub fn log(&self) -> &Arc<dyn EventLog>;
+    pub fn reader(&self) -> &EventReaderHandle;
+    pub fn writer(&self) -> &EventWriterHandle;
     pub fn into_history(self) -> History;
 }
 
@@ -964,8 +1031,9 @@ impl TurnEngine {
 - `TurnEngine::run` 的 `&mut History` 参数被 `&mut TurnSession` 取代；旧签名不保留兼容层。
 - `resume` 内部构造 `RestoreRequest`（`turn_start` 取 `latest_seq + 1`，空日志取 `START`；`through = None` 表示到 `latest_seq`），调用策略的 `restore`，投影通过 §7 的规则 1–6 与 8；恢复阶段的失败返回 `ContextError`，不写 turn 事件。恢复不摘要、不调用 provider（§5.2）。
 - `run` 只应在已恢复的 session 上调用；如果 `latest_seq > materialized_through`（含 `None` 或 `Some(ZERO)` 但日志非空），`run` 先调用一次 `reload`/恢复，否则返回 `TurnError::Context`。
-- `TurnSession` 在引擎内部拆分字段，同时拿到 `&mut history`、`&log`、`&policy`。
+- `TurnSession` 在引擎内部拆分字段，同时拿到 `&mut history`、`&reader`、`&writer`、`&policy`。
 - `history` 只在一次 turn 内可变；跨 turn 由 `Agent` 持有 session。
+- `resume`/`reload` 只使用 reader 与 policy；writer 只用于后续 turn 的 append/flush。读端与写端必须满足 §3.2 的 read-your-writes 契约。
 
 ### 10.2 Agent / AgentSpec
 
@@ -973,13 +1041,13 @@ impl TurnEngine {
 
 ```rust
 impl<P: Provider> AgentBuilder<P> {
-    /// 在 build 之前替换事件日志；日志必须为空（新会话）。
+    /// 在 build 之前替换事件存储；读写端必须配对一致，日志必须为空（新会话）。
     /// 已有日志请用 `with_session(TurnSession::resume(...))`。
-    pub fn with_event_log(self, log: Arc<dyn EventLog>) -> Self;
+    pub fn with_event_store(self, reader: EventReaderHandle, writer: EventWriterHandle) -> Self;
     /// 使用这个策略；默认 RawHistoryPolicy。
-    pub fn with_history_policy(self, policy: Arc<dyn HistoryPolicy>) -> Self;
+    pub fn with_history_policy(self, policy: HistoryPolicyHandle) -> Self;
     /// 注入摘要能力；策略只通过 `PolicyCapabilities` 使用它，拿不到 provider。
-    pub fn with_summarizer(self, summarizer: Arc<dyn Summarizer>) -> Self;
+    pub fn with_summarizer(self, summarizer: SummarizerHandle) -> Self;
     /// 直接注入已恢复的 session（优先级最高）。
     pub fn with_session(self, session: TurnSession) -> Self;
 }
@@ -1004,8 +1072,8 @@ impl<P: Provider> Agent<P> {
 }
 
 impl AgentSpec {
-    pub fn with_history_policy(&self, policy: Arc<dyn HistoryPolicy>) -> Self;
-    pub fn with_summarizer(&self, summarizer: Arc<dyn Summarizer>) -> Self;
+    pub fn with_history_policy(&self, policy: HistoryPolicyHandle) -> Self;
+    pub fn with_summarizer(&self, summarizer: SummarizerHandle) -> Self;
     pub async fn run_once<P>(&self, provider: &P, prompt: Prompt) -> Result<AgentRun, TurnError>;
     pub async fn run_once_with_session<P>(
         &self,
@@ -1022,7 +1090,7 @@ impl AgentSpec {
 }
 ```
 
-- `AgentSpec` 持有 `Arc<dyn HistoryPolicy>`；一次 `run_once` 使用新的 `TurnSession::in_memory_with_policy(...)`，不跨调用泄漏状态。
+- `AgentSpec` 持有 `HistoryPolicyHandle`；一次 `run_once` 使用新的 `TurnSession::in_memory_with_policy(...)`，不跨调用泄漏状态。
 - `AgentSpecBuilder` 也提供 `with_history_policy`、`with_summarizer` 和 §8.9 的 K1 旋钮；`AgentSpec` 的 copy-with 方法只用于已构建的 spec。
 - `run_once_with_session` 使用 session 自带的策略；`AgentSpec` 的 policy 只用于 `run_once` 新建的 session。两者不一致时以 session 为准。
 - `AgentBuilder::with_history` 被移除：新模型下 History 必须由日志派生。已有消息要么在构造时写成 `UserMessage`/`AssistantMessage` 事件，要么继续留在旧 API（0.2 不支持两者混用）。
@@ -1031,11 +1099,11 @@ impl AgentSpec {
 
 ### 10.3 事件与观察者
 
-- `AgentEvent` 仍是观察者契约与 `stream-json` 载荷，**不**把 `EventLog` 的事件直接暴露给终端消费者。
+- `AgentEvent` 仍是观察者契约与 `stream-json` 载荷，**不**把事件存储的核心事件直接暴露给终端消费者。事实事件与观察者事件是两条契约：前者可持久化、可重放；后者是运行时通知，不作为恢复依据。
 - J1 不新增 `AgentEvent` 变体；K1 的 `TurnObserver::on_event` 增加 `&RequestContext` 参数。
 - 当前 `AgentEvent` 没有 `ApprovalRequested`。服务端审批按 §8.2 以 `Approver` 策略同步完成；如果以后需要人工在环的异步审批，再增加事件与挂起/恢复协议，不在 K1 范围。
 - 摘要调用的 usage 也发 `AgentEvent::Usage`（§8.8），宿主计费不需要读内核内部。
-- 宿主若要做审计，读 `EventLog` 或实现一个 observer；两者职责不同：日志是事实，事件是实时流。
+- 宿主若要做审计，读事件存储（`EventReader`）或实现一个 observer；两者职责不同：日志是事实，事件是实时流。
 
 ---
 
@@ -1047,8 +1115,8 @@ impl AgentSpec {
 
 | crate | 改动 |
 | --- | --- |
-| `agnes-history` | `Seq` / `Event` / `DownstreamEvent` / `StoredEvent`（含 `recorded_at_millis`）/ `EventLog` / `InMemoryEventLog` / `History` 物化模型 / `HistoryEntry` / `EntrySource` / `EventLogError` |
-| `agnes-turn` | `TurnSession`（`resume`/`reload`）；`HistoryPolicy` trait；`Trigger` / `MaterializeRequest` / `Projection` / `ProjectedSource` / `SeqRange` / `ContextError`；`RawHistoryPolicy`；引擎 append/stream/flush；`TurnAborted { reason }` + 快照；`TurnError::{Store, Context}`；`History` 替换与尾追加（§4.3） |
+| `agnes-history` | `Seq` / `Event` / `DownstreamEvent` / `StoredEvent`（含 `recorded_at_millis`）/ `EventReader` / `EventWriter` + 句柄 / `InMemoryEventLog` / `History` 物化模型 / `HistoryEntry` / `EntrySource` / `EventLogError` |
+| `agnes-turn` | `TurnSession`（`resume`/`reload`）；`HistoryPolicy` / `Summarizer` trait + 句柄；`Trigger` / `MaterializeRequest` / `Projection` / `ProjectedSource` / `SeqRange` / `ContextError`；`RawHistoryPolicy`；引擎 append/stream/flush；`TurnAborted { category, reason }` + 快照；`TurnError::{Store, Context}`；`History` 替换与尾追加（§4.3） |
 | `agnes-agent` | `Agent` 持有 `TurnSession`；`AgentSpec` 默认 raw 策略；one-shot 新 session |
 | `agnes-cli` | 内部适配 `History` 新 API；行为不变 |
 
@@ -1056,8 +1124,9 @@ impl AgentSpec {
 
 | 测试 | 断言 |
 | --- | --- |
-| append/stream | Seq 从 1 递增；正/反向顺序；`latest_seq` |
+| reader/writer 契约 | append 从 1 递增；正/反向顺序；`latest_seq`；读端没有写方法 |
 | 可见性/flush | append 后未 flush 可读；flush 成功 |
+| read-your-writes | 写端 append 后配对读端立即可见；`latest_seq` 单调不减 |
 | 成功事件序列 | TurnStarted…TurnFinished；`turn_start` 匹配 |
 | provider 失败 | TurnAborted；History 回快照；usage 保留 |
 | 工具失败 | tool_result error；turn 继续；日志记录 |
@@ -1067,7 +1136,7 @@ impl AgentSpec {
 | restore 不摘要 | `restore` 期间 `Summarizer` 调用次数为 0；`resume`/`reload` 签名不带 provider |
 | 恢复检查点 | 最新 `kernel.compaction@v1` 决定基线；旧检查点不生效；未知 `policy_version` 全量重放 |
 | 时间戳 | `StoredEvent.recorded_at_millis` 单调不减 |
-| abort 原因 | `TurnAborted.reason` 可为空；物化跳过区间不受影响 |
+| abort 原因 | `TurnAborted.category` / `reason` 可为空；物化只依赖区间边界，不受影响 |
 | usage 下游 | 每次 provider 返回后有 `kernel.usage@v1`；未知 kind 被 raw policy 忽略 |
 | 增量 | `materialized_through` 推进；第二次无事件可读 |
 | 未终止 turn | 非当前 turn 丢弃；当前 turn 保留 |
@@ -1146,7 +1215,7 @@ impl AgentSpec {
 - 反应式 `ContextOverflow` 压缩：provider 返回上下文超长后调用策略并重试一次。
 - `RetryingProvider` + `RetryPolicy` + `Retry-After`；工作流分类去重。
 - prompt 缓存断点（会话前缀）；可选 `tracing` feature。
-- `ToolRegistry::select`；持久化 `EventLog` 参考实现（如 file/SQL）。
+- `ToolRegistry::select`；持久化读写端参考实现（如 file/SQL）。
 - 物化快照可选：把 `History` + `materialized_through` 作为缓存层，仍需从事件日志恢复。
 
 **K3**
@@ -1159,7 +1228,7 @@ impl AgentSpec {
 ### 11.5 提交顺序与门禁
 
 1. `事件溯源契约与 J1/K1 计划（含 2026-12-11 审阅修订）`（本文）
-2. `EventLog 与物化 History（J1a）`
+2. `EventReader/EventWriter 与物化 History（J1a）`
 3. `下游事件、投影校验与压缩策略（J1b）`
 4. `请求上下文、超时取消与预算（K1）`
 
@@ -1180,10 +1249,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 - `TurnEngine::run` 的 `&mut History` 改为 `&mut TurnSession`；`History` 的内部形状与 `push_*`/`truncate`/`Marker` 变化。CLI、Agent、工作流同步改。
 - `Tool::name/description -> &str`、`Tool::call/preview`、`Approver::approve`、`TurnObserver::on_event` 在 K1 一次性破坏；`HistoryPolicy::{restore, materialize}`、`Trigger`、`PolicyCapabilities`、`TurnSession::resume`/`reload` 在 0.2 破坏（见下）。
 - `AgentEvent` 的 `non_exhaustive` 契约不变；J1b 新增 `CompactionStarted` / `CompactionFinished`，旧观察者无需改动。
-- `History` 不再是持久化格式；持久化契约是 `EventLog`。
-- 0.2 的事件形状变化：`StoredEvent.recorded_at_millis`、`Event::Downstream(DownstreamEvent)`、`TurnAborted { reason }`、`Seq::get`。没有旧版本日志需要迁移（0.1 尚未实现事件日志）。
+- `History` 不再是持久化格式；持久化契约是 `EventReader`/`EventWriter` 与 `Event` schema。
+- 事件读写分离：不再提供合并的 `EventLog` trait；`TurnSession` 接收读/写句柄对，宿主必须保证 read-your-writes。
+- 0.2 的事件形状变化：`StoredEvent.recorded_at_millis`、`Event::Downstream(DownstreamEvent)`、`TurnAborted { category, reason }`、`Seq::get`。没有旧版本日志需要迁移（0.1 尚未实现事件日志）。
 - `Projection.appended` 从 `Vec<Event>` 改为 `Vec<DownstreamEvent>`；`Projection` 增加 `materialized_through`；`MaterializeRequest` 增加 `last_input_tokens` / `context_window`。
-- `TurnSession::resume` / `reload` 是新增入口，且不再接收 provider；`AgentBuilder` 增加 `with_event_log` / `with_history_policy` / `with_summarizer` / `with_session`，移除 `with_history`（History 必须由日志派生）。`AgentSpec` / `AgentSpecBuilder` 增加 `with_summarizer`；`HistoryPolicy` 不再接收 `&dyn Provider`，改为 `PolicyCapabilities`。
+- `TurnSession::resume` / `reload` 是新增入口，且不再接收 provider；`AgentBuilder` 增加 `with_event_store` / `with_history_policy` / `with_summarizer` / `with_session`，移除 `with_history`（History 必须由日志派生）。`AgentSpec` / `AgentSpecBuilder` 增加 `with_summarizer`；`HistoryPolicy` 不再接收 `&dyn Provider`，改为 `PolicyCapabilities`。
+- 公开异步接口改用 RPITIT + `Send`，`async-trait` 只允许出现在私有对象安全适配层；存量 `Provider` / `Tool` / `Approver` / `SubagentRunner` / `Workflow` 按 `DESIGN.md` §16.1 逐步迁移，不与 J1a/J1b 混做。
 - 前置文档 v1 的 Q1–Q32 决策不变；本文只影响内核路径，CLI 接入节奏不变。
 - 前置文档 Q6（首个非只读工具后禁用整轮重试）继续有效。
 - 前置文档 §5.2/§5.3 的 `Approver`/`Tool` 签名是 v1 评审版本；本文 §8.2 是 K1 目标契约，冲突处以本文为准。
@@ -1194,7 +1265,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 1. 精确 token 估算：J1b 先用最近一次 `usage.input_tokens` 与 `context_budget` 的简单比较；是否引入 tokenizer/校准留到 K2。
 2. 模型上下文窗口表由内核维护还是宿主传入（前置文档 Q4 未决）；K1 之前由宿主填 `context_window`。
-3. 是否在 K2 提供持久化 `EventLog` 参考实现，还是只留 trait。
+3. 是否在 K2 提供持久化读写端参考实现，还是只留 trait。
 4. 物化快照的落点与失效策略（事件日志仍是事实）。
 5. 同一会话并发请求的宿主方案：进程内锁、分布式租约，还是队列。
 6. 反应式 `ContextOverflow` 的重试次数与退避。
@@ -1227,7 +1298,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 ## 附录 B：与 v1 决策的关系
 
 - 本文不改变 `agent-cli-and-workflow-review.md` 的 v1 范围与 Q1–Q32 决策。
-- 前置文档中列为 v1.1 的 `SessionStore`、`/compact`、`tracing`、USD 预算，因后端嵌入需求提前进入内核路径；`SessionStore` 的角色由 `EventLog` 承担，CLI 仍按 v1.1 节奏接入持久化。
+- 前置文档中列为 v1.1 的 `SessionStore`、`/compact`、`tracing`、USD 预算，因后端嵌入需求提前进入内核路径；`SessionStore` 的角色由 `EventReader`/`EventWriter` 承担，CLI 仍按 v1.1 节奏接入持久化。
 - 前置文档 Q15（prompt caching 进 v1）只覆盖 system block；本文的会话前缀缓存属于 K2。
 - 前置文档 §5.2（`Approver`）与 §5.3（`Tool`）的签名草案是 v1 评审版本；本文 §8.2 是 K1 目标契约，冲突处以本文为准。
 - 本文此前的 Q33–Q53 讨论按主题并入各节；Q 编号不再作为稳定标识，后续以章节与小节为准。
