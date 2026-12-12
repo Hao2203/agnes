@@ -1,6 +1,6 @@
 # Agnes：后端 Agent 内核与事件溯源契约
 
-> 状态：契约修订版；J1a、J1b 已实施（2026-12-12），K1 待实施
+> 状态：契约修订版；J1a、J1b、K1 已实施（2026-12-12），K2 待实施
 > 架构准则：见根目录 `DESIGN.md`；实施计划见 `docs/plans/`。本文件是内核契约与决策日志。
 > 日期：2026-12-11（同日审阅后修订：恢复/对账入口、预算触发输入、下游事件类型、审计元数据、K1 配置出口；随后按根目录 `DESIGN.md` 收敛摘要能力边界）
 > 前置文档：`docs/agent-cli-and-workflow-review.md`（v1 CLI/工作流决策，已冻结）
@@ -1286,6 +1286,15 @@ impl AgentSpec {
 | 配置出口 | 通过 `AgentSpecBuilder` 设置的 timeout/budget/cap 在引擎上生效 |
 | 共享 client | `with_client` 生效 |
 | workflow/CLI | 取消传播；第一次 Ctrl-C 回 REPL |
+
+**实施状态**：已实施（2026-12-12）。实现记录：
+
+- `ApprovalRequest` 增加 `description` 与 `access`，审批提示可显示工具说明与访问级别；`Tool::is_read_only` / `requires_approval` 合并为 `Tool::access() -> ToolAccess`。
+- `PolicyCapabilities` 按 §5.1 携带 `trace_id`、`cancellation` 与 `deadline`（而非本节表格的概述），`TurnSession::materialize` 与摘要等待同样受取消与截止约束。
+- 工具结果默认上限 64 KiB，按字符边界截断，`ToolCallRecord.truncated` 标注；`TurnBudget` 可分别限制 token 与工具调用次数。
+- 工作流 `SubagentRunner::run` 接收 `&RequestContext`；每次尝试共享 run 的 `Cancellation`，配置 `agent_timeout` 时设置对应 deadline；重试分类复用 `ProviderError::is_retryable()`。
+- CLI 的 `CliApprovalPolicy` 装入 `ToolRegistry` 默认策略；REPL 首次 Ctrl-C 通过 `Cancellation` 取消当前 turn 并回滚，空闲时 Ctrl-C 退出，`--print`/stdin 一次性运行把取消当作错误。
+- K2（反应式 `ContextOverflow` 压缩、`RetryingProvider`、prompt 缓存断点等）仍待实施。
 
 ### 11.4 K2 / K3
 
