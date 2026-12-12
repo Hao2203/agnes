@@ -527,8 +527,8 @@ impl WorkflowContext {
             // exceeded attempt, and the caller sees the run-level timeout.
             let outcome = match outcome {
                 Err(_) if self.is_cancelled() => Err(AgentCallError::Cancelled),
-                Err(AgentCallError::Turn(TurnError::DeadlineExceeded { .. }))
-                    if self.inner.limits.agent_timeout.is_some() =>
+                Err(error)
+                    if self.inner.limits.agent_timeout.is_some() && is_turn_deadline(&error) =>
                 {
                     Err(self.timeout_error())
                 }
@@ -787,6 +787,18 @@ fn error_usage(error: &AgentCallError) -> Usage {
     }
 }
 
+/// Whether `error` is a turn that observed this attempt's deadline.
+///
+/// Structured calls wrap the turn error in [`AgentError`], so both shapes
+/// name the same underlying expiry.
+fn is_turn_deadline(error: &AgentCallError) -> bool {
+    matches!(
+        error,
+        AgentCallError::Turn(TurnError::DeadlineExceeded { .. })
+            | AgentCallError::Agent(AgentError::Turn(TurnError::DeadlineExceeded { .. }))
+    )
+}
+
 fn is_retryable(error: &AgentCallError) -> bool {
     match error {
         AgentCallError::Timeout { .. } => true,
@@ -819,12 +831,16 @@ impl fmt::Debug for WorkflowContext {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use agnes_agent::{
         AgentSpec, ContentBlock, Prompt, RequestContext, Text, Tool, ToolAccess, ToolError, ToolId,
         ToolName,
     };
-    use agnes_provider::{CompletionResponse, MockProvider, ProviderError, StopReason, Usage};
+    use agnes_provider::{
+        CompletionRequest, CompletionResponse, MockProvider, ModelId, Provider, ProviderError,
+        ProviderKind, StopReason, Usage,
+    };
     use async_trait::async_trait;
     use serde_json::{Value, json};
 
@@ -912,6 +928,67 @@ mod tests {
             stop_reason: StopReason::EndTurn,
             usage: Usage::default(),
         }
+    }
+
+    struct SlowProvider {
+        model: ModelId,
+    }
+
+    #[async_trait]
+    impl Provider for SlowProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            unreachable!("the attempt deadline expires before the answer arrives")
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    /// A structured answer type for the `agent_as` path.
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    struct Answer {
+        value: String,
+    }
+
+    #[tokio::test]
+    async fn a_structured_attempt_timeout_is_reported_as_timeout() {
+        // Read the field so the schema type has no dead code.
+        let _ = Answer {
+            value: String::new(),
+        }
+        .value;
+        let spec = AgentSpec::builder().build().expect("the spec builds");
+        let provider = Arc::new(SlowProvider {
+            model: ModelId::try_from("slow").expect("the test model id is valid"),
+        });
+        let context = WorkflowContext::new(
+            provider,
+            spec,
+            WorkflowLimits::default()
+                .with_max_attempts(1)
+                .with_agent_timeout(Duration::from_millis(5)),
+        );
+
+        let error = context
+            .agent_as::<Answer>(
+                Prompt::try_from("hi").expect("the prompt is valid"),
+                AgentOpts::new(),
+            )
+            .await
+            .expect_err("the attempt times out");
+        assert!(
+            matches!(error, AgentCallError::Timeout { .. }),
+            "got {error}"
+        );
     }
 
     #[tokio::test]
