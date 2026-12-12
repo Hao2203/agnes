@@ -8,7 +8,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use agnes_agent::{AgentSpec, Prompt};
+use agnes_agent::{AgentSpec, Prompt, RequestContext};
 use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -126,11 +126,18 @@ impl SubagentOutput {
 pub trait SubagentRunner: Send + Sync {
     /// Runs `request` against a fresh conversation.
     ///
+    /// `context` carries the run's cancellation signal, deadline, trace id,
+    /// and host extensions into the subagent's tools, observers, and policies.
+    ///
     /// # Errors
     ///
     /// Returns [`AgentCallError`] when the call is cancelled, rejected by a
     /// limit, or fails in the provider or tool loop.
-    async fn run(&self, request: SubagentRequest) -> Result<SubagentOutput, AgentCallError>;
+    async fn run(
+        &self,
+        context: &RequestContext,
+        request: SubagentRequest,
+    ) -> Result<SubagentOutput, AgentCallError>;
 }
 
 /// The default [`SubagentRunner`]: runs an [`AgentSpec`] against a provider
@@ -176,7 +183,11 @@ impl AgentSpecRunner {
 
 #[async_trait]
 impl SubagentRunner for AgentSpecRunner {
-    async fn run(&self, request: SubagentRequest) -> Result<SubagentOutput, AgentCallError> {
+    async fn run(
+        &self,
+        context: &RequestContext,
+        request: SubagentRequest,
+    ) -> Result<SubagentOutput, AgentCallError> {
         let mut spec = match &request.system {
             Some(system) => self.spec.with_system_prompt(Some(system))?,
             None => self.spec.clone(),
@@ -187,14 +198,21 @@ impl SubagentRunner for AgentSpecRunner {
         let provider = self.providers.for_model(request.model.as_ref());
         if let Some(schema) = request.output_schema {
             let run = spec
-                .run_once_with_schema::<Value, _>(provider.as_ref(), request.prompt, schema)
+                .run_once_with_schema_and_context::<Value, _>(
+                    provider.as_ref(),
+                    context,
+                    request.prompt,
+                    schema,
+                )
                 .await?;
             Ok(
                 SubagentOutput::new(run.result.final_text.as_str(), run.result.usage)
                     .with_value(run.value),
             )
         } else {
-            let run = spec.run_once(provider.as_ref(), request.prompt).await?;
+            let run = spec
+                .run_once_with_context(provider.as_ref(), context, request.prompt)
+                .await?;
             Ok(SubagentOutput::new(
                 run.result.final_text.as_str(),
                 run.result.usage,

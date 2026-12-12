@@ -2,7 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agnes_agent::{AgentSpec, AllowAll, ContentBlock, Prompt, Role, Text, Tool, ToolError};
+use agnes_agent::{
+    AgentSpec, AllowAll, ContentBlock, Prompt, RequestContext, Role, Text, Tool, ToolAccess,
+    ToolError,
+};
 use agnes_provider::{
     CompletionRequest, CompletionResponse, CompletionStream, ModelId, Provider, ProviderError,
     ProviderFactory, ProviderKind, StopReason, StreamEvent, Usage,
@@ -339,6 +342,7 @@ impl Provider for RejectProvider {
         Err(ProviderError::Status {
             status: 400,
             body: Text::from("bad request"),
+            retry_after: None,
         })
     }
 
@@ -1151,7 +1155,7 @@ impl Tool for SideEffectTool {
         json!({"type": "object"})
     }
 
-    async fn call(&self, _input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
         Ok(Text::from("mutated"))
     }
 }
@@ -1172,11 +1176,11 @@ impl Tool for ReadOnlyTool {
         json!({"type": "object"})
     }
 
-    fn is_read_only(&self) -> bool {
-        true
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
     }
 
-    async fn call(&self, _input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
         Ok(Text::from("peeked"))
     }
 }
@@ -1240,7 +1244,7 @@ impl Provider for ToolThenFailProvider {
 fn tool_context(provider: Arc<dyn Provider>, tool: impl Tool + 'static) -> WorkflowContext {
     let spec = AgentSpec::builder()
         .with_tools([tool])
-        .with_approver(Arc::new(AllowAll))
+        .with_approval_policy(Arc::new(AllowAll))
         .build()
         .expect("the test spec is valid");
     WorkflowContext::new(

@@ -5,14 +5,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agnes_agent::{
-    AgentError, AgentEvent, AgentSpec, Prompt, ToolRegistry, TurnError, TurnObserver,
+    AgentError, AgentEvent, AgentSpec, Cancellation, Prompt, RequestContext, ToolAccess,
+    ToolRegistry, TurnError, TurnObserver,
 };
-use agnes_provider::{ModelId, Provider, ProviderError, ProviderFactory, Usage};
+use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 use futures_util::stream::{self, StreamExt};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
 use crate::runner::{AgentSpecRunner, SubagentRequest, SubagentRunner};
 use crate::{AgentCallError, AgentStatus, RunLog, WorkflowError, WorkflowEvent, WorkflowLimits};
@@ -122,7 +123,7 @@ struct Inner {
     spec: AgentSpec,
     limits: WorkflowLimits,
     semaphore: Arc<Semaphore>,
-    cancelled: watch::Sender<bool>,
+    cancellation: Cancellation,
     events: broadcast::Sender<WorkflowEvent>,
     run_log: OnceLock<Arc<RunLog>>,
     seq: AtomicU64,
@@ -141,6 +142,27 @@ struct Applied {
     spec: AgentSpec,
     provider: Arc<dyn Provider>,
     tracker: Arc<EffectTracker>,
+}
+
+/// Builds the request context for one subagent attempt.
+///
+/// Every attempt runs under the run's cancellation signal, so cancelling the
+/// workflow also cancels the turns it spawned, and under a fresh deadline when
+/// [`WorkflowLimits::agent_timeout`] is set.
+#[derive(Clone)]
+struct CallContext {
+    cancellation: Cancellation,
+    timeout: Option<Duration>,
+}
+
+impl CallContext {
+    fn context(&self) -> RequestContext {
+        let context = RequestContext::new().with_cancellation(self.cancellation.clone());
+        match self.timeout {
+            Some(timeout) => context.with_deadline(Instant::now() + timeout),
+            None => context,
+        }
+    }
 }
 
 /// Forwards turn events to the spec's observer while watching whether a tool
@@ -174,18 +196,14 @@ impl EffectTracker {
 }
 
 impl TurnObserver for EffectTracker {
-    fn on_event(&self, event: &AgentEvent) {
+    fn on_event(&self, context: &RequestContext, event: &AgentEvent) {
         if let AgentEvent::ToolStarted { name, .. } = event {
-            if self
-                .tools
-                .get(name)
-                .is_some_and(|tool| !tool.is_read_only())
-            {
+            if self.tools.access(name) != Some(ToolAccess::ReadOnly) {
                 self.saw_effect.store(true, Ordering::SeqCst);
             }
         }
         if let Some(inner) = &self.inner {
-            inner.on_event(event);
+            inner.on_event(context, event);
         }
     }
 }
@@ -209,7 +227,6 @@ impl WorkflowContext {
         limits: WorkflowLimits,
     ) -> Self {
         let (events, _receiver) = broadcast::channel(256);
-        let (cancelled, _receiver) = watch::channel(false);
         let permits = limits
             .max_concurrent_agents
             .clamp(1, Semaphore::MAX_PERMITS);
@@ -219,7 +236,7 @@ impl WorkflowContext {
                 spec,
                 limits,
                 semaphore: Arc::new(Semaphore::new(permits)),
-                cancelled,
+                cancellation: Cancellation::new(),
                 events,
                 run_log: OnceLock::new(),
                 seq: AtomicU64::new(0),
@@ -276,13 +293,13 @@ impl WorkflowContext {
     /// that is already running is interrupted and may leave partial side
     /// effects.
     pub fn cancel(&self) {
-        self.inner.cancelled.send_replace(true);
+        self.inner.cancellation.cancel();
     }
 
     /// Returns `true` once [`WorkflowContext::cancel`] has been called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        *self.inner.cancelled.borrow()
+        self.inner.cancellation.is_cancelled()
     }
 
     /// Returns a child that attaches `name` to every event it emits.
@@ -331,12 +348,14 @@ impl WorkflowContext {
             tracker,
         } = self.begin(opts).await?;
         let runner = Arc::new(AgentSpecRunner::with_provider(spec, provider));
+        let call = self.call_context();
         let turn = move || {
             let runner = Arc::clone(&runner);
             let prompt = prompt.clone();
+            let context = call.context();
             async move {
                 runner
-                    .run(SubagentRequest::new(prompt))
+                    .run(&context, SubagentRequest::new(prompt))
                     .await
                     .map(|output| (output.text, output.usage))
             }
@@ -364,12 +383,14 @@ impl WorkflowContext {
             provider,
             tracker,
         } = self.begin(opts).await?;
+        let call = self.call_context();
         let turn = move || {
             let spec = spec.clone();
             let provider = Arc::clone(&provider);
             let prompt = prompt.clone();
+            let context = call.context();
             async move {
-                spec.run_once_as::<T, _>(provider.as_ref(), prompt)
+                spec.run_once_as_with_context::<T, _>(provider.as_ref(), &context, prompt)
                     .await
                     .map(|run| (run.value, run.result.usage))
                     .map_err(AgentCallError::from)
@@ -432,6 +453,13 @@ impl WorkflowContext {
         Ok(results)
     }
 
+    fn call_context(&self) -> CallContext {
+        CallContext {
+            cancellation: self.inner.cancellation.clone(),
+            timeout: self.inner.limits.agent_timeout,
+        }
+    }
+
     fn apply_system(&self, system: SystemOverride) -> Result<AgentSpec, agnes_agent::BuildError> {
         match system {
             SystemOverride::Inherit => Ok(self.inner.spec.clone()),
@@ -492,7 +520,19 @@ impl WorkflowContext {
             let outcome = tokio::select! {
                 biased;
                 result = self.with_timeout(make_turn()) => result,
-                () = self.cancelled() => Err(AgentCallError::Cancelled),
+                () = self.inner.cancellation.cancelled() => Err(AgentCallError::Cancelled),
+            };
+            // The turn shares this attempt's deadline, so it may report the
+            // expiry itself before the outer timer fires. Both describe one
+            // exceeded attempt, and the caller sees the run-level timeout.
+            let outcome = match outcome {
+                Err(_) if self.is_cancelled() => Err(AgentCallError::Cancelled),
+                Err(AgentCallError::Turn(TurnError::DeadlineExceeded { .. }))
+                    if self.inner.limits.agent_timeout.is_some() =>
+                {
+                    Err(self.timeout_error())
+                }
+                other => other,
             };
             match outcome {
                 Ok(value) => return self.settle(started, Ok(value), failed_usage),
@@ -536,15 +576,20 @@ impl WorkflowContext {
         };
         tokio::time::timeout(duration, turn)
             .await
-            .map_err(|_| AgentCallError::Timeout {
-                after_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-            })?
+            .map_err(|_| self.timeout_error())?
+    }
+
+    fn timeout_error(&self) -> AgentCallError {
+        let after_ms = self.inner.limits.agent_timeout.map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        });
+        AgentCallError::Timeout { after_ms }
     }
 
     async fn sleep(&self, delay: Duration) -> Result<(), AgentCallError> {
         tokio::select! {
             biased;
-            () = self.cancelled() => Err(AgentCallError::Cancelled),
+            () = self.inner.cancellation.cancelled() => Err(AgentCallError::Cancelled),
             () = tokio::time::sleep(delay) => Ok(()),
         }
     }
@@ -693,16 +738,8 @@ impl WorkflowContext {
             permit = semaphore.acquire_owned() => {
                 permit.map_err(|_| AgentCallError::Cancelled)
             }
-            () = self.cancelled() => Err(AgentCallError::Cancelled),
+            () = self.inner.cancellation.cancelled() => Err(AgentCallError::Cancelled),
         }
-    }
-
-    async fn cancelled(&self) {
-        let mut receiver = self.inner.cancelled.subscribe();
-        if *receiver.borrow_and_update() {
-            return;
-        }
-        let _ = receiver.changed().await;
     }
 
     fn finish(&self, started: &Started, status: AgentStatus, usage: Usage, error: Option<String>) {
@@ -763,11 +800,7 @@ fn is_retryable(error: &AgentCallError) -> bool {
 fn is_retryable_turn(error: &TurnError) -> bool {
     match error {
         TurnError::Stalled { .. } => true,
-        TurnError::Provider { source, .. } => match source {
-            ProviderError::Transport { .. } | ProviderError::Stream { .. } => true,
-            ProviderError::Status { status, .. } => *status == 429 || *status >= 500,
-            _ => false,
-        },
+        TurnError::Provider { source, .. } => source.is_retryable(),
         _ => false,
     }
 }
@@ -780,5 +813,132 @@ impl fmt::Debug for WorkflowContext {
             .field("limits", &self.inner.limits)
             .field("stats", &self.stats())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use agnes_agent::{
+        AgentSpec, ContentBlock, Prompt, RequestContext, Text, Tool, ToolAccess, ToolError, ToolId,
+        ToolName,
+    };
+    use agnes_provider::{CompletionResponse, MockProvider, ProviderError, StopReason, Usage};
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use super::{AgentOpts, WorkflowContext, is_retryable_turn};
+    use crate::{AgentCallError, WorkflowLimits};
+
+    #[test]
+    fn retry_classification_matches_kernel_errors() {
+        use agnes_agent::{BudgetLimit, TurnError};
+
+        let status = |code| ProviderError::Status {
+            status: code,
+            body: Text::from(""),
+            retry_after: None,
+        };
+        assert!(is_retryable_turn(&TurnError::Stalled {
+            after_ms: 1,
+            usage: Usage::default(),
+        }));
+        assert!(is_retryable_turn(&TurnError::Provider {
+            source: status(429),
+            usage: Usage::default(),
+        }));
+        // 501 is not retryable in the kernel's classification, even though it
+        // is a 5xx, so the workflow must not widen the set.
+        assert!(!is_retryable_turn(&TurnError::Provider {
+            source: status(501),
+            usage: Usage::default(),
+        }));
+        assert!(!is_retryable_turn(&TurnError::Cancelled {
+            usage: Usage::default(),
+        }));
+        assert!(!is_retryable_turn(&TurnError::DeadlineExceeded {
+            usage: Usage::default(),
+        }));
+        assert!(!is_retryable_turn(&TurnError::BudgetExceeded {
+            limit: BudgetLimit::Tokens,
+            usage: Usage::default(),
+        }));
+    }
+
+    struct CancelTool;
+
+    #[async_trait]
+    impl Tool for CancelTool {
+        fn name(&self) -> &'static str {
+            "Cancel"
+        }
+
+        fn description(&self) -> &'static str {
+            "cancels the enclosing request"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn access(&self) -> ToolAccess {
+            ToolAccess::ReadOnly
+        }
+
+        async fn call(&self, context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
+            context.cancellation().cancel();
+            Ok(Text::from("cancelled"))
+        }
+    }
+
+    fn tool_use_response(id: &str, name: &str) -> CompletionResponse {
+        CompletionResponse {
+            content: vec![ContentBlock::ToolUse {
+                id: ToolId::try_from(id).unwrap(),
+                name: ToolName::try_from(name).unwrap(),
+                input: json!({}),
+            }],
+            stop_reason: StopReason::ToolUse,
+            usage: Usage::default(),
+        }
+    }
+
+    fn text_response(value: &str) -> CompletionResponse {
+        CompletionResponse {
+            content: vec![ContentBlock::Text {
+                text: Text::from(value),
+            }],
+            stop_reason: StopReason::EndTurn,
+            usage: Usage::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_passes_cancellation_to_subagents() {
+        // The tool cancels the context it was handed. Only a run whose
+        // subagents share the run's cancellation signal observes that cancel.
+        let spec = AgentSpec::builder()
+            .with_tools([CancelTool])
+            .build()
+            .expect("the spec builds");
+        let provider = MockProvider::with_responses([
+            tool_use_response("c1", "Cancel"),
+            text_response("done"),
+        ]);
+        let context = WorkflowContext::new(Arc::new(provider), spec, WorkflowLimits::default());
+
+        let error = context
+            .agent(
+                Prompt::try_from("hi").expect("the prompt is valid"),
+                AgentOpts::new(),
+            )
+            .await
+            .expect_err("the turn is aborted");
+        assert!(matches!(error, AgentCallError::Cancelled), "got {error}");
+        assert!(
+            context.is_cancelled(),
+            "cancelling through the subagent context reaches the run"
+        );
     }
 }
