@@ -200,13 +200,16 @@ impl<P: Provider> AgentBuilder<P> {
         self
     }
 
-    /// Asks `approver` before running a tool that requires approval.
+    /// Sets the approval policy for every tool call.
     ///
-    /// Without an approver, such a tool is denied and the model receives a
-    /// permission error. Read-only tools never reach the approver.
+    /// Without a policy the registry uses [`DenyWrites`], which allows
+    /// read-only tools and denies the rest. A policy is baked into the registry
+    /// when the spec is built; if [`AgentBuilder::with_spec`] supplies a
+    /// prebuilt spec, this setting is ignored. Build a new spec to change the
+    /// policy of an existing one.
     #[must_use]
-    pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
-        self.spec = self.spec.with_approver(approver);
+    pub fn with_approval_policy(mut self, policy: Arc<dyn ApprovalPolicy>) -> Self {
+        self.spec = self.spec.with_approval_policy(policy);
         self
     }
 
@@ -294,8 +297,27 @@ impl<P: Provider> Agent<P> {
     /// Returns [`TurnError`] when the provider fails or the model never stops
     /// calling tools.
     pub async fn run_turn(&mut self, prompt: Prompt) -> Result<TurnResult, TurnError> {
+        self.run_turn_with_context(&RequestContext::default(), prompt)
+            .await
+    }
+
+    /// Runs one user turn under a caller-supplied request context.
+    ///
+    /// The context's trace identifier, deadline, cancellation signal, and
+    /// extensions reach every tool, the approval policy, the observer, and any
+    /// context-policy work.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Agent::run_turn`], plus [`TurnError::DeadlineExceeded`] and
+    /// [`TurnError::Cancelled`] when the context aborts the turn.
+    pub async fn run_turn_with_context(
+        &mut self,
+        context: &RequestContext,
+        prompt: Prompt,
+    ) -> Result<TurnResult, TurnError> {
         self.spec
-            .run_with_session(&self.provider, &mut self.session, prompt)
+            .run_with_session(&self.provider, &mut self.session, context, prompt)
             .await
     }
 
@@ -315,8 +337,25 @@ impl<P: Provider> Agent<P> {
     where
         T: DeserializeOwned + JsonSchema,
     {
+        self.run_turn_as_with_context(&RequestContext::default(), prompt)
+            .await
+    }
+
+    /// Runs one structured turn under a caller-supplied request context.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Agent::run_turn_as`].
+    pub async fn run_turn_as_with_context<T>(
+        &mut self,
+        context: &RequestContext,
+        prompt: Prompt,
+    ) -> Result<StructuredTurn<T>, AgentError>
+    where
+        T: DeserializeOwned + JsonSchema,
+    {
         self.spec
-            .run_as_with_session(&self.provider, &mut self.session, prompt)
+            .run_as_with_session(&self.provider, &mut self.session, context, prompt)
             .await
     }
 
@@ -336,8 +375,32 @@ impl<P: Provider> Agent<P> {
     where
         T: DeserializeOwned,
     {
+        self.run_turn_with_schema_and_context(&RequestContext::default(), prompt, schema)
+            .await
+    }
+
+    /// Runs one turn with a caller-supplied schema and request context.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Agent::run_turn_with_schema`].
+    pub async fn run_turn_with_schema_and_context<T>(
+        &mut self,
+        context: &RequestContext,
+        prompt: Prompt,
+        schema: Value,
+    ) -> Result<StructuredTurn<T>, AgentError>
+    where
+        T: DeserializeOwned,
+    {
         self.spec
-            .run_with_schema_into_session(&self.provider, &mut self.session, prompt, schema)
+            .run_with_schema_into_session(
+                &self.provider,
+                &mut self.session,
+                context,
+                prompt,
+                schema,
+            )
             .await
     }
 
@@ -436,15 +499,17 @@ pub use agnes_provider::{
     CompletionRequest, CompletionResponse, MockProvider, ModelId, Provider, ProviderError,
     ProviderKind, StopReason, Usage,
 };
+pub use agnes_runtime::{Cancellation, RequestContext};
 pub use agnes_skill::SkillSet;
 pub use agnes_tool::{
-    AllowAll, Approval, ApprovalRequest, Approver, Bash, DenyAll, Edit, Glob, Grep, Read,
-    RegistryError, Tool, ToolError, ToolPreview, ToolRegistry, Workspace, Write,
+    AllowAll, Approval, ApprovalPolicy, ApprovalRequest, AuthorizeError, AuthorizedCall, Bash,
+    DenyAll, DenyWrites, Edit, Glob, Grep, Read, RegistryError, Tool, ToolAccess, ToolError,
+    ToolPreview, ToolRegistry, Workspace, Write,
 };
 pub use agnes_turn::{
-    AgentEvent, DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, ProviderSummarizer, RawHistoryPolicy,
-    StructuredOutputError, SummarizerHandle, SummaryHistoryPolicy, ToolCall, ToolCallRecord,
-    TurnEngine, TurnError, TurnObserver, TurnResult, TurnSession,
+    AgentEvent, BudgetLimit, DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, ProviderSummarizer,
+    RawHistoryPolicy, StructuredOutputError, SummarizerHandle, SummaryHistoryPolicy, ToolCall,
+    ToolCallRecord, TurnBudget, TurnEngine, TurnError, TurnObserver, TurnResult, TurnSession,
 };
 pub use spec::{AgentRun, AgentSpec, AgentSpecBuilder, StructuredAgentRun};
 
@@ -468,8 +533,8 @@ mod tests {
 
     use super::{
         AgentBuilder, AgentError, AgentEvent, AgentSpec, BuildError, HistoryPolicyHandle,
-        MockProvider, RawHistoryPolicy, StructuredAgentRun, StructuredOutputError, StructuredTurn,
-        TurnObserver, TurnSession,
+        MockProvider, RawHistoryPolicy, RequestContext, StructuredAgentRun,
+        StructuredOutputError, StructuredTurn, TurnObserver, TurnSession,
     };
     use agnes_turn::{
         ContextError, HistoryPolicy, MaterializeRequest, PolicyCapabilities, Projection,
@@ -482,7 +547,7 @@ mod tests {
     }
 
     impl TurnObserver for RecordingObserver {
-        fn on_event(&self, event: &AgentEvent) {
+        fn on_event(&self, _context: &RequestContext, event: &AgentEvent) {
             self.events
                 .lock()
                 .expect("the observer is not poisoned")

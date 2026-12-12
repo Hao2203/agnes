@@ -11,6 +11,7 @@ workspace = true
 agnes-history = { path = "../agnes-history" }
 agnes-message = { path = "../agnes-message" }
 agnes-provider = { path = "../agnes-provider" }
+agnes-runtime = { path = "../agnes-runtime" }
 agnes-skill = { path = "../agnes-skill" }
 agnes-tool = { path = "../agnes-tool" }
 agnes-turn = { path = "../agnes-turn" }

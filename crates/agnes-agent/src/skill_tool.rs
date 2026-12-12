@@ -5,8 +5,9 @@
 //! `agnes-tool`.
 
 use agnes_message::Text;
+use agnes_runtime::RequestContext;
 use agnes_skill::{Skill, SkillName, SkillSet};
-use agnes_tool::{Tool, ToolError};
+use agnes_tool::{Tool, ToolAccess, ToolError};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,8 +64,8 @@ impl Tool for SkillTool {
         "Load a skill's full instructions by name."
     }
 
-    fn is_read_only(&self) -> bool {
-        true
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
     }
 
     fn input_schema(&self) -> Value {
@@ -86,7 +87,11 @@ impl Tool for SkillTool {
         })
     }
 
-    async fn call(&self, input: Value) -> Result<Text, ToolError> {
+    async fn call(
+        &self,
+        _context: &RequestContext,
+        input: Value,
+    ) -> Result<Text, ToolError> {
         let Input { name } =
             serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
                 message: Text::from(error.to_string()),
@@ -125,6 +130,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use agnes_runtime::RequestContext;
     use agnes_skill::{Skill, SkillSet};
     use agnes_tool::Tool;
     use serde_json::json;
@@ -196,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn renders_a_skill_without_a_directory() {
         let output = tool(set([skill("demo", "Does things.")]))
-            .call(json!({"name": "demo"}))
+            .call(&RequestContext::new(), json!({"name": "demo"}))
             .await
             .unwrap();
         assert_eq!(
@@ -217,7 +223,7 @@ mod tests {
         .unwrap();
         let skill = Skill::open(&directory).unwrap();
         let output = tool(set([skill]))
-            .call(json!({"name": "demo"}))
+            .call(&RequestContext::new(), json!({"name": "demo"}))
             .await
             .unwrap();
         let expected_directory = format!(
@@ -232,9 +238,9 @@ mod tests {
     #[tokio::test]
     async fn rejects_unknown_and_invalid_names() {
         let tool = tool(set([skill("demo", "Does things.")]));
-        assert!(tool.call(json!({"name": "missing"})).await.is_err());
-        assert!(tool.call(json!({"name": "BAD"})).await.is_err());
-        assert!(tool.call(json!({})).await.is_err());
+        assert!(tool.call(&RequestContext::new(), json!({"name": "missing"})).await.is_err());
+        assert!(tool.call(&RequestContext::new(), json!({"name": "BAD"})).await.is_err());
+        assert!(tool.call(&RequestContext::new(), json!({})).await.is_err());
     }
 
     fn absolute(path: &Path) -> PathBuf {

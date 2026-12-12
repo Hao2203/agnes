@@ -15,11 +15,13 @@ use std::time::Duration;
 use agnes_history::History;
 use agnes_message::{Prompt, Text};
 use agnes_provider::Provider;
+use agnes_runtime::RequestContext;
 use agnes_skill::SkillSet;
-use agnes_tool::{Approver, Tool, ToolRegistry};
+use agnes_tool::{ApprovalPolicy, Tool, ToolRegistry};
 use agnes_turn::{
-    DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, RawHistoryPolicy, StructuredOutputError,
-    SummarizerHandle, TurnEngine, TurnError, TurnObserver, TurnResult, TurnSession,
+    DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_TOOL_RESULT_BYTES, HistoryPolicyHandle, RawHistoryPolicy,
+    StructuredOutputError, SummarizerHandle, TurnBudget, TurnEngine, TurnError, TurnObserver,
+    TurnResult, TurnSession,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -59,8 +61,11 @@ pub struct AgentSpec {
     max_output: NonZeroU32,
     max_iterations: Option<usize>,
     stall_timeout: Option<Duration>,
+    turn_timeout: Option<Duration>,
+    tool_timeout: Option<Duration>,
+    max_tool_result_bytes: usize,
+    turn_budget: TurnBudget,
     observer: Option<Arc<dyn TurnObserver>>,
-    approver: Option<Arc<dyn Approver>>,
     history_policy: HistoryPolicyHandle,
     summarizer: Option<SummarizerHandle>,
     context_budget: Option<u64>,
@@ -77,8 +82,11 @@ impl fmt::Debug for AgentSpec {
             .field("max_output", &self.max_output)
             .field("max_iterations", &self.max_iterations)
             .field("stall_timeout", &self.stall_timeout)
+            .field("turn_timeout", &self.turn_timeout)
+            .field("tool_timeout", &self.tool_timeout)
+            .field("max_tool_result_bytes", &self.max_tool_result_bytes)
+            .field("turn_budget", &self.turn_budget)
             .field("has_observer", &self.observer.is_some())
-            .field("has_approver", &self.approver.is_some())
             .field("history_policy", &self.history_policy)
             .field("summarizer", &self.summarizer)
             .field("context_budget", &self.context_budget)
@@ -130,6 +138,66 @@ impl AgentSpec {
     #[must_use]
     pub fn stall_timeout(&self) -> Option<Duration> {
         self.stall_timeout
+    }
+
+    /// The wall-clock limit for one turn, if one is enforced.
+    #[must_use]
+    pub fn turn_timeout(&self) -> Option<Duration> {
+        self.turn_timeout
+    }
+
+    /// The wall-clock limit for one tool execution, if one is enforced.
+    #[must_use]
+    pub fn tool_timeout(&self) -> Option<Duration> {
+        self.tool_timeout
+    }
+
+    /// The byte cap for one tool result.
+    #[must_use]
+    pub fn max_tool_result_bytes(&self) -> usize {
+        self.max_tool_result_bytes
+    }
+
+    /// The token and tool-call limits for one turn.
+    #[must_use]
+    pub fn turn_budget(&self) -> TurnBudget {
+        self.turn_budget
+    }
+
+    /// Returns a copy with a different turn wall-clock limit.
+    #[must_use]
+    pub fn with_turn_timeout(&self, timeout: Duration) -> Self {
+        Self {
+            turn_timeout: Some(timeout),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a copy with a different per-tool wall-clock limit.
+    #[must_use]
+    pub fn with_tool_timeout(&self, timeout: Duration) -> Self {
+        Self {
+            tool_timeout: Some(timeout),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a copy with a different tool-result byte cap.
+    #[must_use]
+    pub fn with_max_tool_result_bytes(&self, limit: usize) -> Self {
+        Self {
+            max_tool_result_bytes: limit,
+            ..self.clone()
+        }
+    }
+
+    /// Returns a copy with different turn token and tool-call limits.
+    #[must_use]
+    pub fn with_turn_budget(&self, budget: TurnBudget) -> Self {
+        Self {
+            turn_budget: budget,
+            ..self.clone()
+        }
     }
 
     /// The context policy new sessions start with.
@@ -235,18 +303,6 @@ impl AgentSpec {
         }
     }
 
-    /// Returns a copy that asks `approver` before running a tool that requires
-    /// approval.
-    ///
-    /// A later call replaces the approver. Without one, such tools are denied.
-    #[must_use]
-    pub fn with_approver(&self, approver: Arc<dyn Approver>) -> Self {
-        Self {
-            approver: Some(approver),
-            ..self.clone()
-        }
-    }
-
     /// Returns a copy with a different base system prompt.
     ///
     /// The skill catalog is recomposed onto the new prompt.
@@ -311,14 +367,21 @@ impl AgentSpec {
             Some(timeout) => engine.with_stall_timeout(timeout),
             None => engine,
         };
-        let engine = engine.with_context_budget(self.context_budget);
-        let engine = engine.with_context_window(self.context_window);
-        let engine = match &self.observer {
-            Some(observer) => engine.with_observer(Arc::clone(observer)),
+        let engine = match self.turn_timeout {
+            Some(timeout) => engine.with_turn_timeout(timeout),
             None => engine,
         };
-        match &self.approver {
-            Some(approver) => engine.with_approver(Arc::clone(approver)),
+        let engine = match self.tool_timeout {
+            Some(timeout) => engine.with_tool_timeout(timeout),
+            None => engine,
+        };
+        let engine = engine
+            .with_max_tool_result_bytes(self.max_tool_result_bytes)
+            .with_turn_budget(self.turn_budget);
+        let engine = engine.with_context_budget(self.context_budget);
+        let engine = engine.with_context_window(self.context_window);
+        match &self.observer {
+            Some(observer) => engine.with_observer(Arc::clone(observer)),
             None => engine,
         }
     }
@@ -337,9 +400,28 @@ impl AgentSpec {
     where
         P: Provider + ?Sized,
     {
+        self.run_once_with_context(provider, &RequestContext::default(), prompt)
+            .await
+    }
+
+    /// Runs one turn with a fresh history and a caller-supplied request
+    /// context.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`AgentSpec::run_once`].
+    pub async fn run_once_with_context<P>(
+        &self,
+        provider: &P,
+        context: &RequestContext,
+        prompt: Prompt,
+    ) -> Result<AgentRun, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
         let mut session = self.fresh_session();
         let result = self
-            .run_with_session(provider, &mut session, prompt)
+            .run_with_session(provider, &mut session, context, prompt)
             .await?;
         Ok(AgentRun {
             result,
@@ -362,9 +444,29 @@ impl AgentSpec {
         T: DeserializeOwned + JsonSchema,
         P: Provider + ?Sized,
     {
+        self.run_once_as_with_context(provider, &RequestContext::default(), prompt)
+            .await
+    }
+
+    /// Runs one structured turn with a fresh history and a caller-supplied
+    /// request context.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`AgentSpec::run_once_as`].
+    pub async fn run_once_as_with_context<T, P>(
+        &self,
+        provider: &P,
+        context: &RequestContext,
+        prompt: Prompt,
+    ) -> Result<StructuredAgentRun<T>, AgentError>
+    where
+        T: DeserializeOwned + JsonSchema,
+        P: Provider + ?Sized,
+    {
         let mut session = self.fresh_session();
         let turn = self
-            .run_as_with_session(provider, &mut session, prompt)
+            .run_as_with_session(provider, &mut session, context, prompt)
             .await?;
         Ok(StructuredAgentRun {
             value: turn.value,
@@ -390,9 +492,35 @@ impl AgentSpec {
         T: DeserializeOwned,
         P: Provider + ?Sized,
     {
+        self.run_once_with_schema_and_context(
+            provider,
+            &RequestContext::default(),
+            prompt,
+            schema,
+        )
+        .await
+    }
+
+    /// Runs one structured turn with a caller-supplied schema, a fresh history,
+    /// and a caller-supplied request context.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`AgentSpec::run_once_with_schema`].
+    pub async fn run_once_with_schema_and_context<T, P>(
+        &self,
+        provider: &P,
+        context: &RequestContext,
+        prompt: Prompt,
+        schema: Value,
+    ) -> Result<StructuredAgentRun<T>, AgentError>
+    where
+        T: DeserializeOwned,
+        P: Provider + ?Sized,
+    {
         let mut session = self.fresh_session();
         let turn = self
-            .run_with_schema_into_session(provider, &mut session, prompt, schema)
+            .run_with_schema_into_session(provider, &mut session, context, prompt, schema)
             .await?;
         Ok(StructuredAgentRun {
             value: turn.value,
@@ -405,6 +533,7 @@ impl AgentSpec {
         &self,
         provider: &P,
         session: &mut TurnSession,
+        context: &RequestContext,
         prompt: Prompt,
     ) -> Result<TurnResult, TurnError>
     where
@@ -415,6 +544,7 @@ impl AgentSpec {
                 provider,
                 &self.tools,
                 session,
+                context,
                 self.system_prompt.as_ref(),
                 &prompt,
             )
@@ -425,6 +555,7 @@ impl AgentSpec {
         &self,
         provider: &P,
         session: &mut TurnSession,
+        context: &RequestContext,
         prompt: Prompt,
     ) -> Result<StructuredTurn<T>, AgentError>
     where
@@ -435,7 +566,7 @@ impl AgentSpec {
             message: Text::from(error.to_string()),
         })?;
         let result = self
-            .run_structured(provider, session, prompt, &schema)
+            .run_structured(provider, session, context, prompt, &schema)
             .await?;
         let first_usage = result.usage;
         match result.parse::<T>() {
@@ -443,7 +574,7 @@ impl AgentSpec {
             Err(StructuredOutputError::InvalidJson { message }) => {
                 let repair = repair_prompt(message.as_str())?;
                 let mut result = self
-                    .run_structured(provider, session, repair, &schema)
+                    .run_structured(provider, session, context, repair, &schema)
                     .await
                     .map_err(|error| error.with_added_usage(first_usage))?;
                 // A repair turn runs in the same session; report both turns'
@@ -460,6 +591,7 @@ impl AgentSpec {
         &self,
         provider: &P,
         session: &mut TurnSession,
+        context: &RequestContext,
         prompt: Prompt,
         mut schema: Value,
     ) -> Result<StructuredTurn<T>, AgentError>
@@ -469,7 +601,7 @@ impl AgentSpec {
     {
         schema::sanitize(&mut schema);
         let result = self
-            .run_structured(provider, session, prompt, &schema)
+            .run_structured(provider, session, context, prompt, &schema)
             .await?;
         let value = result.parse::<T>()?;
         Ok(StructuredTurn { value, result })
@@ -479,6 +611,7 @@ impl AgentSpec {
         &self,
         provider: &P,
         session: &mut TurnSession,
+        context: &RequestContext,
         prompt: Prompt,
         schema: &Value,
     ) -> Result<TurnResult, TurnError>
@@ -490,6 +623,7 @@ impl AgentSpec {
                 provider,
                 &self.tools,
                 session,
+                context,
                 self.system_prompt.as_ref(),
                 &prompt,
                 Some(schema),
@@ -506,8 +640,12 @@ pub struct AgentSpecBuilder {
     max_output: u32,
     max_iterations: Option<usize>,
     stall_timeout: Option<Duration>,
+    turn_timeout: Option<Duration>,
+    tool_timeout: Option<Duration>,
+    max_tool_result_bytes: usize,
+    turn_budget: TurnBudget,
     observer: Option<Arc<dyn TurnObserver>>,
-    approver: Option<Arc<dyn Approver>>,
+    approval_policy: Option<Arc<dyn ApprovalPolicy>>,
     history_policy: HistoryPolicyHandle,
     summarizer: Option<SummarizerHandle>,
     context_budget: Option<u64>,
@@ -526,8 +664,12 @@ impl AgentSpecBuilder {
             max_output: DEFAULT_MAX_OUTPUT,
             max_iterations: None,
             stall_timeout: None,
+            turn_timeout: None,
+            tool_timeout: None,
+            max_tool_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
+            turn_budget: TurnBudget::default(),
             observer: None,
-            approver: None,
+            approval_policy: None,
             history_policy: HistoryPolicyHandle::new(RawHistoryPolicy),
             summarizer: None,
             context_budget: None,
@@ -603,10 +745,43 @@ impl AgentSpecBuilder {
         self
     }
 
-    /// Asks `approver` before running a tool that requires approval.
+    /// Sets the approval policy for every tool call.
+    ///
+    /// Without a policy the registry uses [`DenyWrites`](agnes_tool::DenyWrites),
+    /// which allows read-only tools and denies the rest. A policy given here is
+    /// baked into the built registry; changing it later requires building a new
+    /// spec.
     #[must_use]
-    pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
-        self.approver = Some(approver);
+    pub fn with_approval_policy(mut self, policy: Arc<dyn ApprovalPolicy>) -> Self {
+        self.approval_policy = Some(policy);
+        self
+    }
+
+    /// Sets the wall-clock limit for one turn.
+    #[must_use]
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the wall-clock limit for one tool execution.
+    #[must_use]
+    pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.tool_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the byte cap for one tool result.
+    #[must_use]
+    pub fn with_max_tool_result_bytes(mut self, limit: usize) -> Self {
+        self.max_tool_result_bytes = limit;
+        self
+    }
+
+    /// Sets the token and tool-call limits for one turn.
+    #[must_use]
+    pub fn with_turn_budget(mut self, budget: TurnBudget) -> Self {
+        self.turn_budget = budget;
         self
     }
 
@@ -651,7 +826,10 @@ impl AgentSpecBuilder {
         if !self.skills.is_empty() {
             tools.push(Arc::new(skill_tool::SkillTool::new(self.skills.clone())) as Arc<dyn Tool>);
         }
-        let tools = ToolRegistry::from_shared(tools)?;
+        let tools = match self.approval_policy {
+            Some(policy) => ToolRegistry::from_shared_with_policy(tools, policy)?,
+            None => ToolRegistry::from_shared(tools)?,
+        };
         Ok(AgentSpec {
             system_prompt,
             tools,
@@ -659,8 +837,11 @@ impl AgentSpecBuilder {
             max_output: max_tokens,
             max_iterations: self.max_iterations.or(DEFAULT_MAX_ITERATIONS),
             stall_timeout: self.stall_timeout,
+            turn_timeout: self.turn_timeout,
+            tool_timeout: self.tool_timeout,
+            max_tool_result_bytes: self.max_tool_result_bytes,
+            turn_budget: self.turn_budget,
             observer: self.observer,
-            approver: self.approver,
             history_policy: self.history_policy,
             summarizer: self.summarizer,
             context_budget: self.context_budget,
@@ -684,11 +865,148 @@ impl fmt::Debug for AgentSpecBuilder {
             .field("max_output", &self.max_output)
             .field("max_iterations", &self.max_iterations)
             .field("stall_timeout", &self.stall_timeout)
+            .field("turn_timeout", &self.turn_timeout)
+            .field("tool_timeout", &self.tool_timeout)
+            .field("max_tool_result_bytes", &self.max_tool_result_bytes)
+            .field("turn_budget", &self.turn_budget)
             .field("has_observer", &self.observer.is_some())
-            .field("has_approver", &self.approver.is_some())
+            .field("has_approval_policy", &self.approval_policy.is_some())
             .field("summarizer", &self.summarizer)
             .field("context_budget", &self.context_budget)
             .field("context_window", &self.context_window)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use agnes_message::{ContentBlock, Prompt, Text, ToolId, ToolName};
+    use agnes_provider::{CompletionResponse, MockProvider, StopReason, Usage};
+    use agnes_runtime::RequestContext;
+    use agnes_tool::{Tool, ToolAccess, ToolError};
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use super::{AgentSpec, TurnBudget};
+
+    struct CountingTool(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Tool for CountingTool {
+        fn name(&self) -> &'static str {
+            "Count"
+        }
+
+        fn description(&self) -> &'static str {
+            "counts calls"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn access(&self) -> ToolAccess {
+            ToolAccess::Mutating
+        }
+
+        async fn call(
+            &self,
+            _context: &RequestContext,
+            _input: Value,
+        ) -> Result<Text, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Text::from("ran"))
+        }
+    }
+
+    fn tool_use_response(id: &str, name: &str) -> CompletionResponse {
+        CompletionResponse {
+            content: vec![ContentBlock::ToolUse {
+                id: ToolId::try_from(id).unwrap(),
+                name: ToolName::try_from(name).unwrap(),
+                input: json!({}),
+            }],
+            stop_reason: StopReason::ToolUse,
+            usage: Usage::default(),
+        }
+    }
+
+    fn text_response(value: &str) -> CompletionResponse {
+        CompletionResponse {
+            content: vec![ContentBlock::Text {
+                text: Text::from(value),
+            }],
+            stop_reason: StopReason::EndTurn,
+            usage: Usage::default(),
+        }
+    }
+
+    #[test]
+    fn builder_carries_k1_limits() {
+        let mut budget = TurnBudget::default();
+        budget.max_total_tokens = Some(100);
+        budget.max_tool_calls = Some(3);
+        let spec = AgentSpec::builder()
+            .with_turn_timeout(Duration::from_secs(5))
+            .with_tool_timeout(Duration::from_secs(2))
+            .with_max_tool_result_bytes(128)
+            .with_turn_budget(budget)
+            .build()
+            .unwrap();
+        assert_eq!(spec.turn_timeout(), Some(Duration::from_secs(5)));
+        assert_eq!(spec.tool_timeout(), Some(Duration::from_secs(2)));
+        assert_eq!(spec.max_tool_result_bytes(), 128);
+        assert_eq!(spec.turn_budget().max_tool_calls, Some(3));
+    }
+
+    #[tokio::test]
+    async fn default_policy_applies_to_the_built_registry() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let spec = AgentSpec::builder()
+            .with_tools([CountingTool(Arc::clone(&calls))])
+            .build()
+            .unwrap();
+        let provider = MockProvider::with_responses([
+            tool_use_response("c1", "Count"),
+            text_response("done"),
+        ]);
+        let run = spec
+            .run_once(&provider, Prompt::try_from("hi").unwrap())
+            .await
+            .expect("the turn continues after the denial");
+
+        assert_eq!(run.result.final_text.as_str(), "done");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(run.history.messages().iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, is_error, .. }
+                    if *is_error && content.as_str().contains("not allowed by the default policy"))
+            })
+        }));
+    }
+
+    #[tokio::test]
+    async fn an_explicit_policy_can_allow_the_mutation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let spec = AgentSpec::builder()
+            .with_tools([CountingTool(Arc::clone(&calls))])
+            .with_approval_policy(Arc::new(agnes_tool::AllowAll))
+            .build()
+            .unwrap();
+        let provider = MockProvider::with_responses([
+            tool_use_response("c1", "Count"),
+            text_response("done"),
+        ]);
+        let run = spec
+            .run_once(&provider, Prompt::try_from("hi").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(run.result.final_text.as_str(), "done");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

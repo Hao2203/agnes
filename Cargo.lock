@@ -9,6 +9,7 @@ dependencies = [
  "agnes-history",
  "agnes-message",
  "agnes-provider",
+ "agnes-runtime",
  "agnes-skill",
  "agnes-tool",
  "agnes-turn",
