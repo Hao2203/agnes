@@ -82,6 +82,16 @@ impl OpenAiProvider {
         Self::new(base_url, model, None, headers)
     }
 
+    /// Replaces the HTTP client used for requests.
+    ///
+    /// Hosts build one shared client with
+    /// [`default_client`](crate::default_client) or their own configuration.
+    #[must_use]
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
+    }
+
     fn new(
         base_url: &str,
         model: ModelId,
@@ -632,11 +642,13 @@ impl Provider for OpenAiProvider {
             .await
             .map_err(http::transport_error)?;
         let status = response.status();
+        let retry_after = http::retry_after(response.headers());
         if !status.is_success() {
             let body = response.text().await.map_err(http::transport_error)?;
             return Err(ProviderError::Status {
                 status: status.as_u16(),
                 body: Text::from(http::truncate(&body, MAX_ERROR_BODY)),
+                retry_after,
             });
         }
         let bytes = response.bytes().await.map_err(http::transport_error)?;
@@ -690,11 +702,13 @@ impl Provider for OpenAiProvider {
             .await
             .map_err(http::transport_error)?;
         let status = response.status();
+        let retry_after = http::retry_after(response.headers());
         if !status.is_success() {
             let body = response.text().await.map_err(http::transport_error)?;
             return Err(ProviderError::Status {
                 status: status.as_u16(),
                 body: Text::from(http::truncate(&body, MAX_ERROR_BODY)),
+                retry_after,
             });
         }
         Ok(sse::sse_stream(response, StreamAccumulator::default()))
@@ -914,5 +928,26 @@ mod tests {
             .unwrap()
             .without_structured_output();
         assert!(!plain.capabilities().structured_output);
+    }
+}
+
+#[cfg(test)]
+mod k1_tests {
+    use crate::{ApiKey, ModelId, Provider, ProviderKind};
+
+    use super::OpenAiProvider;
+
+    #[test]
+    fn accepts_a_shared_http_client() {
+        let provider = OpenAiProvider::with_api_key(
+            "https://api.example.test/v1",
+            ModelId::try_from("test-model").unwrap(),
+            ApiKey::try_from("test-key").unwrap(),
+            Vec::new(),
+        )
+        .unwrap()
+        .with_client(crate::http::default_client().unwrap());
+        assert_eq!(provider.model().as_str(), "test-model");
+        assert_eq!(provider.kind(), ProviderKind::OpenAi);
     }
 }

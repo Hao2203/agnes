@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use agnes_message::Text;
 use reqwest::Client;
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 
 use crate::ProviderError;
 
@@ -18,12 +18,37 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const MAX_ERROR_BODY: usize = 8_192;
 
 /// Builds the HTTP client used by a backend.
-pub(crate) fn client() -> Result<Client, ProviderError> {
+///
+/// Hosts can build one client with [`default_client`] or their own
+/// configuration and share it across providers and tenants.
+///
+/// # Errors
+///
+/// Returns [`ProviderError::Transport`] when the client cannot be built.
+pub fn default_client() -> Result<Client, ProviderError> {
     Client::builder()
         .connect_timeout(REQUEST_TIMEOUT)
         .read_timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(transport_error)
+}
+
+/// Builds the HTTP client used by a backend when the host supplies none.
+pub(crate) fn client() -> Result<Client, ProviderError> {
+    default_client()
+}
+
+/// Parses a `Retry-After` delay in seconds.
+///
+/// Only the delay-seconds form is supported; HTTP-date values are ignored.
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
 }
 
 /// Parses the caller's `Name: value` header pairs.
@@ -68,4 +93,28 @@ pub(crate) fn truncate(value: &str, max: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::retry_after;
+
+    #[test]
+    fn parses_retry_after_seconds_only() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn ignores_http_date_retry_after() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(retry_after(&headers), None);
+    }
 }

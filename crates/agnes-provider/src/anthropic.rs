@@ -79,6 +79,16 @@ impl AnthropicProvider {
         Self::new(base_url, model, Auth::Bearer(token), headers)
     }
 
+    /// Replaces the HTTP client used for requests.
+    ///
+    /// Hosts build one shared client with
+    /// [`default_client`](crate::default_client) or their own configuration.
+    #[must_use]
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
+    }
+
     fn new(
         base_url: &str,
         model: ModelId,
@@ -512,11 +522,13 @@ impl Provider for AnthropicProvider {
             .await
             .map_err(http::transport_error)?;
         let status = response.status();
+        let retry_after = http::retry_after(response.headers());
         if !status.is_success() {
             let body = response.text().await.map_err(http::transport_error)?;
             return Err(ProviderError::Status {
                 status: status.as_u16(),
                 body: Text::from(http::truncate(&body, MAX_ERROR_BODY)),
+                retry_after,
             });
         }
 
@@ -559,11 +571,13 @@ impl Provider for AnthropicProvider {
             .await
             .map_err(http::transport_error)?;
         let status = response.status();
+        let retry_after = http::retry_after(response.headers());
         if !status.is_success() {
             let body = response.text().await.map_err(http::transport_error)?;
             return Err(ProviderError::Status {
                 status: status.as_u16(),
                 body: Text::from(http::truncate(&body, MAX_ERROR_BODY)),
+                retry_after,
             });
         }
         Ok(sse::sse_stream(response, StreamAccumulator::default()))
@@ -870,5 +884,26 @@ mod tests {
         assert_eq!(events[0], StreamEvent::Progress);
         assert_eq!(events[1], StreamEvent::Progress);
         assert!(matches!(events[2], StreamEvent::Finished(_)));
+    }
+}
+
+#[cfg(test)]
+mod k1_tests {
+    use crate::{ApiKey, ModelId, Provider, ProviderKind};
+
+    use super::AnthropicProvider;
+
+    #[test]
+    fn accepts_a_shared_http_client() {
+        let provider = AnthropicProvider::with_api_key(
+            "https://api.example.test",
+            ModelId::try_from("test-model").unwrap(),
+            ApiKey::try_from("test-key").unwrap(),
+            Vec::new(),
+        )
+        .unwrap()
+        .with_client(crate::http::default_client().unwrap());
+        assert_eq!(provider.model().as_str(), "test-model");
+        assert_eq!(provider.kind(), ProviderKind::Anthropic);
     }
 }

@@ -22,6 +22,8 @@ mod provider;
 #[cfg(any(feature = "anthropic", feature = "openai"))]
 mod sse;
 
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+pub use http::default_client;
 #[cfg(feature = "anthropic")]
 pub use anthropic::AnthropicProvider;
 pub use api_key::{ApiKey, ApiKeyError};

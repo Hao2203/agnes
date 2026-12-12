@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use agnes_message::Text;
 use thiserror::Error;
 
@@ -12,6 +14,8 @@ pub enum ProviderError {
         status: u16,
         /// The response body, truncated for display.
         body: Text,
+        /// Delay requested by a `Retry-After` header, when one was present.
+        retry_after: Option<Duration>,
     },
     /// The HTTP request failed before a response arrived.
     #[error("transport error: {message}")]
@@ -43,4 +47,63 @@ pub enum ProviderError {
         /// The failure reported by the stream or decoder.
         message: Text,
     },
+}
+
+impl ProviderError {
+    /// Whether retrying the failed request may succeed without changing the
+    /// request.
+    ///
+    /// The classification is per-error only. A stream that already produced
+    /// output must not be retried even though [`ProviderError::Stream`] is
+    /// retryable here; the caller tracks whether any delta arrived.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Status { status, .. } => {
+                matches!(*status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+            }
+            Self::Transport { .. } | Self::Stream { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agnes_message::Text;
+
+    use super::ProviderError;
+
+    #[test]
+    fn classifies_retryable_failures() {
+        let status = |code| ProviderError::Status {
+            status: code,
+            body: Text::from(""),
+            retry_after: None,
+        };
+        for code in [408, 425, 429, 500, 502, 503, 504] {
+            assert!(status(code).is_retryable(), "{code} should be retryable");
+        }
+        for code in [400, 401, 403, 404, 409, 422] {
+            assert!(!status(code).is_retryable(), "{code} should not be retryable");
+        }
+        assert!(
+            ProviderError::Transport {
+                message: Text::from("x")
+            }
+            .is_retryable()
+        );
+        assert!(
+            ProviderError::Stream {
+                message: Text::from("x")
+            }
+            .is_retryable()
+        );
+        assert!(
+            !ProviderError::MalformedResponse {
+                message: Text::from("x")
+            }
+            .is_retryable()
+        );
+    }
 }
