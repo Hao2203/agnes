@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 agnes-message = { path = "../agnes-message" }
+agnes-runtime = { path = "../agnes-runtime" }
 async-trait = { workspace = true }
 glob = { workspace = true }
 regex = { workspace = true }

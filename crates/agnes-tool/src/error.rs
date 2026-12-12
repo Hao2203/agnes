@@ -40,6 +40,21 @@ pub enum ToolError {
         /// Exit status and captured output.
         message: Text,
     },
+    /// An upstream API, database, or other external system failed.
+    #[error("external tool failure: {message}")]
+    External {
+        /// Description of the failure.
+        message: Text,
+    },
+    /// The tool exceeded its execution time limit.
+    #[error("tool timed out after {after_ms} ms")]
+    Timeout {
+        /// The limit that was exceeded, in milliseconds.
+        after_ms: u64,
+    },
+    /// The tool chose to abandon the call in response to cancellation.
+    #[error("tool call was cancelled")]
+    Cancelled,
 }
 
 /// Errors returned while building a [`ToolRegistry`](crate::ToolRegistry).

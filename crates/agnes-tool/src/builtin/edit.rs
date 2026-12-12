@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use agnes_message::Text;
+use agnes_runtime::RequestContext;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -111,13 +112,13 @@ impl Tool for Edit {
         })
     }
 
-    async fn preview(&self, input: &Value) -> Option<ToolPreview> {
+    async fn preview(&self, _context: &RequestContext, input: &Value) -> Option<ToolPreview> {
         let request: EditInput = serde_json::from_value(input.clone()).ok()?;
         let (path, before, after) = self.plan(&request).await.ok()?;
         Some(ToolPreview::diff(path, &before, &after))
     }
 
-    async fn call(&self, input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let request: EditInput =
             serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
                 message: Text::from(error.to_string()),
@@ -139,6 +140,7 @@ fn io_error(path: &Path, error: std::io::Error) -> ToolError {
 
 #[cfg(test)]
 mod tests {
+    use agnes_runtime::RequestContext;
     use serde_json::json;
 
     use crate::test_support::TempDir;
@@ -155,7 +157,7 @@ mod tests {
         let root = TempDir::new("edit");
         root.write("lib.rs", "let a = 1;\nlet b = 2;\n");
         editor(&root)
-            .call(json!({"path": "lib.rs", "old_string": "let b = 2;", "new_string": "let b = 3;"}))
+            .call(&RequestContext::new(), json!({"path": "lib.rs", "old_string": "let b = 2;", "new_string": "let b = 3;"}))
             .await
             .unwrap();
         assert_eq!(
@@ -169,7 +171,7 @@ mod tests {
         let root = TempDir::new("edit-ambiguous");
         root.write("lib.rs", "x\nx\n");
         let error = editor(&root)
-            .call(json!({"path": "lib.rs", "old_string": "x", "new_string": "y"}))
+            .call(&RequestContext::new(), json!({"path": "lib.rs", "old_string": "x", "new_string": "y"}))
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::InvalidInput { .. }));
@@ -180,7 +182,7 @@ mod tests {
         let root = TempDir::new("edit-all");
         root.write("lib.rs", "x\nx\n");
         editor(&root)
-            .call(json!({"path": "lib.rs", "old_string": "x", "new_string": "y", "replace_all": true}))
+            .call(&RequestContext::new(), json!({"path": "lib.rs", "old_string": "x", "new_string": "y", "replace_all": true}))
             .await
             .unwrap();
         assert_eq!(
@@ -194,7 +196,7 @@ mod tests {
         let root = TempDir::new("edit-missing");
         root.write("lib.rs", "abc\n");
         let error = editor(&root)
-            .call(json!({"path": "lib.rs", "old_string": "zzz", "new_string": "y"}))
+            .call(&RequestContext::new(), json!({"path": "lib.rs", "old_string": "zzz", "new_string": "y"}))
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::InvalidInput { .. }));
@@ -205,7 +207,7 @@ mod tests {
         let root = TempDir::new("edit-preview");
         root.write("lib.rs", "one\ntwo\n");
         let preview = editor(&root)
-            .preview(&json!({"path": "lib.rs", "old_string": "two", "new_string": "three"}))
+            .preview(&RequestContext::new(), &json!({"path": "lib.rs", "old_string": "two", "new_string": "three"}))
             .await
             .unwrap();
         let ToolPreview::Diff { before, after, .. } = preview else {

@@ -3,6 +3,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use agnes_message::Text;
+use agnes_runtime::RequestContext;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -85,12 +86,12 @@ impl Tool for Bash {
         })
     }
 
-    async fn preview(&self, input: &Value) -> Option<ToolPreview> {
+    async fn preview(&self, _context: &RequestContext, input: &Value) -> Option<ToolPreview> {
         let request: BashInput = serde_json::from_value(input.clone()).ok()?;
         Some(ToolPreview::text(request.command))
     }
 
-    async fn call(&self, input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let BashInput {
             command,
             timeout_ms,
@@ -283,6 +284,7 @@ fn kill_group(_pid: Option<u32>) {}
 mod tests {
     use std::time::Duration;
 
+    use agnes_runtime::RequestContext;
     use serde_json::json;
 
     use crate::test_support::TempDir;
@@ -297,7 +299,7 @@ mod tests {
     #[tokio::test]
     async fn runs_in_the_workspace_root() {
         let root = TempDir::new("bash-cwd");
-        let output = bash(&root).call(json!({"command": "pwd"})).await.unwrap();
+        let output = bash(&root).call(&RequestContext::new(), json!({"command": "pwd"})).await.unwrap();
         assert_eq!(
             output.as_str().trim(),
             root.path().canonicalize().unwrap().display().to_string()
@@ -308,7 +310,7 @@ mod tests {
     async fn reports_a_nonzero_exit_with_output() {
         let root = TempDir::new("bash-exit");
         let error = bash(&root)
-            .call(json!({"command": "echo failed; exit 3"}))
+            .call(&RequestContext::new(), json!({"command": "echo failed; exit 3"}))
             .await
             .unwrap_err();
         let ToolError::CommandFailed { message } = error else {
@@ -325,7 +327,7 @@ mod tests {
         let started = std::time::Instant::now();
         let error = tokio::time::timeout(
             Duration::from_secs(3),
-            tool.call(json!({"command": "sleep 10"})),
+            tool.call(&RequestContext::new(), json!({"command": "sleep 10"})),
         )
         .await
         .expect("the tool should return after its timeout")
@@ -338,7 +340,7 @@ mod tests {
     async fn caps_large_output() {
         let root = TempDir::new("bash-cap");
         let output = bash(&root)
-            .call(json!({"command": "seq 1 100000"}))
+            .call(&RequestContext::new(), json!({"command": "seq 1 100000"}))
             .await
             .unwrap();
         assert!(output.as_str().len() <= super::MAX_OUTPUT_BYTES + 100);
@@ -349,7 +351,7 @@ mod tests {
     async fn previews_the_command() {
         let root = TempDir::new("bash-preview");
         let preview = bash(&root)
-            .preview(&json!({"command": "cargo test"}))
+            .preview(&RequestContext::new(), &json!({"command": "cargo test"}))
             .await
             .unwrap();
         assert_eq!(preview, ToolPreview::text("cargo test"));

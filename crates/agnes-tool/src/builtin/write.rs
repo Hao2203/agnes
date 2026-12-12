@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use agnes_message::Text;
+use agnes_runtime::RequestContext;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -59,7 +60,7 @@ impl Tool for Write {
         })
     }
 
-    async fn preview(&self, input: &Value) -> Option<ToolPreview> {
+    async fn preview(&self, _context: &RequestContext, input: &Value) -> Option<ToolPreview> {
         let request: WriteInput = serde_json::from_value(input.clone()).ok()?;
         let resolved = self.workspace.resolve_write(&request.path).ok()?;
         let before = tokio::fs::read_to_string(&resolved)
@@ -68,7 +69,7 @@ impl Tool for Write {
         Some(ToolPreview::diff(resolved, &before, &request.content))
     }
 
-    async fn call(&self, input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let WriteInput { path, content } =
             serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
                 message: Text::from(error.to_string()),
@@ -96,6 +97,7 @@ impl Tool for Write {
 
 #[cfg(test)]
 mod tests {
+    use agnes_runtime::RequestContext;
     use serde_json::json;
 
     use crate::test_support::TempDir;
@@ -112,10 +114,10 @@ mod tests {
         let root = TempDir::new("write");
         let tool = writer(&root);
 
-        tool.call(json!({"path": "notes.txt", "content": "first"}))
+        tool.call(&RequestContext::new(), json!({"path": "notes.txt", "content": "first"}))
             .await
             .unwrap();
-        tool.call(json!({"path": "notes.txt", "content": "second"}))
+        tool.call(&RequestContext::new(), json!({"path": "notes.txt", "content": "second"}))
             .await
             .unwrap();
 
@@ -130,7 +132,7 @@ mod tests {
         let root = TempDir::new("write-preview");
         root.write("notes.txt", "old");
         let preview = writer(&root)
-            .preview(&json!({"path": "notes.txt", "content": "new"}))
+            .preview(&RequestContext::new(), &json!({"path": "notes.txt", "content": "new"}))
             .await
             .expect("a valid input has a preview");
 
@@ -146,7 +148,7 @@ mod tests {
         let root = TempDir::new("write-large");
         let content = "x".repeat(MAX_WRITE_BYTES + 1);
         let error = writer(&root)
-            .call(json!({"path": "large.txt", "content": content}))
+            .call(&RequestContext::new(), json!({"path": "large.txt", "content": content}))
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::TooLarge { .. }));
@@ -158,7 +160,7 @@ mod tests {
         let outside = root.path().with_extension("outside");
         let input = json!({"path": format!("../{}", outside.file_name().unwrap().to_string_lossy()), "content": "x"});
 
-        let error = writer(&root).call(input).await.unwrap_err();
+        let error = writer(&root).call(&RequestContext::new(), input).await.unwrap_err();
 
         assert!(matches!(error, ToolError::PathOutsideWorkspace { .. }));
     }

@@ -85,6 +85,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agnes-runtime"
+version = "0.1.0"
+dependencies = [
+ "agnes-message",
+ "tokio",
+]
+
+[[package]]
 name = "agnes-skill"
 version = "0.1.0"
 dependencies = [
@@ -101,6 +109,7 @@ name = "agnes-tool"
 version = "0.1.0"
 dependencies = [
  "agnes-message",
+ "agnes-runtime",
  "async-trait",
  "glob",
  "regex",

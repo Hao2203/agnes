@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use agnes_message::Text;
+use agnes_runtime::RequestContext;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolError, Workspace};
+use crate::{Tool, ToolError, Workspace, ToolAccess};
 
 /// Largest file the tool will read, in bytes.
 pub const MAX_BYTES: usize = 100_000;
@@ -72,11 +73,11 @@ impl Tool for Read {
         })
     }
 
-    fn is_read_only(&self) -> bool {
-        true
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
     }
 
-    async fn call(&self, input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let ReadInput {
             path,
             offset,
@@ -143,6 +144,7 @@ fn io_error(path: &Text, error: std::io::Error) -> ToolError {
 
 #[cfg(test)]
 mod tests {
+    use agnes_runtime::RequestContext;
     #[cfg(unix)]
     use std::path::Path;
 
@@ -162,7 +164,7 @@ mod tests {
         let root = TempDir::new("read-range");
         root.write("notes.txt", "alpha\nbeta\ngamma\ndelta\n");
         let input = json!({"path": "notes.txt", "offset": 2, "limit": 2});
-        let output = reader(&root).call(input).await.unwrap();
+        let output = reader(&root).call(&RequestContext::new(), input).await.unwrap();
         assert_eq!(output.as_str(), "beta\ngamma");
     }
 
@@ -171,7 +173,7 @@ mod tests {
         let root = TempDir::new("read-all");
         root.write("notes.txt", "alpha\nbeta\n");
         let input = json!({"path": "notes.txt"});
-        let output = reader(&root).call(input).await.unwrap();
+        let output = reader(&root).call(&RequestContext::new(), input).await.unwrap();
         assert_eq!(output.as_str(), "alpha\nbeta");
     }
 
@@ -179,7 +181,7 @@ mod tests {
     async fn reports_missing_files() {
         let root = TempDir::new("read-missing");
         let input = json!({"path": "missing.txt"});
-        assert!(reader(&root).call(input).await.is_err());
+        assert!(reader(&root).call(&RequestContext::new(), input).await.is_err());
     }
 
     #[tokio::test]
@@ -187,7 +189,7 @@ mod tests {
         let root = TempDir::new("read-zero");
         root.write("notes.txt", "alpha\n");
         let input = json!({"path": "notes.txt", "limit": 0});
-        assert!(reader(&root).call(input).await.is_err());
+        assert!(reader(&root).call(&RequestContext::new(), input).await.is_err());
     }
 
     #[tokio::test]
@@ -198,7 +200,7 @@ mod tests {
         let input =
             json!({"path": format!("../{}", outside.file_name().unwrap().to_string_lossy())});
 
-        let error = reader(&root).call(input).await.unwrap_err();
+        let error = reader(&root).call(&RequestContext::new(), input).await.unwrap_err();
 
         assert!(matches!(error, ToolError::PathOutsideWorkspace { .. }));
         std::fs::remove_file(outside).unwrap();

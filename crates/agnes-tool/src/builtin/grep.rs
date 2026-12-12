@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use agnes_message::Text;
+use agnes_runtime::RequestContext;
 use async_trait::async_trait;
 use glob::Pattern;
 use regex::{Regex, RegexBuilder};
@@ -9,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
-use crate::{Tool, ToolError, Workspace};
+use crate::{Tool, ToolError, Workspace, ToolAccess};
 
 /// Largest number of matching lines the tool will return.
 pub const MAX_MATCHES: usize = 200;
@@ -85,11 +86,11 @@ impl Tool for Grep {
         })
     }
 
-    fn is_read_only(&self) -> bool {
-        true
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
     }
 
-    async fn call(&self, input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let request: GrepInput =
             serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
                 message: Text::from(error.to_string()),
@@ -213,6 +214,7 @@ fn clip(line: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use agnes_runtime::RequestContext;
     use serde_json::json;
 
     use crate::test_support::TempDir;
@@ -229,7 +231,7 @@ mod tests {
         let root = TempDir::new("grep");
         root.write("src/lib.rs", "fn main() {}\nlet value = 1;\n");
         let output = grepper(&root)
-            .call(json!({"pattern": "value"}))
+            .call(&RequestContext::new(), json!({"pattern": "value"}))
             .await
             .unwrap();
         assert_eq!(output.as_str(), "src/lib.rs:2: let value = 1;");
@@ -241,7 +243,7 @@ mod tests {
         root.write("src/a.rs", "needle\n");
         root.write("src/b.txt", "needle\n");
         let output = grepper(&root)
-            .call(json!({"pattern": "needle", "include": "*.rs"}))
+            .call(&RequestContext::new(), json!({"pattern": "needle", "include": "*.rs"}))
             .await
             .unwrap();
         assert_eq!(output.as_str(), "src/a.rs:1: needle");
@@ -252,7 +254,7 @@ mod tests {
         let root = TempDir::new("grep-case");
         root.write("a.txt", "Needle\n");
         let output = grepper(&root)
-            .call(json!({"pattern": "needle", "ignore_case": true}))
+            .call(&RequestContext::new(), json!({"pattern": "needle", "ignore_case": true}))
             .await
             .unwrap();
         assert_eq!(output.as_str(), "a.txt:1: Needle");
@@ -264,7 +266,7 @@ mod tests {
         root.write("target/generated.rs", "needle\n");
         root.write("src/real.rs", "needle\n");
         let output = grepper(&root)
-            .call(json!({"pattern": "needle"}))
+            .call(&RequestContext::new(), json!({"pattern": "needle"}))
             .await
             .unwrap();
         assert_eq!(output.as_str(), "src/real.rs:1: needle");
@@ -274,7 +276,7 @@ mod tests {
     async fn rejects_a_search_outside_the_workspace() {
         let root = TempDir::new("grep-jail");
         let error = grepper(&root)
-            .call(json!({"pattern": "x", "path": ".."}))
+            .call(&RequestContext::new(), json!({"pattern": "x", "path": ".."}))
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::PathOutsideWorkspace { .. }));
@@ -284,7 +286,7 @@ mod tests {
     async fn rejects_an_invalid_regex() {
         let root = TempDir::new("grep-invalid");
         let error = grepper(&root)
-            .call(json!({"pattern": "("}))
+            .call(&RequestContext::new(), json!({"pattern": "("}))
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::InvalidInput { .. }));

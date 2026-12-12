@@ -3,11 +3,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use agnes_message::Text;
+use agnes_runtime::RequestContext;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolError, Workspace};
+use crate::{Tool, ToolError, Workspace, ToolAccess};
 
 /// Largest number of paths the tool will return.
 pub const MAX_RESULTS: usize = 1_000;
@@ -63,11 +64,11 @@ impl Tool for Glob {
         })
     }
 
-    fn is_read_only(&self) -> bool {
-        true
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
     }
 
-    async fn call(&self, input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let GlobInput { pattern, path } =
             serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
                 message: Text::from(error.to_string()),
@@ -140,6 +141,7 @@ fn collect(workspace: &Workspace, base: &Path, pattern: &str) -> Result<Text, To
 
 #[cfg(test)]
 mod tests {
+    use agnes_runtime::RequestContext;
     use serde_json::json;
 
     use crate::test_support::TempDir;
@@ -158,7 +160,7 @@ mod tests {
         root.write("src/more/b.rs", "b");
         root.write("src/notes.txt", "n");
         let output = globber(&root)
-            .call(json!({"pattern": "**/*.rs"}))
+            .call(&RequestContext::new(), json!({"pattern": "**/*.rs"}))
             .await
             .unwrap();
         assert_eq!(output.as_str(), "src/a.rs\nsrc/more/b.rs");
@@ -170,7 +172,7 @@ mod tests {
         root.write("src/a.rs", "a");
         root.write("tests/b.rs", "b");
         let output = globber(&root)
-            .call(json!({"pattern": "*.rs", "path": "tests"}))
+            .call(&RequestContext::new(), json!({"pattern": "*.rs", "path": "tests"}))
             .await
             .unwrap();
         assert_eq!(output.as_str(), "tests/b.rs");
@@ -182,7 +184,7 @@ mod tests {
         let outside = root.path().with_extension("outside");
         std::fs::write(&outside, "secret").unwrap();
         let output = globber(&root)
-            .call(json!({"pattern": format!("../{}", outside.file_name().unwrap().to_string_lossy())}))
+            .call(&RequestContext::new(), json!({"pattern": format!("../{}", outside.file_name().unwrap().to_string_lossy())}))
             .await
             .unwrap();
         assert_eq!(output.as_str(), "no files matched");
@@ -193,7 +195,7 @@ mod tests {
     async fn rejects_an_invalid_pattern() {
         let root = TempDir::new("glob-invalid");
         let error = globber(&root)
-            .call(json!({"pattern": "["}))
+            .call(&RequestContext::new(), json!({"pattern": "["}))
             .await
             .unwrap_err();
         assert!(matches!(error, crate::ToolError::InvalidInput { .. }));
