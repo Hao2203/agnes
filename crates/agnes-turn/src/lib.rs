@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agnes_history::History;
+use agnes_history::{AbortCategory, Event, EventLogError, Seq};
 use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName};
 use agnes_provider::{
     CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, StopReason,
@@ -19,8 +19,16 @@ use serde_json::Value;
 use thiserror::Error;
 
 mod observer;
+mod policy;
+mod session;
 
 pub use observer::{AgentEvent, TurnObserver};
+pub use policy::{
+    ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
+    ProjectedEntry, ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange,
+    SummarizeError, SummarizeRequest, Summarizer, SummarizerHandle, Summary, Trigger,
+};
+pub use session::TurnSession;
 
 /// Default cap on model round trips inside one turn.
 ///
@@ -96,6 +104,13 @@ impl TurnResult {
             }
         })
     }
+}
+
+/// Inputs shared by the outer and inner turn methods.
+struct TurnInput<'a> {
+    system: Option<&'a Prompt>,
+    prompt: &'a Prompt,
+    output_schema: Option<&'a Value>,
 }
 
 /// Runs turns against a provider with a fixed token budget.
@@ -222,7 +237,7 @@ impl TurnEngine {
         self.stall_timeout
     }
 
-    /// Runs one turn, appending every message to `history`.
+    /// Runs one turn, appending every fact to `session`'s event log.
     ///
     /// The loop stops when the model answers without requesting tools, when
     /// the provider fails, or after the cap set by
@@ -232,20 +247,22 @@ impl TurnEngine {
     ///
     /// Returns [`TurnError::Provider`] when the backend fails,
     /// [`TurnError::Stalled`] when a streamed response stops making progress,
-    /// and [`TurnError::TooManyIterations`] when the model keeps calling tools
-    /// without producing a final answer.
+    /// [`TurnError::TooManyIterations`] when the model keeps calling tools
+    /// without producing a final answer, [`TurnError::Store`] when the event
+    /// log cannot be written, and [`TurnError::Context`] when the history
+    /// policy cannot materialize the read model.
     pub async fn run<P>(
         &self,
         provider: &P,
         tools: &ToolRegistry,
-        history: &mut History,
+        session: &mut TurnSession,
         system: Option<&Prompt>,
         prompt: &Prompt,
     ) -> Result<TurnResult, TurnError>
     where
         P: Provider + ?Sized,
     {
-        self.run_with_schema(provider, tools, history, system, prompt, None)
+        self.run_with_schema(provider, tools, session, system, prompt, None)
             .await
     }
 
@@ -262,7 +279,7 @@ impl TurnEngine {
         &self,
         provider: &P,
         tools: &ToolRegistry,
-        history: &mut History,
+        session: &mut TurnSession,
         system: Option<&Prompt>,
         prompt: &Prompt,
         output_schema: Option<&Value>,
@@ -270,16 +287,40 @@ impl TurnEngine {
     where
         P: Provider + ?Sized,
     {
-        let start = history.len();
+        self.recover_if_needed(session).await?;
+        let snapshot = session.history().clone();
+        let turn_start =
+            session
+                .append(Event::TurnStarted)
+                .await
+                .map_err(|source| TurnError::Store {
+                    source,
+                    usage: Usage::default(),
+                })?;
+
+        let input = TurnInput {
+            system,
+            prompt,
+            output_schema,
+        };
         match self
-            .run_inner(provider, tools, history, system, prompt, output_schema)
+            .run_inner(provider, tools, session, &input, turn_start)
             .await
         {
             Ok(result) => Ok(result),
             Err(error) => {
                 // A failed turn must not leave a partial conversation behind.
-                // Tool side effects are not undone; the error reports them.
-                history.truncate(start);
+                // The abort fact stays in the log; the read model rolls back to
+                // the snapshot. Tool side effects are not undone.
+                let _ = session
+                    .append(Event::TurnAborted {
+                        turn_start,
+                        category: Some(abort_category(&error)),
+                        reason: Some(Text::from(error.to_string())),
+                    })
+                    .await;
+                let _ = session.writer().flush().await;
+                session.replace_history(snapshot);
                 self.emit(&AgentEvent::Error {
                     message: Text::from(error.to_string()),
                     usage: error.usage(),
@@ -289,19 +330,67 @@ impl TurnEngine {
         }
     }
 
+    async fn recover_if_needed(&self, session: &mut TurnSession) -> Result<(), TurnError> {
+        let latest = session
+            .reader()
+            .latest_seq()
+            .await
+            .map_err(|source| TurnError::Store {
+                source,
+                usage: Usage::default(),
+            })?;
+        let materialized = session.history().materialized_through();
+        let behind = materialized.is_none_or(|through| latest > through);
+        if behind {
+            session
+                .reload()
+                .await
+                .map_err(|source| TurnError::Context {
+                    source,
+                    usage: Usage::default(),
+                })?;
+        }
+        Ok(())
+    }
+
     async fn run_inner<P>(
         &self,
         provider: &P,
         tools: &ToolRegistry,
-        history: &mut History,
-        system: Option<&Prompt>,
-        prompt: &Prompt,
-        output_schema: Option<&Value>,
+        session: &mut TurnSession,
+        input: &TurnInput<'_>,
+        turn_start: Seq,
     ) -> Result<TurnResult, TurnError>
     where
         P: Provider + ?Sized,
     {
-        history.push_user_text(prompt.clone().into());
+        session
+            .append(Event::UserMessage(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: input.prompt.clone().into(),
+                }],
+            }))
+            .await
+            .map_err(|source| TurnError::Store {
+                source,
+                usage: Usage::default(),
+            })?;
+        session
+            .materialize(MaterializeRequest {
+                trigger: Trigger::TurnStart,
+                turn_start,
+                model: provider.model().as_str(),
+                max_output_tokens: self.max_tokens.get(),
+                context_budget: None,
+                last_input_tokens: None,
+                context_window: None,
+            })
+            .await
+            .map_err(|source| TurnError::Context {
+                source,
+                usage: Usage::default(),
+            })?;
 
         let mut records = Vec::new();
         let mut usage = Usage::default();
@@ -313,29 +402,9 @@ impl TurnEngine {
                 }
             }
             round += 1;
-            let response = {
-                let system_block = system.map(|prompt| {
-                    let text = prompt.as_str();
-                    if text.len() >= CACHE_SYSTEM_AFTER_BYTES {
-                        SystemBlock::cached(text)
-                    } else {
-                        SystemBlock::new(text)
-                    }
-                });
-                let system_blocks: &[SystemBlock<'_>] = match &system_block {
-                    Some(block) => std::slice::from_ref(block),
-                    None => &[],
-                };
-                let request = CompletionRequest {
-                    model: self.model.as_ref(),
-                    system: system_blocks,
-                    messages: history.context(),
-                    tools: tools.specs(),
-                    max_tokens: self.max_tokens.get(),
-                    output_schema,
-                };
-                self.complete(provider, request, usage).await?
-            };
+            let response = self
+                .complete_round(provider, tools, session, input, usage)
+                .await?;
             usage += response.usage;
             self.emit(&AgentEvent::Usage {
                 usage: response.usage,
@@ -353,40 +422,110 @@ impl TurnEngine {
                     _ => None,
                 })
                 .collect();
-            history.push(Message {
-                role: Role::Assistant,
-                content: response.content,
-            });
+            session
+                .append(Event::AssistantMessage(Message {
+                    role: Role::Assistant,
+                    content: response.content,
+                }))
+                .await
+                .map_err(|source| TurnError::Store { source, usage })?;
 
             if calls.is_empty() {
-                self.emit(&AgentEvent::TurnFinished {
-                    stop_reason: response.stop_reason.clone(),
-                });
                 // A plain-text answer cut off by the budget is a failed turn;
                 // an empty or partial string would look like a real answer.
                 // Structured turns report truncation through
                 // `TurnResult::parse` instead.
-                if output_schema.is_none() && response.stop_reason == StopReason::MaxTokens {
+                if input.output_schema.is_none() && response.stop_reason == StopReason::MaxTokens {
                     return Err(TurnError::Truncated { usage });
                 }
-                self.emit(&AgentEvent::Result {
-                    text: final_text.clone(),
-                });
-                return Ok(TurnResult {
-                    final_text,
-                    tool_calls: records,
-                    stop_reason: response.stop_reason,
-                    usage,
-                });
+                return self
+                    .finish_turn(
+                        session,
+                        turn_start,
+                        final_text,
+                        records,
+                        response.stop_reason,
+                        usage,
+                    )
+                    .await;
             }
 
             let (result_blocks, call_records) = self.execute_calls(tools, calls).await;
             records.extend(call_records);
-            history.push(Message {
-                role: Role::User,
-                content: result_blocks,
-            });
+            session
+                .append(Event::ToolResult(Message {
+                    role: Role::User,
+                    content: result_blocks,
+                }))
+                .await
+                .map_err(|source| TurnError::Store { source, usage })?;
         }
+    }
+
+    async fn complete_round<P>(
+        &self,
+        provider: &P,
+        tools: &ToolRegistry,
+        session: &TurnSession,
+        input: &TurnInput<'_>,
+        usage: Usage,
+    ) -> Result<CompletionResponse, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
+        let system_block = input.system.map(|prompt| {
+            let text = prompt.as_str();
+            if text.len() >= CACHE_SYSTEM_AFTER_BYTES {
+                SystemBlock::cached(text)
+            } else {
+                SystemBlock::new(text)
+            }
+        });
+        let system_blocks: &[SystemBlock<'_>] = match &system_block {
+            Some(block) => std::slice::from_ref(block),
+            None => &[],
+        };
+        let request = CompletionRequest {
+            model: self.model.as_ref(),
+            system: system_blocks,
+            messages: session.history().context(),
+            tools: tools.specs(),
+            max_tokens: self.max_tokens.get(),
+            output_schema: input.output_schema,
+        };
+        self.complete(provider, request, usage).await
+    }
+
+    async fn finish_turn(
+        &self,
+        session: &mut TurnSession,
+        turn_start: Seq,
+        final_text: Text,
+        records: Vec<ToolCallRecord>,
+        stop_reason: StopReason,
+        usage: Usage,
+    ) -> Result<TurnResult, TurnError> {
+        session
+            .append(Event::TurnFinished { turn_start })
+            .await
+            .map_err(|source| TurnError::Store { source, usage })?;
+        session
+            .writer()
+            .flush()
+            .await
+            .map_err(|source| TurnError::Store { source, usage })?;
+        self.emit(&AgentEvent::TurnFinished {
+            stop_reason: stop_reason.clone(),
+        });
+        self.emit(&AgentEvent::Result {
+            text: final_text.clone(),
+        });
+        Ok(TurnResult {
+            final_text,
+            tool_calls: records,
+            stop_reason,
+            usage,
+        })
     }
 
     /// Runs the tool calls of one model response, emitting their events.
@@ -583,6 +722,24 @@ pub enum TurnError {
         /// Tokens consumed before the truncation.
         usage: Usage,
     },
+    /// The event log could not be written or read.
+    #[error("event store error: {source}")]
+    Store {
+        /// The underlying store failure.
+        #[source]
+        source: EventLogError,
+        /// Tokens consumed before the failure.
+        usage: Usage,
+    },
+    /// The context policy could not materialize a read model.
+    #[error("context error: {source}")]
+    Context {
+        /// The underlying policy or store failure.
+        #[source]
+        source: ContextError,
+        /// Tokens consumed before the failure.
+        usage: Usage,
+    },
 }
 
 impl TurnError {
@@ -593,14 +750,25 @@ impl TurnError {
             Self::Provider { usage, .. }
             | Self::Stalled { usage, .. }
             | Self::TooManyIterations { usage, .. }
-            | Self::Truncated { usage } => *usage,
+            | Self::Truncated { usage }
+            | Self::Store { usage, .. }
+            | Self::Context { usage, .. } => *usage,
         }
+    }
+}
+
+fn abort_category(error: &TurnError) -> AbortCategory {
+    match error {
+        TurnError::Provider { .. } => AbortCategory::Provider,
+        TurnError::Stalled { .. } => AbortCategory::DeadlineExceeded,
+        TurnError::TooManyIterations { .. } => AbortCategory::TooManyIterations,
+        TurnError::Truncated { .. } => AbortCategory::BudgetExceeded,
+        TurnError::Store { .. } | TurnError::Context { .. } => AbortCategory::Internal,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use agnes_history::History;
     use agnes_message::{ContentBlock, Prompt, Text, ToolId, ToolName};
     use agnes_provider::{
         CompletionRequest, CompletionResponse, CompletionStream, MockProvider, ModelId, Provider,
@@ -617,7 +785,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{AgentEvent, ToolRegistry, TurnEngine, TurnError, TurnObserver};
+    use agnes_history::{
+        Event, EventLogError, EventReaderHandle, EventWriter, EventWriterHandle, InMemoryEventLog,
+        Seq,
+    };
+
+    use super::{AgentEvent, ToolRegistry, TurnEngine, TurnError, TurnObserver, TurnSession};
 
     #[derive(Clone, Default)]
     struct RecordingObserver {
@@ -729,6 +902,15 @@ mod tests {
 
     fn engine(max_iterations: usize) -> TurnEngine {
         TurnEngine::new(NonZeroU32::new(100).unwrap()).with_max_iterations(max_iterations)
+    }
+
+    async fn stored_events(session: &TurnSession) -> Vec<agnes_history::StoredEvent> {
+        let mut stream = session.reader().stream_from(Seq::ZERO).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.unwrap());
+        }
+        events
     }
 
     #[derive(Default)]
@@ -1010,11 +1192,11 @@ mod tests {
     async fn stall_detection_aborts_a_silent_stream() {
         let provider = StallingProvider::new();
         let tools = ToolRegistry::new(std::iter::empty::<Echo>()).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("say something").unwrap();
 
         let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
-        let run = engine.run(&provider, &tools, &mut history, None, &prompt);
+        let run = engine.run(&provider, &tools, &mut session, None, &prompt);
         let error = tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("stall detection should fire")
@@ -1026,11 +1208,11 @@ mod tests {
     async fn stall_detection_covers_the_initial_request() {
         let provider = SilentProvider::new();
         let tools = ToolRegistry::new(std::iter::empty::<Echo>()).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("say something").unwrap();
 
         let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
-        let run = engine.run(&provider, &tools, &mut history, None, &prompt);
+        let run = engine.run(&provider, &tools, &mut session, None, &prompt);
         let error = tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("the initial request should be timed out")
@@ -1042,11 +1224,11 @@ mod tests {
     async fn progress_resets_the_stall_timer() {
         let provider = ProgressingProvider::new();
         let tools = ToolRegistry::new(std::iter::empty::<Echo>()).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("say something").unwrap();
 
         let engine = engine(16).with_stall_timeout(Duration::from_millis(50));
-        let run = engine.run(&provider, &tools, &mut history, None, &prompt);
+        let run = engine.run(&provider, &tools, &mut session, None, &prompt);
         let result = tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("the stream should finish")
@@ -1058,14 +1240,14 @@ mod tests {
     async fn forwards_the_model_override_and_caches_long_system_prompts() {
         let provider = CapturingProvider::new();
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("hi").unwrap();
         let system_text = "s".repeat(2_000);
         let system = Prompt::try_from(system_text.as_str()).unwrap();
         let engine = engine(2).with_model(Some(ModelId::try_from("override").unwrap()));
 
         engine
-            .run(&provider, &tools, &mut history, Some(&system), &prompt)
+            .run(&provider, &tools, &mut session, Some(&system), &prompt)
             .await
             .expect("the capturing provider answers");
 
@@ -1085,11 +1267,11 @@ mod tests {
     async fn leaves_the_model_unset_without_an_override() {
         let provider = CapturingProvider::new();
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("hi").unwrap();
 
         engine(2)
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .expect("the capturing provider answers");
 
@@ -1105,13 +1287,13 @@ mod tests {
     async fn streams_deltas_and_reports_events_in_order() {
         let provider = StreamingProvider::new();
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let observer = RecordingObserver::default();
         let engine = engine(16).with_observer(Arc::new(observer.clone()));
         let prompt = Prompt::try_from("say hello").unwrap();
 
         let result = engine
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .unwrap();
 
@@ -1161,13 +1343,13 @@ mod tests {
             },
         }]);
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let observer = RecordingObserver::default();
         let engine = engine(4).with_observer(Arc::new(observer.clone()));
         let prompt = Prompt::try_from("write a lot").unwrap();
 
         let error = engine
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .expect_err("a truncated plain answer is not a result");
         match error {
@@ -1182,7 +1364,7 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
-        assert_eq!(history.len(), 0);
+        assert_eq!(session.history().len(), 0);
         let events = observer.events();
         assert!(
             events
@@ -1204,12 +1386,12 @@ mod tests {
         responses.push(text_response("done"));
         let provider = MockProvider::with_responses(responses);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let engine = TurnEngine::new(NonZeroU32::new(100).unwrap());
         let prompt = Prompt::try_from("keep going").unwrap();
 
         let result = engine
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .expect("the default engine never gives up on tool round trips");
         assert_eq!(result.final_text.as_str(), "done");
@@ -1220,13 +1402,13 @@ mod tests {
     async fn a_failed_turn_reports_usage_and_rolls_back_history() {
         let provider = FailAfterToolProvider::new();
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let observer = RecordingObserver::default();
         let engine = engine(16).with_observer(Arc::new(observer.clone()));
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let error = engine
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .expect_err("the second round trip fails");
 
@@ -1240,7 +1422,17 @@ mod tests {
                 ..
             }
         ));
-        assert!(history.is_empty());
+        assert!(session.history().is_empty());
+        let stored = stored_events(&session).await;
+        assert_eq!(stored.len(), 5);
+        assert!(matches!(stored[0].event, Event::TurnStarted));
+        assert!(matches!(
+            stored.last().unwrap().event,
+            Event::TurnAborted {
+                category: Some(agnes_history::AbortCategory::Provider),
+                ..
+            }
+        ));
         let events = observer.events();
         assert!(
             events
@@ -1265,17 +1457,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_successful_turn_appends_a_contiguous_fact_sequence() {
+        let provider = MockProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("hello").unwrap();
+
+        engine(16)
+            .run(&provider, &tools, &mut session, None, &prompt)
+            .await
+            .unwrap();
+
+        let stored = stored_events(&session).await;
+        assert_eq!(stored.len(), 4);
+        assert_eq!(
+            stored.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![Seq::START, Seq::from(2), Seq::from(3), Seq::from(4)]
+        );
+        assert!(matches!(stored[0].event, Event::TurnStarted));
+        assert!(matches!(stored[1].event, Event::UserMessage(_)));
+        assert!(matches!(stored[2].event, Event::AssistantMessage(_)));
+        match stored[3].event {
+            Event::TurnFinished { turn_start } => assert_eq!(turn_start, stored[0].seq),
+            ref other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(session.history().materialized_through(), Some(Seq::from(4)));
+    }
+
+    struct FailingWriter;
+
+    impl EventWriter for FailingWriter {
+        fn append(
+            &self,
+            _event: Event,
+        ) -> impl std::future::Future<Output = Result<Seq, EventLogError>> + Send {
+            std::future::ready(Err(EventLogError::Unavailable {
+                message: Text::from("offline"),
+            }))
+        }
+
+        fn flush(&self) -> impl std::future::Future<Output = Result<(), EventLogError>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_failure_is_reported_and_leaves_the_read_model_unchanged() {
+        let provider = MockProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let reader = EventReaderHandle::new(InMemoryEventLog::new());
+        let mut session = TurnSession::new(
+            reader,
+            EventWriterHandle::new(FailingWriter),
+            crate::HistoryPolicyHandle::new(crate::RawHistoryPolicy),
+        );
+        let prompt = Prompt::try_from("hello").unwrap();
+
+        let error = engine(16)
+            .run(&provider, &tools, &mut session, None, &prompt)
+            .await
+            .expect_err("the log is unavailable");
+
+        assert!(matches!(error, TurnError::Store { .. }));
+        assert!(session.history().is_empty());
+    }
+
+    #[tokio::test]
     async fn denies_a_mutating_tool_without_an_approver() {
         let provider = MockProvider::with_responses([
             tool_use_response("call_1", "Mutate", json!({})),
             text_response("done"),
         ]);
         let tools = ToolRegistry::new([Mutating]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .unwrap();
 
@@ -1300,12 +1558,12 @@ mod tests {
             text_response("done"),
         ]);
         let tools = ToolRegistry::new([Mutating]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
             .with_approver(Arc::new(approver))
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .unwrap();
 
@@ -1331,12 +1589,12 @@ mod tests {
             text_response("done"),
         ]);
         let tools = ToolRegistry::new([Mutating]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
             .with_approver(Arc::new(approver))
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .unwrap();
 
@@ -1354,11 +1612,11 @@ mod tests {
             text_response("done"),
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .unwrap();
 
@@ -1368,8 +1626,8 @@ mod tests {
         assert_eq!(result.tool_calls[0].name.as_str(), "Echo");
         assert_eq!(result.tool_calls[0].output.as_str(), "hi");
         assert!(!result.tool_calls[0].is_error);
-        assert_eq!(history.len(), 4);
-        match &history.messages()[2].content[0] {
+        assert_eq!(session.history().len(), 4);
+        match &session.history().messages()[2].content[0] {
             ContentBlock::ToolResult {
                 content, is_error, ..
             } => {
@@ -1395,11 +1653,11 @@ mod tests {
 
         let provider = MockProvider::with_responses([first, second]);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .unwrap();
 
@@ -1417,11 +1675,11 @@ mod tests {
         let provider =
             MockProvider::with_responses([tool_use_response("call_1", "Missing", json!({}))]);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("call a tool").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .unwrap();
 
@@ -1442,11 +1700,11 @@ mod tests {
             tool_use_response("call_2", "Echo", json!({"value": "b"})),
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("loop").unwrap();
 
         let error = engine(2)
-            .run(&provider, &tools, &mut history, None, &prompt)
+            .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .expect_err("the turn should hit the iteration cap");
         assert!(matches!(

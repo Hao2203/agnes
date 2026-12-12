@@ -47,6 +47,13 @@ name = "agnes-history"
 version = "0.1.0"
 dependencies = [
  "agnes-message",
+ "async-trait",
+ "futures-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -9,3 +9,25 @@ workspace = true
 
 [dependencies]
 agnes-message = { path = "../agnes-message" }
+
+[dependencies.async-trait]
+workspace = true
+
+[dependencies.futures-util]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[dependencies.jiff]
+workspace = true
+
+[dev-dependencies.tokio]
+workspace = true
+features = ["rt", "macros"]

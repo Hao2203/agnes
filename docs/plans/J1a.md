@@ -1,7 +1,7 @@
 # J1a 实施计划：事件溯源与恢复
 
 > 依据：`DESIGN.md` 的「事实层与读模型」「Turn 生命周期」「上下文策略与摘要能力」「Agent 模型」准则
-> 状态：待执行
+> 状态：已实施（2026-12-12）。实施偏差见文末「实施记录」。
 > 目标版本：0.2
 > 不做：`Summarizer` 实现、压缩检查点、下游事件的生产者、预算触发、`RequestContext`（K1）
 
@@ -487,3 +487,11 @@ cargo run -q -p agnes-cli -- --provider mock --print "hi"
 8. 文档：`DESIGN.md` 状态、`docs/plans/J1a.md`、旧文档头部、`CLAUDE.md`。
 
 每步独立可编译、测试通过；最后一步不再改代码。
+
+## 9. 实施记录（2026-12-12）
+
+- `agnes-history`、`agnes-turn`、`agnes-agent`、`agnes-workflow`、`agnes-cli` 全部迁移完成；全工作区 `fmt`/`clippy -D warnings`/`test`/`rustdoc` 与 CLI smoke 通过。
+- `AgentRun`/`StructuredAgentRun` 仍返回 `History`（由 `TurnSession::into_history` 得到），不暴露一次性 session；工作流与 CLI 行为不变。
+- `TurnSession::append`/`materialize`/`replace_history` 为 `pub(crate)`，仅引擎使用；公开面保持 §2.4 的形状。
+- `RawHistoryPolicy` 采用全量重放（O(n)），未做增量优化；aborted/未完成 turn 按 turn 边界丢弃，当前 turn 保留。
+- 提交合并为一个实现提交（计划 §8 的拆分仅作建议；单文件跨阶段拆分无法在 jj 非交互模式下安全完成）。

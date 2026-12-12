@@ -11,6 +11,7 @@ mod spec;
 use std::fmt;
 use std::sync::Arc;
 
+use agnes_history::{EventReaderHandle, EventWriterHandle};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -28,7 +29,9 @@ pub struct AgentBuilder<P> {
     provider: P,
     spec: AgentSpecBuilder,
     override_spec: Option<AgentSpec>,
-    history: History,
+    session: Option<TurnSession>,
+    event_store: Option<(EventReaderHandle, EventWriterHandle)>,
+    history_policy: Option<HistoryPolicyHandle>,
 }
 
 impl<P> fmt::Debug for AgentBuilder<P> {
@@ -37,7 +40,8 @@ impl<P> fmt::Debug for AgentBuilder<P> {
             .debug_struct("AgentBuilder")
             .field("spec", &self.spec)
             .field("has_spec_override", &self.override_spec.is_some())
-            .field("history", &self.history)
+            .field("has_session", &self.session.is_some())
+            .field("has_event_store", &self.event_store.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -54,7 +58,9 @@ impl<P: Provider> AgentBuilder<P> {
             provider,
             spec: AgentSpecBuilder::new(),
             override_spec: None,
-            history: History::default(),
+            session: None,
+            event_store: None,
+            history_policy: None,
         }
     }
 
@@ -62,8 +68,7 @@ impl<P: Provider> AgentBuilder<P> {
     /// configuration.
     ///
     /// Call this last: it replaces every tool, skill, prompt, and limit set
-    /// through this builder, while [`AgentBuilder::with_history`] still
-    /// applies.
+    /// through this builder. [`AgentBuilder::with_session`] still applies.
     #[must_use]
     pub fn with_spec(mut self, spec: AgentSpec) -> Self {
         self.override_spec = Some(spec);
@@ -93,10 +98,37 @@ impl<P: Provider> AgentBuilder<P> {
         self
     }
 
-    /// Seeds the conversation with existing messages.
+    /// Uses `session` as the agent's event log and read model.
+    ///
+    /// This is the only way to start from durability: pass a session built by
+    /// [`TurnSession::resume`]. It takes precedence over
+    /// [`AgentBuilder::with_event_store`].
     #[must_use]
-    pub fn with_history(mut self, history: History) -> Self {
-        self.history = history;
+    pub fn with_session(mut self, session: TurnSession) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// Uses `reader` and `writer` as the agent's event store.
+    ///
+    /// The log must be empty; a non-empty log belongs in
+    /// [`AgentBuilder::with_session`] with a resumed session, because
+    /// [`AgentBuilder::build`] cannot await the restore.
+    #[must_use]
+    pub fn with_event_store(
+        mut self,
+        reader: EventReaderHandle,
+        writer: EventWriterHandle,
+    ) -> Self {
+        self.event_store = Some((reader, writer));
+        self
+    }
+
+    /// Sets the context policy for the session built by `build`.
+    #[must_use]
+    pub fn with_history_policy(mut self, policy: HistoryPolicyHandle) -> Self {
+        self.history_policy = Some(policy.clone());
+        self.spec = self.spec.with_history_policy(policy);
         self
     }
 
@@ -162,10 +194,20 @@ impl<P: Provider> AgentBuilder<P> {
             Some(spec) => spec,
             None => self.spec.build()?,
         };
+        let policy = self
+            .history_policy
+            .unwrap_or_else(|| spec.history_policy().clone());
+        let session = match self.session {
+            Some(session) => session,
+            None => match self.event_store {
+                Some((reader, writer)) => TurnSession::new(reader, writer, policy),
+                None => TurnSession::in_memory_with_policy(policy),
+            },
+        };
         Ok(Agent {
             provider: self.provider,
             spec,
-            history: self.history,
+            session,
         })
     }
 }
@@ -194,7 +236,7 @@ fn composed_system_prompt(
 pub struct Agent<P> {
     provider: P,
     spec: AgentSpec,
-    history: History,
+    session: TurnSession,
 }
 
 impl<P> fmt::Debug for Agent<P> {
@@ -202,7 +244,7 @@ impl<P> fmt::Debug for Agent<P> {
         formatter
             .debug_struct("Agent")
             .field("spec", &self.spec)
-            .field("history", &self.history)
+            .field("session", &self.session)
             .finish_non_exhaustive()
     }
 }
@@ -219,7 +261,7 @@ impl<P: Provider> Agent<P> {
     /// calling tools.
     pub async fn run_turn(&mut self, prompt: Prompt) -> Result<TurnResult, TurnError> {
         self.spec
-            .run_with_history(&self.provider, &mut self.history, prompt)
+            .run_with_session(&self.provider, &mut self.session, prompt)
             .await
     }
 
@@ -240,7 +282,7 @@ impl<P: Provider> Agent<P> {
         T: DeserializeOwned + JsonSchema,
     {
         self.spec
-            .run_as_with_history(&self.provider, &mut self.history, prompt)
+            .run_as_with_session(&self.provider, &mut self.session, prompt)
             .await
     }
 
@@ -261,14 +303,20 @@ impl<P: Provider> Agent<P> {
         T: DeserializeOwned,
     {
         self.spec
-            .run_with_schema_into_history(&self.provider, &mut self.history, prompt, schema)
+            .run_with_schema_into_session(&self.provider, &mut self.session, prompt, schema)
             .await
     }
 
     /// The accumulated conversation.
     #[must_use]
     pub fn history(&self) -> &History {
-        &self.history
+        self.session.history()
+    }
+
+    /// The session backing this agent's event log and read model.
+    #[must_use]
+    pub fn session(&self) -> &TurnSession {
+        &self.session
     }
 
     /// The registered tools.
@@ -360,8 +408,9 @@ pub use agnes_tool::{
     RegistryError, Tool, ToolError, ToolPreview, ToolRegistry, Workspace, Write,
 };
 pub use agnes_turn::{
-    AgentEvent, DEFAULT_MAX_ITERATIONS, StructuredOutputError, ToolCall, ToolCallRecord,
-    TurnEngine, TurnError, TurnObserver, TurnResult,
+    AgentEvent, DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, RawHistoryPolicy,
+    StructuredOutputError, ToolCall, ToolCallRecord, TurnEngine, TurnError, TurnObserver,
+    TurnResult, TurnSession,
 };
 pub use spec::{AgentRun, AgentSpec, AgentSpecBuilder, StructuredAgentRun};
 
@@ -369,6 +418,9 @@ pub use spec::{AgentRun, AgentSpec, AgentSpecBuilder, StructuredAgentRun};
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use agnes_history::{
+        Event, EventReaderHandle, EventWriter, EventWriterHandle, InMemoryEventLog, Seq,
+    };
     use agnes_message::{ContentBlock, Prompt, PromptError, Text, ToolId, ToolName};
     use agnes_provider::{
         CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, ProviderKind,
@@ -380,8 +432,9 @@ mod tests {
     use serde::Deserialize;
 
     use super::{
-        AgentBuilder, AgentError, AgentEvent, AgentSpec, BuildError, MockProvider,
-        StructuredAgentRun, StructuredOutputError, StructuredTurn, TurnObserver,
+        AgentBuilder, AgentError, AgentEvent, AgentSpec, BuildError, HistoryPolicyHandle,
+        MockProvider, RawHistoryPolicy, StructuredAgentRun, StructuredOutputError, StructuredTurn,
+        TurnObserver, TurnSession,
     };
 
     #[derive(Clone, Default)]
@@ -476,6 +529,20 @@ mod tests {
         }
     }
 
+    fn text_response_with_usage(
+        value: &str,
+        stop_reason: StopReason,
+        usage: Usage,
+    ) -> CompletionResponse {
+        CompletionResponse {
+            content: vec![ContentBlock::Text {
+                text: Text::from(value),
+            }],
+            stop_reason,
+            usage,
+        }
+    }
+
     fn structured_agent(provider: MockProvider) -> super::Agent<MockProvider> {
         AgentBuilder::new(provider)
             .max_output(200)
@@ -541,6 +608,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_keeps_one_session_across_turns() {
+        let mut agent = AgentBuilder::new(MockProvider::new())
+            .max_output(100)
+            .build()
+            .unwrap();
+
+        agent
+            .run_turn(Prompt::try_from("first").unwrap())
+            .await
+            .unwrap();
+        agent
+            .run_turn(Prompt::try_from("second").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(agent.history().len(), 4);
+        assert_eq!(
+            agent.session().reader().latest_seq().await.unwrap(),
+            Seq::from(8)
+        );
+        assert_eq!(
+            agent.session().history().materialized_through(),
+            Some(Seq::from(8))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_builder_can_start_from_an_empty_event_store() {
+        let log = InMemoryEventLog::new();
+        let reader = EventReaderHandle::new(log.clone());
+        let mut agent = AgentBuilder::new(MockProvider::new())
+            .max_output(100)
+            .with_event_store(reader.clone(), EventWriterHandle::new(log))
+            .build()
+            .unwrap();
+
+        agent
+            .run_turn(Prompt::try_from("persisted").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(reader.latest_seq().await.unwrap(), Seq::from(4));
+        assert_eq!(agent.history().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_builder_session_resumes_a_finished_log() {
+        let log = InMemoryEventLog::new();
+        log.append(Event::TurnStarted).await.unwrap();
+        log.append(Event::UserMessage(super::Message {
+            role: super::Role::User,
+            content: vec![ContentBlock::Text {
+                text: Text::from("earlier"),
+            }],
+        }))
+        .await
+        .unwrap();
+        log.append(Event::TurnFinished {
+            turn_start: Seq::START,
+        })
+        .await
+        .unwrap();
+        let session = TurnSession::resume(
+            EventReaderHandle::new(log.clone()),
+            EventWriterHandle::new(log),
+            HistoryPolicyHandle::new(RawHistoryPolicy),
+        )
+        .await
+        .unwrap();
+        let mut agent = AgentBuilder::new(MockProvider::new())
+            .max_output(100)
+            .with_session(session)
+            .build()
+            .unwrap();
+
+        assert_eq!(agent.history().len(), 1);
+        agent
+            .run_turn(Prompt::try_from("second").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(agent.history().len(), 3);
+        assert_eq!(
+            agent.session().reader().latest_seq().await.unwrap(),
+            Seq::from(7)
+        );
+    }
+
+    #[tokio::test]
     async fn accepts_a_boxed_provider() {
         let provider: Box<dyn Provider> = Box::new(MockProvider::new());
         let mut agent = AgentBuilder::new(provider).build().unwrap();
@@ -594,6 +750,46 @@ mod tests {
 
         assert_eq!(out.value.city, "上海");
         assert_eq!(agent.history().len(), 4);
+        assert_eq!(
+            agent.session().reader().latest_seq().await.unwrap(),
+            Seq::from(8)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repair_turn_reports_both_turns_usage() {
+        let provider = MockProvider::with_responses([
+            text_response_with_usage(
+                "not json",
+                StopReason::EndTurn,
+                Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                },
+            ),
+            text_response_with_usage(
+                r#"{"city":"上海","temperature_c":18.0}"#,
+                StopReason::EndTurn,
+                Usage {
+                    input_tokens: 20,
+                    output_tokens: 5,
+                },
+            ),
+        ]);
+        let mut agent = structured_agent(provider);
+
+        let out: StructuredTurn<Weather> = agent
+            .run_turn_as(Prompt::try_from("上海天气").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out.result.usage,
+            Usage {
+                input_tokens: 30,
+                output_tokens: 7,
+            }
+        );
     }
 
     #[tokio::test]
@@ -800,12 +996,8 @@ mod tests {
         assert_eq!(first.history.len(), 2);
         assert_eq!(second.result.final_text.as_str(), "second");
         assert_eq!(second.history.len(), 2);
-        assert_eq!(first.history, {
-            let mut history = agnes_history::History::new();
-            history.push_user_text(Text::from("first"));
-            history.push_assistant_text(Text::from("first"));
-            history
-        });
+        assert_eq!(first.history.messages()[0].content.len(), 1);
+        assert_eq!(first.history.messages()[1].content.len(), 1);
     }
 
     #[tokio::test]

@@ -18,7 +18,8 @@ use agnes_provider::Provider;
 use agnes_skill::SkillSet;
 use agnes_tool::{Approver, Tool, ToolRegistry};
 use agnes_turn::{
-    DEFAULT_MAX_ITERATIONS, StructuredOutputError, TurnEngine, TurnError, TurnObserver, TurnResult,
+    DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, RawHistoryPolicy, StructuredOutputError,
+    TurnEngine, TurnError, TurnObserver, TurnResult, TurnSession,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -60,6 +61,7 @@ pub struct AgentSpec {
     stall_timeout: Option<Duration>,
     observer: Option<Arc<dyn TurnObserver>>,
     approver: Option<Arc<dyn Approver>>,
+    history_policy: HistoryPolicyHandle,
 }
 
 impl fmt::Debug for AgentSpec {
@@ -74,6 +76,7 @@ impl fmt::Debug for AgentSpec {
             .field("stall_timeout", &self.stall_timeout)
             .field("has_observer", &self.observer.is_some())
             .field("has_approver", &self.approver.is_some())
+            .field("history_policy", &self.history_policy)
             .finish()
     }
 }
@@ -121,6 +124,21 @@ impl AgentSpec {
     #[must_use]
     pub fn stall_timeout(&self) -> Option<Duration> {
         self.stall_timeout
+    }
+
+    /// The context policy new sessions start with.
+    #[must_use]
+    pub fn history_policy(&self) -> &HistoryPolicyHandle {
+        &self.history_policy
+    }
+
+    /// Returns a copy whose fresh sessions use `policy`.
+    #[must_use]
+    pub fn with_history_policy(&self, policy: HistoryPolicyHandle) -> Self {
+        Self {
+            history_policy: policy,
+            ..self.clone()
+        }
     }
 
     /// The observer this spec reports to, if any.
@@ -246,11 +264,14 @@ impl AgentSpec {
     where
         P: Provider + ?Sized,
     {
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory_with_policy(self.history_policy.clone());
         let result = self
-            .run_with_history(provider, &mut history, prompt)
+            .run_with_session(provider, &mut session, prompt)
             .await?;
-        Ok(AgentRun { result, history })
+        Ok(AgentRun {
+            result,
+            history: session.into_history(),
+        })
     }
 
     /// Runs one structured turn with a fresh history and returns that history.
@@ -268,14 +289,14 @@ impl AgentSpec {
         T: DeserializeOwned + JsonSchema,
         P: Provider + ?Sized,
     {
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory_with_policy(self.history_policy.clone());
         let turn = self
-            .run_as_with_history(provider, &mut history, prompt)
+            .run_as_with_session(provider, &mut session, prompt)
             .await?;
         Ok(StructuredAgentRun {
             value: turn.value,
             result: turn.result,
-            history,
+            history: session.into_history(),
         })
     }
 
@@ -296,21 +317,21 @@ impl AgentSpec {
         T: DeserializeOwned,
         P: Provider + ?Sized,
     {
-        let mut history = History::new();
+        let mut session = TurnSession::in_memory_with_policy(self.history_policy.clone());
         let turn = self
-            .run_with_schema_into_history(provider, &mut history, prompt, schema)
+            .run_with_schema_into_session(provider, &mut session, prompt, schema)
             .await?;
         Ok(StructuredAgentRun {
             value: turn.value,
             result: turn.result,
-            history,
+            history: session.into_history(),
         })
     }
 
-    pub(crate) async fn run_with_history<P>(
+    pub(crate) async fn run_with_session<P>(
         &self,
         provider: &P,
-        history: &mut History,
+        session: &mut TurnSession,
         prompt: Prompt,
     ) -> Result<TurnResult, TurnError>
     where
@@ -320,17 +341,17 @@ impl AgentSpec {
             .run(
                 provider,
                 &self.tools,
-                history,
+                session,
                 self.system_prompt.as_ref(),
                 &prompt,
             )
             .await
     }
 
-    pub(crate) async fn run_as_with_history<T, P>(
+    pub(crate) async fn run_as_with_session<T, P>(
         &self,
         provider: &P,
-        history: &mut History,
+        session: &mut TurnSession,
         prompt: Prompt,
     ) -> Result<StructuredTurn<T>, AgentError>
     where
@@ -341,15 +362,19 @@ impl AgentSpec {
             message: Text::from(error.to_string()),
         })?;
         let result = self
-            .run_structured(provider, history, prompt, &schema)
+            .run_structured(provider, session, prompt, &schema)
             .await?;
+        let first_usage = result.usage;
         match result.parse::<T>() {
             Ok(value) => Ok(StructuredTurn { value, result }),
             Err(StructuredOutputError::InvalidJson { message }) => {
                 let repair = repair_prompt(message.as_str())?;
-                let result = self
-                    .run_structured(provider, history, repair, &schema)
+                let mut result = self
+                    .run_structured(provider, session, repair, &schema)
                     .await?;
+                // A repair turn runs in the same session; report both turns'
+                // token usage so callers do not lose the first attempt.
+                result.usage += first_usage;
                 let value = result.parse::<T>()?;
                 Ok(StructuredTurn { value, result })
             }
@@ -357,10 +382,10 @@ impl AgentSpec {
         }
     }
 
-    pub(crate) async fn run_with_schema_into_history<T, P>(
+    pub(crate) async fn run_with_schema_into_session<T, P>(
         &self,
         provider: &P,
-        history: &mut History,
+        session: &mut TurnSession,
         prompt: Prompt,
         mut schema: Value,
     ) -> Result<StructuredTurn<T>, AgentError>
@@ -370,7 +395,7 @@ impl AgentSpec {
     {
         schema::sanitize(&mut schema);
         let result = self
-            .run_structured(provider, history, prompt, &schema)
+            .run_structured(provider, session, prompt, &schema)
             .await?;
         let value = result.parse::<T>()?;
         Ok(StructuredTurn { value, result })
@@ -379,7 +404,7 @@ impl AgentSpec {
     async fn run_structured<P>(
         &self,
         provider: &P,
-        history: &mut History,
+        session: &mut TurnSession,
         prompt: Prompt,
         schema: &Value,
     ) -> Result<TurnResult, TurnError>
@@ -390,7 +415,7 @@ impl AgentSpec {
             .run_with_schema(
                 provider,
                 &self.tools,
-                history,
+                session,
                 self.system_prompt.as_ref(),
                 &prompt,
                 Some(schema),
@@ -409,6 +434,7 @@ pub struct AgentSpecBuilder {
     stall_timeout: Option<Duration>,
     observer: Option<Arc<dyn TurnObserver>>,
     approver: Option<Arc<dyn Approver>>,
+    history_policy: HistoryPolicyHandle,
 }
 
 impl AgentSpecBuilder {
@@ -425,6 +451,7 @@ impl AgentSpecBuilder {
             stall_timeout: None,
             observer: None,
             approver: None,
+            history_policy: HistoryPolicyHandle::new(RawHistoryPolicy),
         }
     }
 
@@ -503,6 +530,13 @@ impl AgentSpecBuilder {
         self
     }
 
+    /// Sets the context policy fresh sessions start with.
+    #[must_use]
+    pub fn with_history_policy(mut self, policy: HistoryPolicyHandle) -> Self {
+        self.history_policy = policy;
+        self
+    }
+
     /// Validates the configuration and builds the spec.
     ///
     /// # Errors
@@ -526,6 +560,7 @@ impl AgentSpecBuilder {
             stall_timeout: self.stall_timeout,
             observer: self.observer,
             approver: self.approver,
+            history_policy: self.history_policy,
         })
     }
 }

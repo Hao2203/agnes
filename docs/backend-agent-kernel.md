@@ -1,6 +1,6 @@
 # Agnes：后端 Agent 内核与事件溯源契约
 
-> 状态：契约修订版，待实施（J1a → J1b → K1）
+> 状态：契约修订版；J1a 已实施（2026-12-12），J1b → K1 待实施
 > 架构准则：见根目录 `DESIGN.md`；实施计划见 `docs/plans/`。本文件是内核契约与决策日志。
 > 日期：2026-12-11（同日审阅后修订：恢复/对账入口、预算触发输入、下游事件类型、审计元数据、K1 配置出口；随后按根目录 `DESIGN.md` 收敛摘要能力边界）
 > 前置文档：`docs/agent-cli-and-workflow-review.md`（v1 CLI/工作流决策，已冻结）
@@ -660,7 +660,7 @@ return 原错误（store 失败则 TurnError::Store）
 `Agent::run_turn_as` / `AgentSpec::run_once_as` 在最终文本不是合法 JSON（`InvalidJson`）时会追加一个修复 prompt，再跑一次 turn；`Refused` / `Truncated` 不修复。事件意义上这是**两个 turn**：第一个 turn 成功（`TurnFinished`），第二个 turn 是新的 `TurnStarted`；两者都留在日志里。
 
 - 修复轮必须使用同一个 `TurnSession`，不能新建历史；否则修复 prompt 看不到上一次的无效输出。
-- `StructuredTurn` 目前只携带第二个 turn 的 `TurnResult`。服务端计费/预算需要把两轮 usage 相加；实现 J1a 时让 `StructuredTurn` 或调用方累计两轮 usage，避免第一轮 token 丢失。
+- `StructuredTurn` 现在累计修复轮与首次轮的 usage（J1a 已实现），避免第一轮 token 丢失。
 - 预算检查按每个 turn 独立执行；如果第一个 turn 已超预算，不开始修复轮。
 
 ---

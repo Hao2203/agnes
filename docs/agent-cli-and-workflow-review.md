@@ -7,6 +7,7 @@
 > 范围：`agnes-*` 全部 crate，以及 HEAD 中的 `docs/workflow-design.md`
 > 目标：用本项目实现 agent CLI，v1 支持「手动编写工作流」；「agent 编写自动化工作流」放 v2
 > 后续：后端服务嵌入需求与事件溯源内核契约见 `docs/backend-agent-kernel.md`；本文 v1 决策保持不变
+> J1a（事件日志 + 物化 History + TurnSession + Agent/引擎集成）已于 2026-12-12 实施，见 `docs/plans/J1a.md`
 
 ---
 

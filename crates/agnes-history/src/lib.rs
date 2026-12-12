@@ -1,32 +1,461 @@
-//! An in-memory conversation history shared by agent runs.
+//! Conversation facts and the read model materialized from them.
 //!
-//! The history is the append-only log. [`History::context`] returns a
-//! read-only [`Context`] view of the messages a provider should see, so
-//! callers can pass a stable snapshot without handing out mutable access to
-//! the log.
-//!
-//! The history stores provider-agnostic [`Message`] values and never depends
-//! on a provider crate.
+//! [`Event`] values are the append-only facts. An [`EventReader`] streams them
+//! back in sequence order, and a [`History`] is a provider-facing read model
+//! built from them. The default [`InMemoryEventLog`] is both a reader and a
+//! writer; persistent hosts implement the two traits separately.
 
-use agnes_message::{ContentBlock, Context, Message, Role, Text};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
-/// A position in a [`History`], used to view only the messages appended after
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Marker(usize);
+use agnes_message::{Context, Message, Text};
+use async_trait::async_trait;
+use futures_util::Stream;
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-impl Marker {
-    /// The number of messages that preceded this marker when it was created.
+/// A position in an event log.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct Seq(u64);
+
+impl Seq {
+    /// No event has been written.
+    pub const ZERO: Self = Self(0);
+    /// The sequence assigned to the first event.
+    pub const START: Self = Self(1);
+
+    /// Returns the raw sequence number.
     #[must_use]
-    pub const fn index(self) -> usize {
+    pub const fn get(self) -> u64 {
         self.0
     }
 }
 
-/// An ordered, growing list of conversation messages.
+impl From<u64> for Seq {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for Seq {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// Why a turn was aborted.
+///
+/// This is a best-effort classification. Recovery only relies on the turn
+/// boundary, so a missing category after a crash is normal.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbortCategory {
+    /// The caller cancelled the turn.
+    Cancelled,
+    /// The turn or provider deadline expired.
+    DeadlineExceeded,
+    /// A turn budget was exhausted.
+    BudgetExceeded,
+    /// The iteration cap was reached.
+    TooManyIterations,
+    /// The provider failed.
+    Provider,
+    /// An internal failure occurred.
+    Internal,
+}
+
+/// An extension fact owned by a policy or the engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownstreamEvent {
+    /// Versioned kind, such as `kernel.compaction@v1`.
+    pub kind: Text,
+    /// Payload understood only by the writer.
+    pub payload: serde_json::Value,
+}
+
+/// A fact in a session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// A turn began.
+    TurnStarted,
+    /// The user supplied a prompt.
+    UserMessage(Message),
+    /// The model produced a message.
+    AssistantMessage(Message),
+    /// A tool result was fed back to the model.
+    ToolResult(Message),
+    /// A turn completed successfully.
+    TurnFinished {
+        /// Sequence of the turn's `TurnStarted`.
+        turn_start: Seq,
+    },
+    /// A turn failed or was cancelled.
+    TurnAborted {
+        /// Sequence of the turn's `TurnStarted`.
+        turn_start: Seq,
+        /// Best-effort reason category.
+        category: Option<AbortCategory>,
+        /// Human-readable detail.
+        reason: Option<Text>,
+    },
+    /// An extension fact.
+    Downstream(DownstreamEvent),
+}
+
+/// An event with the log-assigned sequence and timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredEvent {
+    /// Sequence assigned by the writer.
+    pub seq: Seq,
+    /// Wall-clock time assigned by the store, in milliseconds.
+    pub recorded_at_millis: i64,
+    /// The fact.
+    pub event: Event,
+}
+
+/// Failures reported by an event store.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum EventLogError {
+    /// The store cannot currently be reached.
+    #[error("event log unavailable: {message}")]
+    Unavailable {
+        /// Description of the problem.
+        message: Text,
+    },
+    /// An event could not be encoded or decoded.
+    #[error("event encoding failed: {message}")]
+    Encoding {
+        /// Description of the problem.
+        message: Text,
+    },
+    /// The backing store failed.
+    #[error("event log backend failed: {message}")]
+    Backend {
+        /// Description of the problem.
+        message: Text,
+    },
+}
+
+/// A boxed stream of stored events.
+pub type EventStream = Pin<Box<dyn Stream<Item = Result<StoredEvent, EventLogError>> + Send>>;
+
+/// Reads events from a session log.
+pub trait EventReader: Send + Sync {
+    /// Streams events with `seq > after`, ascending.
+    fn stream_from(
+        &self,
+        after: Seq,
+    ) -> impl Future<Output = Result<EventStream, EventLogError>> + Send;
+
+    /// Streams events with `seq < before`, descending. `None` starts at the
+    /// latest event.
+    fn stream_reverse(
+        &self,
+        before: Option<Seq>,
+    ) -> impl Future<Output = Result<EventStream, EventLogError>> + Send;
+
+    /// The latest assigned sequence, or [`Seq::ZERO`] for an empty log.
+    fn latest_seq(&self) -> impl Future<Output = Result<Seq, EventLogError>> + Send;
+}
+
+/// Appends events to a session log.
+pub trait EventWriter: Send + Sync {
+    /// Appends one event and returns the assigned sequence.
+    fn append(&self, event: Event) -> impl Future<Output = Result<Seq, EventLogError>> + Send;
+
+    /// Flushes the persistence boundary. After this returns, previously
+    /// appended events should be durable.
+    fn flush(&self) -> impl Future<Output = Result<(), EventLogError>> + Send;
+}
+
+#[async_trait]
+trait DynEventReader: Send + Sync {
+    async fn stream_from(&self, after: Seq) -> Result<EventStream, EventLogError>;
+    async fn stream_reverse(&self, before: Option<Seq>) -> Result<EventStream, EventLogError>;
+    async fn latest_seq(&self) -> Result<Seq, EventLogError>;
+}
+
+#[async_trait]
+impl<T> DynEventReader for T
+where
+    T: EventReader,
+{
+    async fn stream_from(&self, after: Seq) -> Result<EventStream, EventLogError> {
+        EventReader::stream_from(self, after).await
+    }
+
+    async fn stream_reverse(&self, before: Option<Seq>) -> Result<EventStream, EventLogError> {
+        EventReader::stream_reverse(self, before).await
+    }
+
+    async fn latest_seq(&self) -> Result<Seq, EventLogError> {
+        EventReader::latest_seq(self).await
+    }
+}
+
+#[async_trait]
+trait DynEventWriter: Send + Sync {
+    async fn append(&self, event: Event) -> Result<Seq, EventLogError>;
+    async fn flush(&self) -> Result<(), EventLogError>;
+}
+
+#[async_trait]
+impl<T> DynEventWriter for T
+where
+    T: EventWriter,
+{
+    async fn append(&self, event: Event) -> Result<Seq, EventLogError> {
+        EventWriter::append(self, event).await
+    }
+
+    async fn flush(&self) -> Result<(), EventLogError> {
+        EventWriter::flush(self).await
+    }
+}
+
+/// A cloneable, object-safe reader handle.
+#[derive(Clone)]
+pub struct EventReaderHandle(Arc<dyn DynEventReader>);
+
+impl fmt::Debug for EventReaderHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EventReaderHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventReaderHandle {
+    /// Wraps a reader for runtime-polymorphic use.
+    #[must_use]
+    pub fn new<T>(reader: T) -> Self
+    where
+        T: EventReader + 'static,
+    {
+        Self(Arc::new(reader))
+    }
+
+    /// Streams events with `seq > after`, ascending.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's failure.
+    pub async fn stream_from(&self, after: Seq) -> Result<EventStream, EventLogError> {
+        self.0.stream_from(after).await
+    }
+
+    /// Streams events with `seq < before`, descending.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's failure.
+    pub async fn stream_reverse(&self, before: Option<Seq>) -> Result<EventStream, EventLogError> {
+        self.0.stream_reverse(before).await
+    }
+
+    /// Returns the latest sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's failure.
+    pub async fn latest_seq(&self) -> Result<Seq, EventLogError> {
+        self.0.latest_seq().await
+    }
+}
+
+/// A cloneable, object-safe writer handle.
+#[derive(Clone)]
+pub struct EventWriterHandle(Arc<dyn DynEventWriter>);
+
+impl fmt::Debug for EventWriterHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EventWriterHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventWriterHandle {
+    /// Wraps a writer for runtime-polymorphic use.
+    #[must_use]
+    pub fn new<T>(writer: T) -> Self
+    where
+        T: EventWriter + 'static,
+    {
+        Self(Arc::new(writer))
+    }
+
+    /// Appends one event.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's failure.
+    pub async fn append(&self, event: Event) -> Result<Seq, EventLogError> {
+        self.0.append(event).await
+    }
+
+    /// Flushes the persistence boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's failure.
+    pub async fn flush(&self) -> Result<(), EventLogError> {
+        self.0.flush().await
+    }
+}
+
+/// The default in-memory event store.
+///
+/// Clones share the same log. `append` and `latest_seq` use a standard mutex;
+/// stream methods clone a snapshot under the lock and never hold it across an
+/// await point.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryEventLog {
+    events: Arc<Mutex<Vec<StoredEvent>>>,
+}
+
+impl InMemoryEventLog {
+    /// Creates an empty log.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a snapshot of every stored event.
+    #[must_use]
+    pub fn events(&self) -> Vec<StoredEvent> {
+        self.events
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn lock_error() -> EventLogError {
+    EventLogError::Backend {
+        message: Text::from("event log mutex poisoned"),
+    }
+}
+
+impl InMemoryEventLog {
+    fn snapshot_from(&self, after: Seq) -> Result<Vec<StoredEvent>, EventLogError> {
+        let events = self.events.lock().map_err(|_| lock_error())?;
+        Ok(events
+            .iter()
+            .filter(|stored| stored.seq > after)
+            .cloned()
+            .collect())
+    }
+
+    fn snapshot_reverse(&self, before: Option<Seq>) -> Result<Vec<StoredEvent>, EventLogError> {
+        let events = self.events.lock().map_err(|_| lock_error())?;
+        let mut selected = events
+            .iter()
+            .filter(|stored| before.is_none_or(|seq| stored.seq < seq))
+            .cloned()
+            .collect::<Vec<_>>();
+        selected.reverse();
+        Ok(selected)
+    }
+
+    fn snapshot_latest(&self) -> Result<Seq, EventLogError> {
+        let events = self.events.lock().map_err(|_| lock_error())?;
+        Ok(events.last().map_or(Seq::ZERO, |stored| stored.seq))
+    }
+
+    fn append_event(&self, event: Event) -> Result<Seq, EventLogError> {
+        let mut events = self.events.lock().map_err(|_| lock_error())?;
+        let seq = events
+            .last()
+            .map_or(Seq::START, |stored| Seq::from(stored.seq.get() + 1));
+        events.push(StoredEvent {
+            seq,
+            recorded_at_millis: jiff::Timestamp::now().as_millisecond(),
+            event,
+        });
+        Ok(seq)
+    }
+}
+
+impl EventReader for InMemoryEventLog {
+    fn stream_from(
+        &self,
+        after: Seq,
+    ) -> impl Future<Output = Result<EventStream, EventLogError>> + Send {
+        let events = self.snapshot_from(after);
+        async move {
+            let events = events?;
+            Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as EventStream)
+        }
+    }
+
+    fn stream_reverse(
+        &self,
+        before: Option<Seq>,
+    ) -> impl Future<Output = Result<EventStream, EventLogError>> + Send {
+        let events = self.snapshot_reverse(before);
+        async move {
+            let events = events?;
+            Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as EventStream)
+        }
+    }
+
+    fn latest_seq(&self) -> impl Future<Output = Result<Seq, EventLogError>> + Send {
+        let latest = self.snapshot_latest();
+        async move { latest }
+    }
+}
+
+impl EventWriter for InMemoryEventLog {
+    fn append(&self, event: Event) -> impl Future<Output = Result<Seq, EventLogError>> + Send {
+        let result = self.append_event(event);
+        async move { result }
+    }
+
+    fn flush(&self) -> impl Future<Output = Result<(), EventLogError>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+/// Where a [`HistoryEntry`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EntrySource {
+    /// A core event.
+    Event(Seq),
+    /// A downstream event.
+    Downstream(Seq),
+    /// A summary introduced by a compaction event.
+    Summary {
+        /// Sequence of the compaction event.
+        compaction: Seq,
+    },
+}
+
+/// One provider-facing message in a [`History`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryEntry {
+    /// The fact this entry was derived from.
+    pub source: EntrySource,
+    /// The message sent to the provider.
+    pub message: Message,
+}
+
+/// A materialized, provider-facing view of a session.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct History {
+    entries: Vec<HistoryEntry>,
     messages: Vec<Message>,
+    materialized_through: Option<Seq>,
 }
 
 impl History {
@@ -36,25 +465,15 @@ impl History {
         Self::default()
     }
 
-    /// Appends a message.
-    pub fn push(&mut self, message: Message) {
-        self.messages.push(message);
-    }
-
-    /// Appends a user message containing a single text block.
-    pub fn push_user_text(&mut self, text: Text) {
-        self.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text { text }],
-        });
-    }
-
-    /// Appends an assistant message containing a single text block.
-    pub fn push_assistant_text(&mut self, text: Text) {
-        self.push(Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Text { text }],
-        });
+    /// Builds a history from entries and a materialization watermark.
+    #[must_use]
+    pub fn from_entries(entries: Vec<HistoryEntry>, materialized_through: Option<Seq>) -> Self {
+        let messages = entries.iter().map(|entry| entry.message.clone()).collect();
+        Self {
+            entries,
+            messages,
+            materialized_through,
+        }
     }
 
     /// Returns a read-only view of the whole history.
@@ -63,35 +482,33 @@ impl History {
         Context::new(&self.messages)
     }
 
-    /// Returns a view of the messages appended after `marker`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `marker` points past the end of this history, which happens
-    /// when it was taken from a longer history.
-    #[must_use]
-    pub fn context_from(&self, marker: Marker) -> Context<'_> {
-        Context::new(&self.messages[marker.index()..])
-    }
-
-    /// Marks the current end of the history.
-    #[must_use]
-    pub fn mark(&self) -> Marker {
-        Marker(self.messages.len())
-    }
-
     /// Returns the messages, oldest first.
     #[must_use]
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
 
-    /// Iterates over the messages, oldest first.
-    pub fn iter(&self) -> impl Iterator<Item = &Message> {
-        self.messages.iter()
+    /// Returns the entries, oldest first.
+    #[must_use]
+    pub fn entries(&self) -> &[HistoryEntry] {
+        &self.entries
     }
 
-    /// Number of stored messages.
+    /// The highest sequence included in this read model.
+    #[must_use]
+    pub fn materialized_through(&self) -> Option<Seq> {
+        self.materialized_through
+    }
+
+    /// The highest sequence represented by a summary, if any.
+    ///
+    /// J1a has no compaction producer, so this is always `None`.
+    #[must_use]
+    pub fn summarized_through(&self) -> Option<Seq> {
+        None
+    }
+
+    /// Number of messages.
     #[must_use]
     pub fn len(&self) -> usize {
         self.messages.len()
@@ -103,86 +520,98 @@ impl History {
         self.messages.is_empty()
     }
 
-    /// Removes every message.
-    pub fn clear(&mut self) {
-        self.messages.clear();
+    /// Iterates over the messages, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &Message> {
+        self.messages.iter()
     }
 
-    /// Shortens the history to `len` messages.
-    ///
-    /// This is the rollback primitive for a failed turn: record
-    /// [`History::len`] before appending and restore it on error. When `len`
-    /// exceeds the current length this does nothing.
-    pub fn truncate(&mut self, len: usize) {
-        self.messages.truncate(len);
+    /// Removes every entry.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.messages.clear();
+        self.materialized_through = None;
+    }
+
+    /// Appends one entry to the read model.
+    pub fn push_entry(&mut self, entry: HistoryEntry) {
+        self.messages.push(entry.message.clone());
+        self.entries.push(entry);
+    }
+
+    /// Advances the materialization watermark.
+    pub fn set_materialized_through(&mut self, seq: Seq) {
+        self.materialized_through = Some(seq);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use agnes_message::{ContentBlock, Role, Text};
+    use agnes_message::{ContentBlock, Role};
 
-    use super::History;
+    use super::{EntrySource, History, HistoryEntry, Seq};
 
-    fn text_of(message: &agnes_message::Message) -> &str {
-        match &message.content[0] {
-            ContentBlock::Text { text } => text.as_str(),
-            other => panic!("unexpected block: {other:?}"),
+    fn message(text: &str) -> agnes_message::Message {
+        agnes_message::Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: agnes_message::Text::from(text),
+            }],
+        }
+    }
+
+    fn entry(seq: u64, text: &str) -> HistoryEntry {
+        HistoryEntry {
+            source: EntrySource::Event(Seq::from(seq)),
+            message: message(text),
         }
     }
 
     #[test]
-    fn context_tracks_appended_messages() {
+    fn entries_and_messages_stay_in_order() {
         let mut history = History::new();
-        assert!(history.context().is_empty());
+        history.push_entry(entry(1, "one"));
+        history.push_entry(entry(2, "two"));
 
-        history.push_user_text(Text::from("one"));
-        history.push_assistant_text(Text::from("two"));
-
-        assert_eq!(history.context().len(), 2);
-        assert_eq!(text_of(&history.context().as_slice()[0]), "one");
-        assert_eq!(text_of(&history.context().as_slice()[1]), "two");
-    }
-
-    #[test]
-    fn marker_views_only_the_suffix() {
-        let mut history = History::new();
-        history.push_user_text(Text::from("before"));
-
-        let marker = history.mark();
-        assert_eq!(marker.index(), 1);
-
-        history.push_assistant_text(Text::from("after"));
-
-        let suffix = history.context_from(marker);
-        assert_eq!(suffix.len(), 1);
-        assert_eq!(text_of(&suffix.as_slice()[0]), "after");
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history
+                .entries()
+                .iter()
+                .map(|entry| entry.source)
+                .collect::<Vec<_>>(),
+            vec![
+                EntrySource::Event(Seq::START),
+                EntrySource::Event(Seq::from(2))
+            ]
+        );
         assert_eq!(history.context().len(), 2);
     }
 
     #[test]
-    fn truncate_restores_an_earlier_length() {
+    fn materialized_through_is_monotonic_metadata() {
         let mut history = History::new();
-        history.push_user_text(Text::from("one"));
-        let mark = history.len();
-        history.push_assistant_text(Text::from("two"));
-
-        history.truncate(mark);
-        assert_eq!(history.len(), 1);
-
-        history.truncate(10);
-        assert_eq!(history.len(), 1);
+        assert_eq!(history.materialized_through(), None);
+        history.set_materialized_through(Seq::START);
+        assert_eq!(history.materialized_through(), Some(Seq::START));
+        history.set_materialized_through(Seq::from(2));
+        assert_eq!(history.materialized_through(), Some(Seq::from(2)));
     }
 
     #[test]
-    fn a_fresh_marker_views_everything_appended_next() {
-        let mut history = History::new();
-        let marker = history.mark();
-        history.push_user_text(Text::from("first"));
+    fn from_entries_rebuilds_the_message_cache() {
+        let history =
+            History::from_entries(vec![entry(1, "one"), entry(2, "two")], Some(Seq::from(2)));
+        assert_eq!(history.messages().len(), 2);
+        assert_eq!(history.context().len(), 2);
+        assert_eq!(history.summarized_through(), None);
+    }
 
-        let suffix = history.context_from(marker);
-        assert_eq!(suffix.len(), 1);
-        assert_eq!(text_of(&suffix.as_slice()[0]), "first");
-        assert_eq!(suffix.as_slice()[0].role, Role::User);
+    #[test]
+    fn clones_are_independent() {
+        let history = History::from_entries(vec![entry(1, "one")], Some(Seq::START));
+        let mut clone = history.clone();
+        clone.push_entry(entry(2, "two"));
+        assert_eq!(history.len(), 1);
+        assert_eq!(clone.len(), 2);
     }
 }
