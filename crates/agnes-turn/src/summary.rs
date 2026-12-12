@@ -85,8 +85,14 @@ impl HistoryPolicy for SummaryHistoryPolicy {
             request.model
         );
         let messages = prior_messages(history, request.turn_start);
-        let summary =
-            summarize_with_overflow(summarizer, messages, &request, &idempotency_key).await?;
+        let summary = summarize_with_overflow(
+            summarizer,
+            messages,
+            &request,
+            &capabilities,
+            &idempotency_key,
+        )
+        .await?;
         build_compaction(
             history,
             reader,
@@ -296,9 +302,10 @@ async fn summarize_with_overflow(
     summarizer: &crate::policy::SummarizerHandle,
     mut messages: Vec<Message>,
     request: &MaterializeRequest<'_>,
+    capabilities: &PolicyCapabilities<'_>,
     idempotency_key: &str,
 ) -> Result<crate::policy::Summary, ContextError> {
-    match summarize(summarizer, &messages, request, idempotency_key).await {
+    match summarize(summarizer, &messages, request, capabilities, idempotency_key).await {
         Ok(summary) => Ok(summary),
         Err(SummarizeError::Overflow { .. }) => {
             let drop_count = messages.len() / 2;
@@ -308,7 +315,7 @@ async fn summarize_with_overflow(
                 }));
             }
             messages.drain(..drop_count);
-            summarize(summarizer, &messages, request, idempotency_key)
+            summarize(summarizer, &messages, request, capabilities, idempotency_key)
                 .await
                 .map_err(|error| policy_error(&error))
         }
@@ -384,16 +391,40 @@ async fn summarize(
     summarizer: &crate::policy::SummarizerHandle,
     messages: &[Message],
     request: &MaterializeRequest<'_>,
+    capabilities: &PolicyCapabilities<'_>,
     idempotency_key: &str,
 ) -> Result<crate::policy::Summary, SummarizeError> {
-    summarizer
-        .summarize(SummarizeRequest {
+    if capabilities.cancellation.is_cancelled() {
+        return Err(SummarizeError::Failed {
+            message: Text::from("summary cancelled"),
+        });
+    }
+    let call = async {
+        let request = SummarizeRequest {
             messages,
             model: request.model,
             max_output_tokens: request.max_output_tokens,
             idempotency_key,
-        })
-        .await
+        };
+        match capabilities.deadline {
+            Some(deadline) => tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                summarizer.summarize(request),
+            )
+            .await
+            .map_err(|_| SummarizeError::Failed {
+                message: Text::from("summary deadline exceeded"),
+            })?,
+            None => summarizer.summarize(request).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = capabilities.cancellation.cancelled() => Err(SummarizeError::Failed {
+            message: Text::from("summary cancelled"),
+        }),
+        result = call => result,
+    }
 }
 
 fn under_pressure(request: &MaterializeRequest<'_>) -> bool {
@@ -461,6 +492,7 @@ mod tests {
     };
     use agnes_message::{ContentBlock, Context, Message, Role, Text};
     use agnes_provider::Usage;
+    use agnes_runtime::Cancellation;
 
     use crate::downstream::{COMPACTION_KIND, CompactionCheckpoint};
     use crate::policy::{
@@ -633,6 +665,8 @@ mod tests {
                 PolicyCapabilities {
                     summarizer: Some(&handle),
                     trace_id: "",
+                    cancellation: &Cancellation::new(),
+                    deadline: None,
                 },
             )
             .await
@@ -712,6 +746,8 @@ mod tests {
                 PolicyCapabilities {
                     summarizer: Some(&handle),
                     trace_id: "",
+                    cancellation: &Cancellation::new(),
+                    deadline: None,
                 },
             )
             .await
@@ -775,6 +811,8 @@ mod tests {
                 PolicyCapabilities {
                     summarizer: Some(&handle),
                     trace_id: "",
+                    cancellation: &Cancellation::new(),
+                    deadline: None,
                 },
             )
             .await
@@ -845,6 +883,8 @@ mod tests {
                 PolicyCapabilities {
                     summarizer: Some(&handle),
                     trace_id: "",
+                    cancellation: &Cancellation::new(),
+                    deadline: None,
                 },
             )
             .await
@@ -887,6 +927,8 @@ mod tests {
                 PolicyCapabilities {
                     summarizer: None,
                     trace_id: "",
+                    cancellation: &Cancellation::new(),
+                    deadline: None,
                 },
             )
             .await
@@ -913,6 +955,8 @@ mod tests {
                 PolicyCapabilities {
                     summarizer: Some(&handle),
                     trace_id: "",
+                    cancellation: &Cancellation::new(),
+                    deadline: None,
                 },
             )
             .await
@@ -956,6 +1000,8 @@ mod tests {
                 PolicyCapabilities {
                     summarizer: Some(&handle),
                     trace_id: "",
+                    cancellation: &Cancellation::new(),
+                    deadline: None,
                 },
             )
             .await

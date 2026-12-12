@@ -8,6 +8,7 @@
 use agnes_history::Seq;
 use agnes_message::{Text, ToolId, ToolName};
 use agnes_provider::{StopReason, Usage};
+use agnes_runtime::RequestContext;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -111,9 +112,13 @@ impl AgentEvent {
 /// they must be cheap and non-blocking. In particular, do not write to a
 /// terminal, file, or network from `on_event`; forward the event to a channel
 /// and render it on another task instead.
+///
+/// The [`RequestContext`] is the one the turn was started with. It carries the
+/// trace identifier, deadline, cancellation signal, and host extensions, so a
+/// host can correlate events with its own request handling.
 pub trait TurnObserver: Send + Sync {
     /// Handles one event.
-    fn on_event(&self, event: &AgentEvent);
+    fn on_event(&self, context: &RequestContext, event: &AgentEvent);
 }
 
 #[cfg(test)]

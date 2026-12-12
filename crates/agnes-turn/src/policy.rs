@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use agnes_history::{
     DownstreamEvent, EntrySource, Event, EventLogError, EventReaderHandle, History, HistoryEntry,
@@ -11,6 +12,7 @@ use agnes_history::{
 };
 use agnes_message::{ContentBlock, Message, Role, Text, ToolId};
 use agnes_provider::Usage;
+use agnes_runtime::Cancellation;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -23,17 +25,24 @@ pub struct RestoreRequest<'a> {
     pub turn_start: Seq,
     /// Materialize through this sequence; `None` means the latest.
     pub through: Option<Seq>,
-    /// Trace identifier, empty until K1.
+    /// Trace identifier of the request, or `""` when the host set none.
     pub trace_id: &'a str,
 }
 
 /// Capabilities a policy may use while materializing.
+///
+/// The kernel passes the request's trace identifier, cancellation signal, and
+/// effective deadline so a policy can stop work the host no longer wants.
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyCapabilities<'a> {
-    /// Summarization capability; `None` in J1a.
+    /// Summarization capability; `None` when the host configured none.
     pub summarizer: Option<&'a SummarizerHandle>,
-    /// Trace identifier, empty until K1.
+    /// Trace identifier of the request, or `""` when the host set none.
     pub trace_id: &'a str,
+    /// Signal that aborts the request.
+    pub cancellation: &'a Cancellation,
+    /// Latest instant at which policy work may finish.
+    pub deadline: Option<Instant>,
 }
 
 /// A request to summarize messages.
@@ -734,11 +743,21 @@ pub(crate) fn history_from_projection(projection: Projection) -> History {
 mod tests {
     use agnes_history::{Event, EventReaderHandle, EventWriter, History, InMemoryEventLog, Seq};
     use agnes_message::{Message, Role, Text};
+    use agnes_runtime::Cancellation;
 
     use super::{
         HistoryPolicy, MaterializeRequest, PolicyCapabilities, ProjectedSource, ProjectionMode,
         RawHistoryPolicy, RestoreRequest, Trigger, validate_projection,
     };
+
+    fn capabilities(cancellation: &Cancellation) -> PolicyCapabilities<'_> {
+        PolicyCapabilities {
+            summarizer: None,
+            trace_id: "",
+            cancellation,
+            deadline: None,
+        }
+    }
 
     fn message(role: Role, text: &str) -> Message {
         Message {
@@ -872,16 +891,14 @@ mod tests {
         ])
         .await;
         let stale = History::new();
+        let cancellation = Cancellation::new();
 
         let projection = RawHistoryPolicy
             .materialize(
                 &stale,
                 &reader,
                 materialize_at(5),
-                PolicyCapabilities {
-                    summarizer: None,
-                    trace_id: "",
-                },
+                capabilities(&cancellation),
             )
             .await
             .unwrap();
@@ -905,15 +922,14 @@ mod tests {
         ])
         .await;
 
+        let cancellation = Cancellation::new();
+
         let projection = RawHistoryPolicy
             .materialize(
                 &History::new(),
                 &reader,
                 materialize_at(seqs[0].get()),
-                PolicyCapabilities {
-                    summarizer: None,
-                    trace_id: "",
-                },
+                capabilities(&cancellation),
             )
             .await
             .unwrap();

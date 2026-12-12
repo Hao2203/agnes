@@ -1,12 +1,15 @@
 //! The per-session bundle of event log, read model, and policy.
 
 use std::fmt;
+use std::time::Instant;
 
 use agnes_history::{
     EntrySource, Event, EventReaderHandle, EventWriterHandle, History, HistoryEntry,
     InMemoryEventLog, Seq,
 };
+use agnes_message::Text;
 use agnes_provider::Usage;
+use agnes_runtime::RequestContext;
 use futures_util::StreamExt;
 
 use crate::downstream::{USAGE_KIND, UsagePayload};
@@ -197,6 +200,8 @@ impl TurnSession {
     pub(crate) async fn materialize(
         &mut self,
         request: MaterializeRequest<'_>,
+        context: &RequestContext,
+        deadline: Option<Instant>,
     ) -> Result<Materialized, ContextError> {
         let latest = self.reader.latest_seq().await.map_err(ContextError::from)?;
         let projection = self
@@ -207,7 +212,9 @@ impl TurnSession {
                 request,
                 PolicyCapabilities {
                     summarizer: self.summarizer.as_ref(),
-                    trace_id: "",
+                    trace_id: context.trace_id().map_or("", Text::as_str),
+                    cancellation: context.cancellation(),
+                    deadline,
                 },
             )
             .await?;
@@ -340,6 +347,7 @@ mod tests {
 
     use agnes_history::{Event, EventWriter, InMemoryEventLog};
     use agnes_message::{ContentBlock, Message, Role, Text};
+    use agnes_runtime::RequestContext;
 
     use super::TurnSession;
     use crate::policy::{
@@ -582,15 +590,19 @@ mod tests {
             .unwrap();
 
         let materialized = session
-            .materialize(MaterializeRequest {
-                trigger: crate::policy::Trigger::TurnStart,
-                turn_start: agnes_history::Seq::START,
-                model: "test",
-                max_output_tokens: 16,
-                context_budget: None,
-                last_input_tokens: None,
-                context_window: None,
-            })
+            .materialize(
+                MaterializeRequest {
+                    trigger: crate::policy::Trigger::TurnStart,
+                    turn_start: agnes_history::Seq::START,
+                    model: "test",
+                    max_output_tokens: 16,
+                    context_budget: None,
+                    last_input_tokens: None,
+                    context_window: None,
+                },
+                &RequestContext::new(),
+                None,
+            )
             .await
             .unwrap();
 
@@ -668,15 +680,19 @@ mod tests {
 
         assert!(
             session
-                .materialize(MaterializeRequest {
-                    trigger: crate::policy::Trigger::TurnStart,
-                    turn_start: agnes_history::Seq::START,
-                    model: "test",
-                    max_output_tokens: 16,
-                    context_budget: None,
-                    last_input_tokens: None,
-                    context_window: None,
-                })
+                .materialize(
+                    MaterializeRequest {
+                        trigger: crate::policy::Trigger::TurnStart,
+                        turn_start: agnes_history::Seq::START,
+                        model: "test",
+                        max_output_tokens: 16,
+                        context_budget: None,
+                        last_input_tokens: None,
+                        context_window: None,
+                    },
+                    &RequestContext::new(),
+                    None,
+                )
                 .await
                 .is_err()
         );

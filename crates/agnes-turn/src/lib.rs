@@ -12,7 +12,8 @@ use agnes_provider::{
     CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, StopReason,
     StreamEvent, SystemBlock, Usage,
 };
-use agnes_tool::{Approval, ApprovalRequest, Approver, ToolRegistry};
+use agnes_runtime::RequestContext;
+use agnes_tool::{AuthorizeError, ToolRegistry};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -117,6 +118,7 @@ impl TurnResult {
 
 /// Inputs shared by the outer and inner turn methods.
 struct TurnInput<'a> {
+    context: &'a RequestContext,
     system: Option<&'a Prompt>,
     prompt: &'a Prompt,
     output_schema: Option<&'a Value>,
@@ -130,6 +132,14 @@ struct FinishedTurn {
     usage: Usage,
 }
 
+/// Everything the engine needs to report one materialization.
+struct MaterializeScope<'a> {
+    trigger: Trigger,
+    turn_start: Seq,
+    model: &'a str,
+    context: &'a RequestContext,
+}
+
 /// Runs turns against a provider with a fixed token budget.
 #[derive(Clone)]
 pub struct TurnEngine {
@@ -138,7 +148,6 @@ pub struct TurnEngine {
     stall_timeout: Option<Duration>,
     model: Option<ModelId>,
     observer: Option<Arc<dyn TurnObserver>>,
-    approver: Option<Arc<dyn Approver>>,
     context_budget: Option<u64>,
     context_window: Option<u64>,
 }
@@ -152,7 +161,6 @@ impl fmt::Debug for TurnEngine {
             .field("stall_timeout", &self.stall_timeout)
             .field("model", &self.model)
             .field("has_observer", &self.observer.is_some())
-            .field("has_approver", &self.approver.is_some())
             .field("context_budget", &self.context_budget)
             .field("context_window", &self.context_window)
             .finish()
@@ -169,7 +177,6 @@ impl TurnEngine {
             stall_timeout: None,
             model: None,
             observer: None,
-            approver: None,
             context_budget: None,
             context_window: None,
         }
@@ -207,20 +214,10 @@ impl TurnEngine {
         self
     }
 
-    fn emit(&self, event: &AgentEvent) {
+    fn emit(&self, context: &RequestContext, event: &AgentEvent) {
         if let Some(observer) = &self.observer {
-            observer.on_event(event);
+            observer.on_event(context, event);
         }
-    }
-
-    /// Consults `approver` before running a tool that requires approval.
-    ///
-    /// Without an approver, such a tool is denied and the denial is reported
-    /// to the model as a tool error. Read-only tools never reach the approver.
-    #[must_use]
-    pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
-        self.approver = Some(approver);
-        self
     }
 
     /// Aborts a provider response that makes no progress within `timeout`.
@@ -309,6 +306,10 @@ impl TurnEngine {
     /// the provider fails, or after the cap set by
     /// [`TurnEngine::with_max_iterations`]. There is no cap by default.
     ///
+    /// `context` carries tracing, deadlines, cancellation, and host extensions.
+    /// Tools, approval policies, observers, and context policies all receive
+    /// the same value.
+    ///
     /// # Errors
     ///
     /// Returns [`TurnError::Provider`] when the backend fails,
@@ -322,13 +323,14 @@ impl TurnEngine {
         provider: &P,
         tools: &ToolRegistry,
         session: &mut TurnSession,
+        context: &RequestContext,
         system: Option<&Prompt>,
         prompt: &Prompt,
     ) -> Result<TurnResult, TurnError>
     where
         P: Provider + ?Sized,
     {
-        self.run_with_schema(provider, tools, session, system, prompt, None)
+        self.run_with_schema(provider, tools, session, context, system, prompt, None)
             .await
     }
 
@@ -341,11 +343,16 @@ impl TurnEngine {
     /// # Errors
     ///
     /// Same as [`TurnEngine::run`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the turn API threads the request context, system prompt, and output schema explicitly"
+    )]
     pub async fn run_with_schema<P>(
         &self,
         provider: &P,
         tools: &ToolRegistry,
         session: &mut TurnSession,
+        context: &RequestContext,
         system: Option<&Prompt>,
         prompt: &Prompt,
         output_schema: Option<&Value>,
@@ -355,7 +362,7 @@ impl TurnEngine {
     {
         self.recover_if_needed(session)
             .await
-            .inspect_err(|error| self.emit_error(error))?;
+            .inspect_err(|error| self.emit_error(context, error))?;
         let snapshot = session.history().clone();
         let turn_start = session
             .append(Event::TurnStarted)
@@ -364,9 +371,10 @@ impl TurnEngine {
                 source,
                 usage: Usage::default(),
             })
-            .inspect_err(|error| self.emit_error(error))?;
+            .inspect_err(|error| self.emit_error(context, error))?;
 
         let input = TurnInput {
+            context,
             system,
             prompt,
             output_schema,
@@ -395,17 +403,20 @@ impl TurnEngine {
                     let _ = session.writer().flush().await;
                 }
                 session.replace_history(snapshot);
-                self.emit_error(&error);
+                self.emit_error(context, &error);
                 Err(error)
             }
         }
     }
 
-    fn emit_error(&self, error: &TurnError) {
-        self.emit(&AgentEvent::Error {
-            message: Text::from(error.to_string()),
-            usage: error.usage(),
-        });
+    fn emit_error(&self, context: &RequestContext, error: &TurnError) {
+        self.emit(
+            context,
+            &AgentEvent::Error {
+                message: Text::from(error.to_string()),
+                usage: error.usage(),
+            },
+        );
     }
 
     async fn recover_if_needed(&self, session: &mut TurnSession) -> Result<(), TurnError> {
@@ -465,9 +476,12 @@ impl TurnEngine {
                 .await?;
             usage += response.usage;
             let response_usage = response.usage;
-            self.emit(&AgentEvent::Usage {
-                usage: response_usage,
-            });
+            self.emit(
+                input.context,
+                &AgentEvent::Usage {
+                    usage: response_usage,
+                },
+            );
             let final_text = text_of(&response.content);
             let calls: Vec<ToolCall> = response
                 .content
@@ -505,6 +519,7 @@ impl TurnEngine {
                         session,
                         turn_start,
                         finished,
+                        input.context,
                         FinishedTurn {
                             final_text,
                             records,
@@ -515,7 +530,9 @@ impl TurnEngine {
                     .await;
             }
 
-            let (result_blocks, call_records) = self.execute_calls(tools, calls).await;
+            let (result_blocks, call_records) = self
+                .execute_calls(tools, calls, input.context)
+                .await;
             records.extend(call_records);
             session
                 .append(Event::ToolResult(Message {
@@ -526,8 +543,14 @@ impl TurnEngine {
                 .map_err(|source| TurnError::Store { source, usage })?;
 
             if self.under_pressure(session.last_input_tokens()) {
-                self.materialize_on_pressure(session, turn_start, model, &mut usage)
-                    .await?;
+                self.materialize_on_pressure(
+                    session,
+                    turn_start,
+                    model,
+                    &mut usage,
+                    input.context,
+                )
+                .await?;
             }
         }
     }
@@ -553,15 +576,19 @@ impl TurnEngine {
                 usage: Usage::default(),
             })?;
         let materialized = session
-            .materialize(MaterializeRequest {
-                trigger: Trigger::TurnStart,
-                turn_start,
-                model,
-                max_output_tokens: self.max_tokens.get(),
-                context_budget: self.context_budget(),
-                last_input_tokens: session.last_input_tokens(),
-                context_window: self.context_window,
-            })
+            .materialize(
+                MaterializeRequest {
+                    trigger: Trigger::TurnStart,
+                    turn_start,
+                    model,
+                    max_output_tokens: self.max_tokens.get(),
+                    context_budget: self.context_budget(),
+                    last_input_tokens: session.last_input_tokens(),
+                    context_window: self.context_window,
+                },
+                input.context,
+                input.context.deadline(),
+            )
             .await
             .map_err(|source| TurnError::Context {
                 source,
@@ -570,10 +597,13 @@ impl TurnEngine {
         self.apply_materialized(
             session,
             materialized,
-            Trigger::TurnStart,
-            turn_start,
-            model,
             usage,
+            MaterializeScope {
+                trigger: Trigger::TurnStart,
+                turn_start,
+                model,
+                context: input.context,
+            },
         )
         .await
     }
@@ -584,17 +614,22 @@ impl TurnEngine {
         turn_start: Seq,
         model: &str,
         usage: &mut Usage,
+        context: &RequestContext,
     ) -> Result<(), TurnError> {
         let materialized = session
-            .materialize(MaterializeRequest {
-                trigger: Trigger::BudgetPressure,
-                turn_start,
-                model,
-                max_output_tokens: self.max_tokens.get(),
-                context_budget: self.context_budget(),
-                last_input_tokens: session.last_input_tokens(),
-                context_window: self.context_window,
-            })
+            .materialize(
+                MaterializeRequest {
+                    trigger: Trigger::BudgetPressure,
+                    turn_start,
+                    model,
+                    max_output_tokens: self.max_tokens.get(),
+                    context_budget: self.context_budget(),
+                    last_input_tokens: session.last_input_tokens(),
+                    context_window: self.context_window,
+                },
+                context,
+                context.deadline(),
+            )
             .await
             .map_err(|source| TurnError::Context {
                 source,
@@ -603,10 +638,13 @@ impl TurnEngine {
         self.apply_materialized(
             session,
             materialized,
-            Trigger::BudgetPressure,
-            turn_start,
-            model,
             usage,
+            MaterializeScope {
+                trigger: Trigger::BudgetPressure,
+                turn_start,
+                model,
+                context,
+            },
         )
         .await
     }
@@ -640,29 +678,36 @@ impl TurnEngine {
         &self,
         session: &mut TurnSession,
         materialized: Materialized,
-        trigger: Trigger,
-        turn_start: Seq,
-        model: &str,
         usage: &mut Usage,
+        scope: MaterializeScope<'_>,
     ) -> Result<(), TurnError> {
         *usage += materialized.usage;
         if materialized.usage != Usage::default() {
-            self.emit(&AgentEvent::Usage {
-                usage: materialized.usage,
-            });
-            self.append_usage(session, model, materialized.usage, *usage)
+            self.emit(
+                scope.context,
+                &AgentEvent::Usage {
+                    usage: materialized.usage,
+                },
+            );
+            self.append_usage(session, scope.model, materialized.usage, *usage)
                 .await?;
         }
         if materialized.appended > 0 || !materialized.superseded.is_empty() {
-            self.emit(&AgentEvent::CompactionStarted {
-                trigger,
-                turn_start,
-            });
-            self.emit(&AgentEvent::CompactionFinished {
-                superseded: materialized.superseded,
-                summarized_through: materialized.summarized_through,
-                usage: materialized.usage,
-            });
+            self.emit(
+                scope.context,
+                &AgentEvent::CompactionStarted {
+                    trigger: scope.trigger,
+                    turn_start: scope.turn_start,
+                },
+            );
+            self.emit(
+                scope.context,
+                &AgentEvent::CompactionFinished {
+                    superseded: materialized.superseded,
+                    summarized_through: materialized.summarized_through,
+                    usage: materialized.usage,
+                },
+            );
         }
         Ok(())
     }
@@ -698,7 +743,8 @@ impl TurnEngine {
             max_tokens: self.max_tokens.get(),
             output_schema: input.output_schema,
         };
-        self.complete(provider, request, usage).await
+        self.complete(provider, request, usage, input.context)
+            .await
     }
 
     async fn finish_turn(
@@ -706,6 +752,7 @@ impl TurnEngine {
         session: &mut TurnSession,
         turn_start: Seq,
         finished: &mut bool,
+        context: &RequestContext,
         turn: FinishedTurn,
     ) -> Result<TurnResult, TurnError> {
         let FinishedTurn {
@@ -726,12 +773,18 @@ impl TurnEngine {
             .flush()
             .await
             .map_err(|source| TurnError::Store { source, usage })?;
-        self.emit(&AgentEvent::TurnFinished {
-            stop_reason: stop_reason.clone(),
-        });
-        self.emit(&AgentEvent::Result {
-            text: final_text.clone(),
-        });
+        self.emit(
+            context,
+            &AgentEvent::TurnFinished {
+                stop_reason: stop_reason.clone(),
+            },
+        );
+        self.emit(
+            context,
+            &AgentEvent::Result {
+                text: final_text.clone(),
+            },
+        );
         Ok(TurnResult {
             final_text,
             tool_calls: records,
@@ -745,23 +798,30 @@ impl TurnEngine {
         &self,
         tools: &ToolRegistry,
         calls: Vec<ToolCall>,
+        context: &RequestContext,
     ) -> (Vec<ContentBlock>, Vec<ToolCallRecord>) {
         let mut result_blocks = Vec::with_capacity(calls.len());
         let mut records = Vec::with_capacity(calls.len());
         for call in calls {
             let ToolCall { id, name, input } = call;
-            self.emit(&AgentEvent::ToolStarted {
-                id: id.clone(),
-                name: name.clone(),
-                input: input.clone(),
-            });
-            let (output, is_error) = self.execute(tools, &name, input.clone()).await;
-            self.emit(&AgentEvent::ToolFinished {
-                id: id.clone(),
-                name: name.clone(),
-                output: output.clone(),
-                is_error,
-            });
+            self.emit(
+                context,
+                &AgentEvent::ToolStarted {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                },
+            );
+            let (output, is_error) = self.execute(tools, &name, input.clone(), context).await;
+            self.emit(
+                context,
+                &AgentEvent::ToolFinished {
+                    id: id.clone(),
+                    name: name.clone(),
+                    output: output.clone(),
+                    is_error,
+                },
+            );
             records.push(ToolCallRecord {
                 name,
                 input,
@@ -777,35 +837,29 @@ impl TurnEngine {
         (result_blocks, records)
     }
 
-    async fn execute(&self, tools: &ToolRegistry, name: &ToolName, input: Value) -> (Text, bool) {
-        let Some(tool) = tools.get(name) else {
-            return (Text::from(format!("unknown tool `{name}`")), true);
-        };
-        if tool.requires_approval() {
-            let Some(approver) = &self.approver else {
+    async fn execute(
+        &self,
+        tools: &ToolRegistry,
+        name: &ToolName,
+        input: Value,
+        context: &RequestContext,
+    ) -> (Text, bool) {
+        let call = match tools.authorize(name, &input, context).await {
+            Ok(call) => call,
+            Err(AuthorizeError::UnknownTool { .. }) => {
+                return (Text::from(format!("unknown tool `{name}`")), true);
+            }
+            Err(AuthorizeError::Denied { reason }) => {
+                return (Text::from(format!("permission denied: {reason}")), true);
+            }
+            Err(error) => {
                 return (
-                    Text::from(format!(
-                        "permission denied: tool `{name}` requires approval, but no approver is configured"
-                    )),
+                    Text::from(format!("permission denied: {error}")),
                     true,
                 );
-            };
-            let preview = tool.preview(&input).await;
-            let request = ApprovalRequest::new(name.as_str(), &input, preview.as_ref());
-            match approver.approve(request).await {
-                Approval::Allow | Approval::AllowForSession => {}
-                Approval::Deny(reason) => {
-                    return (Text::from(format!("permission denied: {reason}")), true);
-                }
-                _ => {
-                    return (
-                        Text::from("permission denied: unsupported approval decision"),
-                        true,
-                    );
-                }
             }
-        }
-        match tool.call(input).await {
+        };
+        match call.call(context).await {
             Ok(output) => (output, false),
             Err(error) => (Text::from(error.to_string()), true),
         }
@@ -816,6 +870,7 @@ impl TurnEngine {
         provider: &P,
         request: CompletionRequest<'_>,
         usage: Usage,
+        context: &RequestContext,
     ) -> Result<CompletionResponse, TurnError>
     where
         P: Provider + ?Sized,
@@ -850,7 +905,9 @@ impl TurnEngine {
                 });
             };
             match event.map_err(|source| TurnError::Provider { source, usage })? {
-                StreamEvent::Delta(text) => self.emit(&AgentEvent::AssistantDelta { text }),
+                StreamEvent::Delta(text) => {
+                    self.emit(context, &AgentEvent::AssistantDelta { text });
+                }
                 StreamEvent::Finished(response) => return Ok(response),
                 // `Progress` and any future variant mean the stream is alive,
                 // which is all the stall timer needs to know.
@@ -1004,7 +1061,10 @@ mod tests {
         ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
     };
 
-    use agnes_tool::{Approval, ApprovalRequest, Approver, Tool, ToolError};
+    use agnes_tool::{
+        Approval, ApprovalPolicy, ApprovalRequest, Tool, ToolAccess, ToolError,
+    };
+    use agnes_runtime::RequestContext;
     use async_trait::async_trait;
     use futures_util::{StreamExt, stream};
     use serde_json::{Value, json};
@@ -1030,6 +1090,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct RecordingObserver {
         events: Arc<Mutex<Vec<AgentEvent>>>,
+        traces: Arc<Mutex<Vec<Option<String>>>>,
     }
 
     impl RecordingObserver {
@@ -1039,14 +1100,25 @@ mod tests {
                 .expect("the observer is not poisoned")
                 .clone()
         }
+
+        fn traces(&self) -> Vec<Option<String>> {
+            self.traces
+                .lock()
+                .expect("the observer is not poisoned")
+                .clone()
+        }
     }
 
     impl TurnObserver for RecordingObserver {
-        fn on_event(&self, event: &AgentEvent) {
+        fn on_event(&self, context: &RequestContext, event: &AgentEvent) {
             self.events
                 .lock()
                 .expect("the observer is not poisoned")
                 .push(event.clone());
+            self.traces
+                .lock()
+                .expect("the observer is not poisoned")
+                .push(context.trace_id().map(ToString::to_string));
         }
     }
 
@@ -1066,11 +1138,15 @@ mod tests {
             json!({"type": "object", "properties": {"value": {"type": "string"}}})
         }
 
-        fn is_read_only(&self) -> bool {
-            true
+        fn access(&self) -> ToolAccess {
+            ToolAccess::ReadOnly
         }
 
-        async fn call(&self, input: Value) -> Result<Text, ToolError> {
+        async fn call(
+            &self,
+            _context: &RequestContext,
+            input: Value,
+        ) -> Result<Text, ToolError> {
             let value = input.get("value").and_then(Value::as_str).unwrap_or("");
             Ok(Text::from(value))
         }
@@ -1092,22 +1168,61 @@ mod tests {
             json!({"type": "object"})
         }
 
-        async fn call(&self, _input: Value) -> Result<Text, ToolError> {
+        async fn call(
+            &self,
+            _context: &RequestContext,
+            _input: Value,
+        ) -> Result<Text, ToolError> {
             Ok(Text::from("ran"))
         }
     }
 
-    struct RecordingApprover {
+    struct ContextTool(Arc<Mutex<Option<String>>>);
+
+    #[async_trait]
+    impl Tool for ContextTool {
+        fn name(&self) -> &'static str {
+            "Context"
+        }
+
+        fn description(&self) -> &'static str {
+            "records the trace id"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn access(&self) -> ToolAccess {
+            ToolAccess::ReadOnly
+        }
+
+        async fn call(
+            &self,
+            context: &RequestContext,
+            _input: Value,
+        ) -> Result<Text, ToolError> {
+            *self.0.lock().expect("the recording is not poisoned") =
+                context.trace_id().map(ToString::to_string);
+            Ok(Text::from("done"))
+        }
+    }
+
+    struct RecordingPolicy {
         decision: Approval,
         seen: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait]
-    impl Approver for RecordingApprover {
-        async fn approve(&self, request: ApprovalRequest<'_>) -> Approval {
+    impl ApprovalPolicy for RecordingPolicy {
+        async fn decide(
+            &self,
+            _context: &RequestContext,
+            request: ApprovalRequest<'_>,
+        ) -> Approval {
             self.seen
                 .lock()
-                .expect("the approver is not poisoned")
+                .expect("the policy is not poisoned")
                 .push(request.tool.to_owned());
             self.decision.clone()
         }
@@ -1431,7 +1546,8 @@ mod tests {
         let prompt = Prompt::try_from("say something").unwrap();
 
         let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
-        let run = engine.run(&provider, &tools, &mut session, None, &prompt);
+        let context = RequestContext::new();
+        let run = engine.run(&provider, &tools, &mut session, &context, None, &prompt);
         let error = tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("stall detection should fire")
@@ -1447,7 +1563,8 @@ mod tests {
         let prompt = Prompt::try_from("say something").unwrap();
 
         let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
-        let run = engine.run(&provider, &tools, &mut session, None, &prompt);
+        let context = RequestContext::new();
+        let run = engine.run(&provider, &tools, &mut session, &context, None, &prompt);
         let error = tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("the initial request should be timed out")
@@ -1463,7 +1580,8 @@ mod tests {
         let prompt = Prompt::try_from("say something").unwrap();
 
         let engine = engine(16).with_stall_timeout(Duration::from_millis(50));
-        let run = engine.run(&provider, &tools, &mut session, None, &prompt);
+        let context = RequestContext::new();
+        let run = engine.run(&provider, &tools, &mut session, &context, None, &prompt);
         let result = tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("the stream should finish")
@@ -1482,7 +1600,7 @@ mod tests {
         let engine = engine(2).with_model(Some(ModelId::try_from("override").unwrap()));
 
         engine
-            .run(&provider, &tools, &mut session, Some(&system), &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), Some(&system), &prompt)
             .await
             .expect("the capturing provider answers");
 
@@ -1506,7 +1624,7 @@ mod tests {
         let prompt = Prompt::try_from("hi").unwrap();
 
         engine(2)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .expect("the capturing provider answers");
 
@@ -1528,7 +1646,7 @@ mod tests {
         let prompt = Prompt::try_from("say hello").unwrap();
 
         let result = engine
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -1584,7 +1702,7 @@ mod tests {
         let prompt = Prompt::try_from("write a lot").unwrap();
 
         let error = engine
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .expect_err("a truncated plain answer is not a result");
         match error {
@@ -1626,7 +1744,7 @@ mod tests {
         let prompt = Prompt::try_from("keep going").unwrap();
 
         let result = engine
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .expect("the default engine never gives up on tool round trips");
         assert_eq!(result.final_text.as_str(), "done");
@@ -1643,7 +1761,7 @@ mod tests {
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let error = engine
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .expect_err("the second round trip fails");
 
@@ -1716,7 +1834,7 @@ mod tests {
         let prompt = Prompt::try_from("hello").unwrap();
 
         engine(16)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -1756,7 +1874,7 @@ mod tests {
         let prompt = Prompt::try_from("hello").unwrap();
 
         engine(16)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -1927,6 +2045,7 @@ mod tests {
                 &provider,
                 &tools,
                 &mut session,
+                &RequestContext::new(),
                 None,
                 &Prompt::try_from("first").unwrap(),
             )
@@ -1937,6 +2056,7 @@ mod tests {
                 &provider,
                 &tools,
                 &mut session,
+                &RequestContext::new(),
                 None,
                 &Prompt::try_from("second").unwrap(),
             )
@@ -2011,6 +2131,7 @@ mod tests {
                     &provider,
                     &tools,
                     &mut session,
+                    &RequestContext::new(),
                     None,
                     &Prompt::try_from(prompt).unwrap(),
                 )
@@ -2061,6 +2182,7 @@ mod tests {
                 &provider,
                 &tools,
                 &mut session,
+                &RequestContext::new(),
                 None,
                 &Prompt::try_from("first").unwrap(),
             )
@@ -2071,6 +2193,7 @@ mod tests {
                 &provider,
                 &tools,
                 &mut session,
+                &RequestContext::new(),
                 None,
                 &Prompt::try_from("second").unwrap(),
             )
@@ -2142,6 +2265,7 @@ mod tests {
                 &provider,
                 &tools,
                 &mut session,
+                &RequestContext::new(),
                 None,
                 &Prompt::try_from("first").unwrap(),
             )
@@ -2152,6 +2276,7 @@ mod tests {
                 &provider,
                 &tools,
                 &mut session,
+                &RequestContext::new(),
                 None,
                 &Prompt::try_from("second").unwrap(),
             )
@@ -2241,7 +2366,7 @@ mod tests {
         let prompt = Prompt::try_from("hello").unwrap();
 
         let error = engine(16)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .expect_err("the finish flush fails");
 
@@ -2277,7 +2402,7 @@ mod tests {
         let engine = engine(16).with_observer(Arc::new(observer.clone()));
 
         let error = engine
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .expect_err("the log is unavailable");
 
@@ -2292,7 +2417,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn denies_a_mutating_tool_without_an_approver() {
+    async fn the_registry_policy_denies_a_mutating_tool_by_default() {
         let provider = MockProvider::with_responses([
             tool_use_response("call_1", "Mutate", json!({})),
             text_response("done"),
@@ -2302,7 +2427,7 @@ mod tests {
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -2311,14 +2436,14 @@ mod tests {
             result.tool_calls[0]
                 .output
                 .as_str()
-                .contains("no approver is configured")
+                .contains("not allowed by the default policy")
         );
     }
 
     #[tokio::test]
-    async fn lets_an_approver_allow_a_mutating_tool() {
+    async fn a_registry_policy_can_allow_a_mutating_tool() {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let approver = RecordingApprover {
+        let policy = RecordingPolicy {
             decision: Approval::Allow,
             seen: Arc::clone(&seen),
         };
@@ -2326,13 +2451,12 @@ mod tests {
             tool_use_response("call_1", "Mutate", json!({})),
             text_response("done"),
         ]);
-        let tools = ToolRegistry::new([Mutating]).unwrap();
+        let tools = ToolRegistry::with_policy([Mutating], Arc::new(policy)).unwrap();
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
-            .with_approver(Arc::new(approver))
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -2340,7 +2464,7 @@ mod tests {
         assert_eq!(result.tool_calls[0].output.as_str(), "ran");
         assert_eq!(
             seen.lock()
-                .expect("the approver is not poisoned")
+                .expect("the policy is not poisoned")
                 .as_slice(),
             ["Mutate"]
         );
@@ -2349,7 +2473,7 @@ mod tests {
     #[tokio::test]
     async fn reports_a_denial_to_the_model() {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let approver = RecordingApprover {
+        let policy = RecordingPolicy {
             decision: Approval::Deny(Text::from("not on this project")),
             seen,
         };
@@ -2357,13 +2481,12 @@ mod tests {
             tool_use_response("call_1", "Mutate", json!({})),
             text_response("done"),
         ]);
-        let tools = ToolRegistry::new([Mutating]).unwrap();
+        let tools = ToolRegistry::with_policy([Mutating], Arc::new(policy)).unwrap();
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
-            .with_approver(Arc::new(approver))
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -2371,6 +2494,45 @@ mod tests {
         assert_eq!(
             result.tool_calls[0].output.as_str(),
             "permission denied: not on this project"
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_and_observers_see_the_request_context() {
+        let seen = Arc::new(Mutex::new(None));
+        let observer = RecordingObserver::default();
+        let provider = MockProvider::with_responses([
+            tool_use_response("call_1", "Context", json!({})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([ContextTool(Arc::clone(&seen))]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context = agnes_runtime::RequestContext::new().with_trace_id("trace-1");
+        let prompt = Prompt::try_from("record the trace").unwrap();
+
+        engine(4)
+            .with_observer(Arc::new(observer.clone()))
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &context,
+                None,
+                &prompt,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            seen.lock().expect("the recording is not poisoned").as_deref(),
+            Some("trace-1")
+        );
+        assert!(
+            !observer.traces().is_empty()
+                && observer
+                    .traces()
+                    .iter()
+                    .all(|trace| trace.as_deref() == Some("trace-1"))
         );
     }
 
@@ -2385,7 +2547,7 @@ mod tests {
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -2426,7 +2588,7 @@ mod tests {
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -2448,7 +2610,7 @@ mod tests {
         let prompt = Prompt::try_from("call a tool").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .unwrap();
 
@@ -2473,7 +2635,7 @@ mod tests {
         let prompt = Prompt::try_from("loop").unwrap();
 
         let error = engine(2)
-            .run(&provider, &tools, &mut session, None, &prompt)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
             .await
             .expect_err("the turn should hit the iteration cap");
         assert!(matches!(
