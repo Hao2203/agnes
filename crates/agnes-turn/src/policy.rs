@@ -9,7 +9,7 @@ use agnes_history::{
     DownstreamEvent, EntrySource, Event, EventLogError, EventReaderHandle, History, HistoryEntry,
     Seq,
 };
-use agnes_message::{ContentBlock, Message, Text, ToolId};
+use agnes_message::{ContentBlock, Message, Role, Text, ToolId};
 use agnes_provider::Usage;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -593,33 +593,73 @@ pub(crate) fn validate_projection(
         }
     }
 
-    // Rules 4–5: the current prompt and current-turn entries are verbatim.
     if let Some(current) = current {
-        if let Some((prompt_seq, prompt)) = current.messages.first() {
-            let retained = projection
-                .entries
-                .iter()
-                .find(|entry| entry.source == ProjectedSource::Event(*prompt_seq));
-            match retained {
-                Some(entry) if entry.message == *prompt => {}
-                _ => return Err(invalid("the current prompt was dropped or rewritten")),
-            }
+        validate_current_turn(projection, current)?;
+    }
+
+    validate_tool_pairing(&projection.entries)?;
+    if matches!(mode, ProjectionMode::Materialize) {
+        validate_request_shape(&projection.entries)?;
+    }
+    Ok(())
+}
+
+/// Rules 4–5: the current prompt and current-turn entries are verbatim.
+fn validate_current_turn(
+    projection: &Projection,
+    current: &CurrentTurn<'_>,
+) -> Result<(), ContextError> {
+    let invalid = |message: &'static str| ContextError::InvalidProjection {
+        message: Text::from(message),
+    };
+    if let Some((prompt_seq, prompt)) = current.messages.first() {
+        let retained = projection
+            .entries
+            .iter()
+            .find(|entry| entry.source == ProjectedSource::Event(*prompt_seq));
+        match retained {
+            Some(entry) if entry.message == *prompt => {}
+            _ => return Err(invalid("the current prompt was dropped or rewritten")),
         }
-        for entry in &projection.entries {
-            if let ProjectedSource::Event(seq) = entry.source {
-                if seq > current.turn_start
-                    && !current
-                        .messages
-                        .iter()
-                        .any(|(known, message)| *known == seq && *message == entry.message)
-                {
-                    return Err(invalid("a current-turn entry does not match the log"));
-                }
+    }
+    for entry in &projection.entries {
+        if let ProjectedSource::Event(seq) = entry.source {
+            if seq > current.turn_start
+                && !current
+                    .messages
+                    .iter()
+                    .any(|(known, message)| *known == seq && *message == entry.message)
+            {
+                return Err(invalid("a current-turn entry does not match the log"));
             }
         }
     }
+    Ok(())
+}
 
-    validate_tool_pairing(&projection.entries)
+/// Rule 7: a projection used for the next provider request must be a valid
+/// request shape. Restores are not requests and skip this check.
+fn validate_request_shape(entries: &[ProjectedEntry]) -> Result<(), ContextError> {
+    let invalid = |message: &'static str| ContextError::InvalidProjection {
+        message: Text::from(message),
+    };
+    let Some(first) = entries.first() else {
+        return Err(invalid("a materialized context is empty"));
+    };
+    if first.message.role != Role::User {
+        return Err(invalid(
+            "a materialized context must start with a user message",
+        ));
+    }
+    if entries
+        .last()
+        .is_some_and(|last| last.message.role != Role::User)
+    {
+        return Err(invalid(
+            "a materialized context must end with a user message",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_tool_pairing(entries: &[ProjectedEntry]) -> Result<(), ContextError> {
@@ -1015,6 +1055,35 @@ mod tests {
                 ProjectionMode::Restore,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_projection_rejects_a_materialized_request_ending_with_assistant() {
+        let projection = super::Projection {
+            entries: vec![
+                super::ProjectedEntry {
+                    source: ProjectedSource::Event(Seq::START),
+                    message: message(Role::User, "prompt"),
+                },
+                super::ProjectedEntry {
+                    source: ProjectedSource::Downstream(Seq::from(2)),
+                    message: message(Role::Assistant, "answer"),
+                },
+            ],
+            superseded: Vec::new(),
+            appended: Vec::new(),
+            summarized_through: None,
+            materialized_through: Seq::from(2),
+            usage: agnes_provider::Usage::default(),
+        };
+
+        assert!(
+            validate_projection(&projection, Seq::from(2), None, ProjectionMode::Materialize,)
+                .is_err()
+        );
+        assert!(
+            validate_projection(&projection, Seq::from(2), None, ProjectionMode::Restore).is_ok()
         );
     }
 

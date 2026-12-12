@@ -1988,6 +1988,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_live_session_keeps_its_compaction_on_later_turns() {
+        let mut tool_use = tool_use_response("call_1", "Echo", json!({"value": "hi"}));
+        tool_use.usage = Usage {
+            input_tokens: 60,
+            output_tokens: 5,
+        };
+        let provider = CompactingProvider::new(vec![
+            text_response("first answer"),
+            tool_use,
+            text_response("done"),
+            text_response("third answer"),
+        ]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session =
+            TurnSession::in_memory_with_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer_for(&provider));
+        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap()).with_context_budget(Some(50));
+        for prompt in ["first", "second", "third"] {
+            engine
+                .run(
+                    &provider,
+                    &tools,
+                    &mut session,
+                    None,
+                    &Prompt::try_from(prompt).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(provider.summary_calls(), 1);
+        assert_eq!(
+            session.history().entries()[0].message.content[0],
+            ContentBlock::Text {
+                text: Text::from("[conversation summary]\ncondensed history"),
+            }
+        );
+        assert_eq!(session.history().summarized_through(), Some(Seq::from(3)));
+        let text = session
+            .history()
+            .messages()
+            .iter()
+            .filter_map(|message| match message.content.first() {
+                Some(ContentBlock::Text { text }) => Some(text.as_str().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!text.contains(&"first".to_owned()));
+        assert!(text.contains(&"third".to_owned()));
+    }
+
+    #[tokio::test]
     async fn a_resumed_summary_session_does_not_summarize_again() {
         let mut tool_use = tool_use_response("call_1", "Echo", json!({"value": "hi"}));
         tool_use.usage = Usage {

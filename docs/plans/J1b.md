@@ -195,4 +195,10 @@ cargo run -q -p agnes-cli -- --provider mock --print "hi"
 - **History 水位**：`History` 新增 `summarized_through`（`set_summarized_through`），恢复与物化后如实暴露摘要覆盖到的序号，不再恒为 `None`。
 - **usage 记错账**：写 `kernel.usage@v1` 失败时，`TurnError::Store.usage` 报告累计 turn usage，而不是单条事件对应的增量。
 
+评审修复（同一轮）：
+
+- **live 会话不再展开压缩**：`SummaryHistoryPolicy::materialize` 在无压力或没有可压缩条目时，从当前 `history` 返回投影，而不是调用 `RawHistoryPolicy` 重放原始日志；检查点与 `summarized_through` 得以保留（回归测试 `a_live_session_keeps_its_compaction_on_later_turns`、`a_quiet_turn_keeps_the_current_read_model_instead_of_expanding_it`）。
+- **二次压缩保留旧摘要**：摘要输入现在包含当前 turn 之前的全部条目（含上一份摘要的 `Downstream` 消息），`superseded` 仍以最后一个 `Event` 序号为界；不会静默丢掉旧摘要（`a_second_compaction_folds_the_previous_summary_into_the_new_one`）。
+- **规则 7**：`ProjectionMode::Materialize` 现在校验请求形状——非空、首尾为 user 消息；`Restore` 不做此检查（`validate_projection_rejects_a_materialized_request_ending_with_assistant`）。
+
 门禁：`cargo fmt --all --check`、clippy `-D warnings`、`cargo test --workspace --all-features`、rustdoc `-D warnings`、CLI mock 冒烟全部通过。

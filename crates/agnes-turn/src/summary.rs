@@ -17,8 +17,8 @@ use serde_json::Value;
 use crate::downstream::{COMPACTION_KIND, COMPACTION_VERSION, CompactionCheckpoint};
 use crate::policy::{
     ContextError, HistoryPolicy, MaterializeRequest, PolicyCapabilities, ProjectedEntry,
-    ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange, SummarizeError,
-    SummarizeRequest, Trigger,
+    ProjectedSource, Projection, RestoreRequest, SeqRange, SummarizeError, SummarizeRequest,
+    Trigger,
 };
 
 /// The `policy` marker this policy writes into its checkpoints.
@@ -64,17 +64,13 @@ impl HistoryPolicy for SummaryHistoryPolicy {
         capabilities: PolicyCapabilities<'_>,
     ) -> Result<Projection, ContextError> {
         if !under_pressure(&request) {
-            return RawHistoryPolicy
-                .materialize(history, reader, request, capabilities)
-                .await;
+            return current_projection(history, reader).await;
         }
         let Some(last_prior_seq) = prior_last_seq(history, request.turn_start) else {
             // Nothing precedes the current turn, so there is nothing to
-            // compact. A summary from an earlier compaction is already the
-            // compact form.
-            return RawHistoryPolicy
-                .materialize(history, reader, request, capabilities)
-                .await;
+            // compact. The read model may already be the compact form, so
+            // return it unchanged instead of replaying the raw log.
+            return current_projection(history, reader).await;
         };
         let summarizer = capabilities
             .summarizer
@@ -88,8 +84,9 @@ impl HistoryPolicy for SummaryHistoryPolicy {
             last_prior_seq.get(),
             request.model
         );
+        let messages = prior_messages(history, request.turn_start);
         let summary =
-            summarize_with_overflow(summarizer, history, &request, &idempotency_key).await?;
+            summarize_with_overflow(summarizer, messages, &request, &idempotency_key).await?;
         build_compaction(
             history,
             reader,
@@ -237,18 +234,70 @@ fn prior_last_seq(history: &History, turn_start: Seq) -> Option<Seq> {
         .max()
 }
 
+fn source_seq(source: EntrySource) -> Option<Seq> {
+    match source {
+        EntrySource::Event(seq) | EntrySource::Downstream(seq) => Some(seq),
+        EntrySource::Summary { .. } => None,
+    }
+}
+
+fn projected_source(source: EntrySource) -> ProjectedSource {
+    match source {
+        EntrySource::Event(seq) => ProjectedSource::Event(seq),
+        EntrySource::Downstream(seq) => ProjectedSource::Downstream(seq),
+        EntrySource::Summary { compaction } => ProjectedSource::Downstream(compaction),
+    }
+}
+
+fn prior_messages(history: &History, turn_start: Seq) -> Vec<Message> {
+    history
+        .entries()
+        .iter()
+        .filter(|entry| source_seq(entry.source).is_some_and(|seq| seq < turn_start))
+        .map(|entry| entry.message.clone())
+        .collect()
+}
+
+async fn current_projection(
+    history: &History,
+    reader: &EventReaderHandle,
+) -> Result<Projection, ContextError> {
+    let materialized_through = reader.latest_seq().await?;
+    Ok(projection_from_history(history, materialized_through))
+}
+
+fn projection_from_history(history: &History, materialized_through: Seq) -> Projection {
+    let summarized_through = history.summarized_through();
+    Projection {
+        entries: history
+            .entries()
+            .iter()
+            .map(|entry| ProjectedEntry {
+                source: projected_source(entry.source),
+                message: entry.message.clone(),
+            })
+            .collect(),
+        superseded: summarized_through
+            .map(|end| {
+                vec![SeqRange {
+                    start: Seq::START,
+                    end,
+                }]
+            })
+            .unwrap_or_default(),
+        appended: Vec::new(),
+        summarized_through,
+        materialized_through,
+        usage: Usage::default(),
+    }
+}
+
 async fn summarize_with_overflow(
     summarizer: &crate::policy::SummarizerHandle,
-    history: &History,
+    mut messages: Vec<Message>,
     request: &MaterializeRequest<'_>,
     idempotency_key: &str,
 ) -> Result<crate::policy::Summary, ContextError> {
-    let mut messages: Vec<Message> = history
-        .entries()
-        .iter()
-        .filter(|entry| matches!(entry.source, EntrySource::Event(seq) if seq < request.turn_start))
-        .map(|entry| entry.message.clone())
-        .collect();
     match summarize(summarizer, &messages, request, idempotency_key).await {
         Ok(summary) => Ok(summary),
         Err(SummarizeError::Overflow { .. }) => {
@@ -672,6 +721,156 @@ mod tests {
         assert_eq!(projection.appended.len(), 0);
         assert_eq!(projection.superseded.len(), 0);
         assert_eq!(projection.entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_turn_keeps_the_current_read_model_instead_of_expanding_it() {
+        let (_log, reader, _) = log_with(vec![
+            Event::TurnStarted,
+            Event::UserMessage(user("first")),
+            Event::AssistantMessage(assistant("first answer")),
+            Event::TurnFinished {
+                turn_start: Seq::START,
+            },
+            Event::TurnStarted,
+            Event::UserMessage(user("second")),
+            Event::Downstream(agnes_history::DownstreamEvent {
+                kind: Text::from(COMPACTION_KIND),
+                payload: checkpoint_payload(Seq::from(3), summary_message("S1"), "m"),
+            }),
+            Event::TurnFinished {
+                turn_start: Seq::from(5),
+            },
+            Event::TurnStarted,
+            Event::UserMessage(user("current")),
+        ])
+        .await;
+        let mut history = History::from_entries(
+            vec![
+                HistoryEntry {
+                    source: EntrySource::Downstream(Seq::from(7)),
+                    message: summary_message("S1"),
+                },
+                event_entry(10, user("current")),
+            ],
+            Some(Seq::from(10)),
+        );
+        history.set_summarized_through(Some(Seq::from(3)));
+        let summarizer = FakeSummarizer::new(Vec::new());
+        let handle = SummarizerHandle::new(Arc::clone(&summarizer));
+
+        let projection = SummaryHistoryPolicy
+            .materialize(
+                &history,
+                &reader,
+                MaterializeRequest {
+                    trigger: Trigger::TurnStart,
+                    turn_start: Seq::from(9),
+                    model: "test-model",
+                    max_output_tokens: 100,
+                    context_budget: Some(10),
+                    last_input_tokens: Some(1),
+                    context_window: None,
+                },
+                PolicyCapabilities {
+                    summarizer: Some(&handle),
+                    trace_id: "",
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(summarizer.seen().len(), 0);
+        assert_eq!(projection.entries.len(), 2);
+        assert_eq!(
+            projection.entries[0].source,
+            ProjectedSource::Downstream(Seq::from(7))
+        );
+        assert_eq!(projection.entries[0].message, summary_message("S1"));
+        assert_eq!(projection.summarized_through, Some(Seq::from(3)));
+        assert_eq!(projection.materialized_through, Seq::from(10));
+    }
+
+    #[tokio::test]
+    async fn a_second_compaction_folds_the_previous_summary_into_the_new_one() {
+        let (_log, reader, _) = log_with(vec![
+            Event::TurnStarted,
+            Event::UserMessage(user("first")),
+            Event::AssistantMessage(assistant("first answer")),
+            Event::TurnFinished {
+                turn_start: Seq::START,
+            },
+            Event::TurnStarted,
+            Event::Downstream(agnes_history::DownstreamEvent {
+                kind: Text::from(COMPACTION_KIND),
+                payload: checkpoint_payload(Seq::from(3), summary_message("S1"), "m"),
+            }),
+            Event::UserMessage(user("second")),
+            Event::AssistantMessage(assistant("second answer")),
+            Event::TurnFinished {
+                turn_start: Seq::from(5),
+            },
+            Event::TurnStarted,
+            Event::UserMessage(user("current")),
+        ])
+        .await;
+        let history = History::from_entries(
+            vec![
+                HistoryEntry {
+                    source: EntrySource::Downstream(Seq::from(6)),
+                    message: summary_message("S1"),
+                },
+                event_entry(7, user("second")),
+                event_entry(8, assistant("second answer")),
+                event_entry(11, user("current")),
+            ],
+            Some(Seq::from(11)),
+        );
+        let summarizer = FakeSummarizer::new(vec![Ok(summary("S2"))]);
+        let handle = SummarizerHandle::new(Arc::clone(&summarizer));
+
+        let projection = SummaryHistoryPolicy
+            .materialize(
+                &history,
+                &reader,
+                MaterializeRequest {
+                    trigger: Trigger::TurnStart,
+                    turn_start: Seq::from(10),
+                    model: "test-model",
+                    max_output_tokens: 100,
+                    context_budget: Some(10),
+                    last_input_tokens: Some(10),
+                    context_window: None,
+                },
+                PolicyCapabilities {
+                    summarizer: Some(&handle),
+                    trace_id: "",
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            summarizer.seen(),
+            vec![vec![
+                summary_message("S1"),
+                user("second"),
+                assistant("second answer"),
+            ]]
+        );
+        assert_eq!(
+            projection.superseded,
+            vec![SeqRange {
+                start: Seq::START,
+                end: Seq::from(8),
+            }]
+        );
+        assert_eq!(projection.summarized_through, Some(Seq::from(8)));
+        assert_eq!(projection.entries[0].message, summary_message("S2"));
+        assert_eq!(
+            projection.entries[1].source,
+            ProjectedSource::Event(Seq::from(11))
+        );
     }
 
     #[tokio::test]
