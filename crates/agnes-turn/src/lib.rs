@@ -623,6 +623,10 @@ impl TurnEngine {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the turn loop reads as one sequence; splitting it hides the control flow"
+    )]
     async fn run_inner<P>(
         &self,
         provider: &P,
