@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agnes_history::{AbortCategory, Event, EventLogError, Seq};
+use agnes_history::{AbortCategory, DownstreamEvent, Event, EventLogError, Seq};
 use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName};
 use agnes_provider::{
     CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, StopReason,
@@ -15,20 +15,29 @@ use agnes_provider::{
 use agnes_tool::{Approval, ApprovalRequest, Approver, ToolRegistry};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror::Error;
 
+mod downstream;
 mod observer;
 mod policy;
 mod session;
+mod summarizer;
+mod summary;
 
+pub use downstream::{
+    COMPACTION_KIND, COMPACTION_VERSION, CompactionCheckpoint, USAGE_KIND, UsagePayload,
+};
 pub use observer::{AgentEvent, TurnObserver};
 pub use policy::{
     ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
     ProjectedEntry, ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange,
     SummarizeError, SummarizeRequest, Summarizer, SummarizerHandle, Summary, Trigger,
 };
+pub(crate) use session::Materialized;
 pub use session::TurnSession;
+pub use summarizer::ProviderSummarizer;
+pub use summary::SummaryHistoryPolicy;
 
 /// Default cap on model round trips inside one turn.
 ///
@@ -130,6 +139,8 @@ pub struct TurnEngine {
     model: Option<ModelId>,
     observer: Option<Arc<dyn TurnObserver>>,
     approver: Option<Arc<dyn Approver>>,
+    context_budget: Option<u64>,
+    context_window: Option<u64>,
 }
 
 impl fmt::Debug for TurnEngine {
@@ -142,6 +153,8 @@ impl fmt::Debug for TurnEngine {
             .field("model", &self.model)
             .field("has_observer", &self.observer.is_some())
             .field("has_approver", &self.approver.is_some())
+            .field("context_budget", &self.context_budget)
+            .field("context_window", &self.context_window)
             .finish()
     }
 }
@@ -157,6 +170,8 @@ impl TurnEngine {
             model: None,
             observer: None,
             approver: None,
+            context_budget: None,
+            context_window: None,
         }
     }
 
@@ -224,6 +239,49 @@ impl TurnEngine {
     pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
         self.stall_timeout = Some(timeout);
         self
+    }
+
+    /// Sets the input-token budget used for `BudgetPressure`.
+    ///
+    /// `None` disables explicit budgeting; [`TurnEngine::with_context_window`]
+    /// can still provide an implicit budget.
+    #[must_use]
+    pub fn with_context_budget(mut self, context_budget: Option<u64>) -> Self {
+        self.context_budget = context_budget;
+        self
+    }
+
+    /// Sets the model context window used to derive an implicit budget.
+    ///
+    /// The implicit budget is `window - max_tokens`, so output tokens are
+    /// reserved. J1b does not run a tokenizer; pressure compares the latest
+    /// provider-reported input tokens against this budget.
+    #[must_use]
+    pub fn with_context_window(mut self, context_window: Option<u64>) -> Self {
+        self.context_window = context_window;
+        self
+    }
+
+    /// The effective input-token budget, if one is configured.
+    #[must_use]
+    pub fn context_budget(&self) -> Option<u64> {
+        self.context_budget.or_else(|| {
+            self.context_window
+                .map(|window| window.saturating_sub(u64::from(self.max_tokens.get())))
+        })
+    }
+
+    /// The model context window, if one is configured.
+    #[must_use]
+    pub fn context_window(&self) -> Option<u64> {
+        self.context_window
+    }
+
+    fn under_pressure(&self, last_input_tokens: Option<u64>) -> bool {
+        match (self.context_budget(), last_input_tokens) {
+            (Some(budget), Some(tokens)) => tokens >= budget,
+            _ => false,
+        }
     }
 
     /// The per-response output token budget.
@@ -385,36 +443,15 @@ impl TurnEngine {
     where
         P: Provider + ?Sized,
     {
-        session
-            .append(Event::UserMessage(Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: input.prompt.clone().into(),
-                }],
-            }))
-            .await
-            .map_err(|source| TurnError::Store {
-                source,
-                usage: Usage::default(),
-            })?;
-        session
-            .materialize(MaterializeRequest {
-                trigger: Trigger::TurnStart,
-                turn_start,
-                model: provider.model().as_str(),
-                max_output_tokens: self.max_tokens.get(),
-                context_budget: None,
-                last_input_tokens: None,
-                context_window: None,
-            })
-            .await
-            .map_err(|source| TurnError::Context {
-                source,
-                usage: Usage::default(),
-            })?;
-
+        let model = self
+            .model
+            .as_ref()
+            .map_or_else(|| provider.model().as_str(), ModelId::as_str);
         let mut records = Vec::new();
         let mut usage = Usage::default();
+        self.start_turn(session, input, turn_start, model, &mut usage)
+            .await?;
+
         let mut round = 0_usize;
         loop {
             if let Some(limit) = self.max_iterations {
@@ -427,8 +464,9 @@ impl TurnEngine {
                 .complete_round(provider, tools, session, input, usage)
                 .await?;
             usage += response.usage;
+            let response_usage = response.usage;
             self.emit(&AgentEvent::Usage {
-                usage: response.usage,
+                usage: response_usage,
             });
             let final_text = text_of(&response.content);
             let calls: Vec<ToolCall> = response
@@ -450,6 +488,9 @@ impl TurnEngine {
                 }))
                 .await
                 .map_err(|source| TurnError::Store { source, usage })?;
+            session.record_usage(response_usage);
+            self.append_usage(session, model, response_usage, usage)
+                .await?;
 
             if calls.is_empty() {
                 // A plain-text answer cut off by the budget is a failed turn;
@@ -483,7 +524,147 @@ impl TurnEngine {
                 }))
                 .await
                 .map_err(|source| TurnError::Store { source, usage })?;
+
+            if self.under_pressure(session.last_input_tokens()) {
+                self.materialize_on_pressure(session, turn_start, model, &mut usage)
+                    .await?;
+            }
         }
+    }
+
+    async fn start_turn(
+        &self,
+        session: &mut TurnSession,
+        input: &TurnInput<'_>,
+        turn_start: Seq,
+        model: &str,
+        usage: &mut Usage,
+    ) -> Result<(), TurnError> {
+        session
+            .append(Event::UserMessage(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: input.prompt.clone().into(),
+                }],
+            }))
+            .await
+            .map_err(|source| TurnError::Store {
+                source,
+                usage: Usage::default(),
+            })?;
+        let materialized = session
+            .materialize(MaterializeRequest {
+                trigger: Trigger::TurnStart,
+                turn_start,
+                model,
+                max_output_tokens: self.max_tokens.get(),
+                context_budget: self.context_budget(),
+                last_input_tokens: session.last_input_tokens(),
+                context_window: self.context_window,
+            })
+            .await
+            .map_err(|source| TurnError::Context {
+                source,
+                usage: Usage::default(),
+            })?;
+        self.apply_materialized(
+            session,
+            materialized,
+            Trigger::TurnStart,
+            turn_start,
+            model,
+            usage,
+        )
+        .await
+    }
+
+    async fn materialize_on_pressure(
+        &self,
+        session: &mut TurnSession,
+        turn_start: Seq,
+        model: &str,
+        usage: &mut Usage,
+    ) -> Result<(), TurnError> {
+        let materialized = session
+            .materialize(MaterializeRequest {
+                trigger: Trigger::BudgetPressure,
+                turn_start,
+                model,
+                max_output_tokens: self.max_tokens.get(),
+                context_budget: self.context_budget(),
+                last_input_tokens: session.last_input_tokens(),
+                context_window: self.context_window,
+            })
+            .await
+            .map_err(|source| TurnError::Context {
+                source,
+                usage: *usage,
+            })?;
+        self.apply_materialized(
+            session,
+            materialized,
+            Trigger::BudgetPressure,
+            turn_start,
+            model,
+            usage,
+        )
+        .await
+    }
+
+    async fn append_usage(
+        &self,
+        session: &mut TurnSession,
+        model: &str,
+        usage: Usage,
+        accumulated: Usage,
+    ) -> Result<(), TurnError> {
+        let payload = json!({
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "model": model,
+        });
+        session
+            .append(Event::Downstream(DownstreamEvent {
+                kind: Text::from(USAGE_KIND),
+                payload,
+            }))
+            .await
+            .map_err(|source| TurnError::Store {
+                source,
+                usage: accumulated,
+            })?;
+        Ok(())
+    }
+
+    async fn apply_materialized(
+        &self,
+        session: &mut TurnSession,
+        materialized: Materialized,
+        trigger: Trigger,
+        turn_start: Seq,
+        model: &str,
+        usage: &mut Usage,
+    ) -> Result<(), TurnError> {
+        *usage += materialized.usage;
+        if materialized.usage != Usage::default() {
+            self.emit(&AgentEvent::Usage {
+                usage: materialized.usage,
+            });
+            self.append_usage(session, model, materialized.usage, *usage)
+                .await?;
+        }
+        if materialized.appended > 0 || !materialized.superseded.is_empty() {
+            self.emit(&AgentEvent::CompactionStarted {
+                trigger,
+                turn_start,
+            });
+            self.emit(&AgentEvent::CompactionFinished {
+                superseded: materialized.superseded,
+                summarized_through: materialized.summarized_through,
+                usage: materialized.usage,
+            });
+        }
+        Ok(())
     }
 
     async fn complete_round<P>(
@@ -817,7 +998,7 @@ fn abort_category(error: &TurnError) -> AbortCategory {
 
 #[cfg(test)]
 mod tests {
-    use agnes_message::{ContentBlock, Prompt, Text, ToolId, ToolName};
+    use agnes_message::{ContentBlock, Message, Prompt, Text, ToolId, ToolName};
     use agnes_provider::{
         CompletionRequest, CompletionResponse, CompletionStream, MockProvider, ModelId, Provider,
         ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
@@ -837,8 +1018,14 @@ mod tests {
         Event, EventLogError, EventReaderHandle, EventWriter, EventWriterHandle, InMemoryEventLog,
         Seq,
     };
+    use agnes_message::Role;
 
-    use super::{AgentEvent, ToolRegistry, TurnEngine, TurnError, TurnObserver, TurnSession};
+    use crate::downstream::{USAGE_KIND, UsagePayload};
+
+    use super::{
+        AgentEvent, HistoryPolicyHandle, RawHistoryPolicy, SummaryHistoryPolicy, ToolRegistry,
+        TurnEngine, TurnError, TurnObserver, TurnSession,
+    };
 
     #[derive(Clone, Default)]
     struct RecordingObserver {
@@ -1472,7 +1659,7 @@ mod tests {
         ));
         assert!(session.history().is_empty());
         let stored = stored_events(&session).await;
-        assert_eq!(stored.len(), 5);
+        assert_eq!(stored.len(), 6);
         assert!(matches!(stored[0].event, Event::TurnStarted));
         assert!(matches!(
             stored.last().unwrap().event,
@@ -1504,6 +1691,23 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn budget_pressure_uses_the_explicit_budget_then_the_window() {
+        let engine = TurnEngine::new(NonZeroU32::new(16).unwrap());
+        assert_eq!(engine.context_budget(), None);
+        assert!(!engine.under_pressure(Some(u64::MAX)));
+
+        let engine = engine.with_context_window(Some(100));
+        assert_eq!(engine.context_budget(), Some(84));
+        assert!(!engine.under_pressure(Some(83)));
+        assert!(engine.under_pressure(Some(84)));
+
+        let engine = engine.with_context_budget(Some(50));
+        assert_eq!(engine.context_budget(), Some(50));
+        assert!(!engine.under_pressure(Some(49)));
+        assert!(engine.under_pressure(Some(50)));
+    }
+
     #[tokio::test]
     async fn a_successful_turn_appends_a_contiguous_fact_sequence() {
         let provider = MockProvider::new();
@@ -1517,19 +1721,414 @@ mod tests {
             .unwrap();
 
         let stored = stored_events(&session).await;
-        assert_eq!(stored.len(), 4);
+        assert_eq!(stored.len(), 5);
         assert_eq!(
             stored.iter().map(|event| event.seq).collect::<Vec<_>>(),
-            vec![Seq::START, Seq::from(2), Seq::from(3), Seq::from(4)]
+            vec![
+                Seq::START,
+                Seq::from(2),
+                Seq::from(3),
+                Seq::from(4),
+                Seq::from(5)
+            ]
         );
         assert!(matches!(stored[0].event, Event::TurnStarted));
         assert!(matches!(stored[1].event, Event::UserMessage(_)));
         assert!(matches!(stored[2].event, Event::AssistantMessage(_)));
-        match stored[3].event {
+        assert!(matches!(stored[3].event, Event::Downstream(_)));
+        match stored[4].event {
             Event::TurnFinished { turn_start } => assert_eq!(turn_start, stored[0].seq),
             ref other => panic!("unexpected event: {other:?}"),
         }
-        assert_eq!(session.history().materialized_through(), Some(Seq::from(4)));
+        assert_eq!(session.history().materialized_through(), Some(Seq::from(5)));
+    }
+
+    #[tokio::test]
+    async fn records_one_usage_downstream_event_per_provider_response() {
+        let mut first = text_response("working");
+        first.usage = Usage {
+            input_tokens: 42,
+            output_tokens: 7,
+        };
+        let provider = MockProvider::with_responses([first]);
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("hello").unwrap();
+
+        engine(16)
+            .run(&provider, &tools, &mut session, None, &prompt)
+            .await
+            .unwrap();
+
+        let stored = stored_events(&session).await;
+        let Event::Downstream(ref usage) = stored[3].event else {
+            panic!("expected a usage downstream event, got {:?}", stored[3]);
+        };
+        assert_eq!(usage.kind.as_str(), USAGE_KIND);
+        let payload: UsagePayload = serde_json::from_value(usage.payload.clone()).unwrap();
+        assert_eq!(
+            payload,
+            UsagePayload {
+                input_tokens: 42,
+                output_tokens: 7,
+                model: Text::from(provider.model().as_str()),
+            }
+        );
+        assert_eq!(session.last_input_tokens(), Some(42));
+    }
+
+    struct CompactingProvider {
+        model: ModelId,
+        responses: Mutex<std::collections::VecDeque<CompletionResponse>>,
+        fail_when_empty: bool,
+        summary_calls: AtomicUsize,
+        summarized: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl CompactingProvider {
+        fn new(responses: Vec<CompletionResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                model: ModelId::try_from("compact-test").unwrap(),
+                responses: Mutex::new(responses.into()),
+                fail_when_empty: false,
+                summary_calls: AtomicUsize::new(0),
+                summarized: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn failing_after(responses: Vec<CompletionResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                model: ModelId::try_from("compact-test").unwrap(),
+                responses: Mutex::new(responses.into()),
+                fail_when_empty: true,
+                summary_calls: AtomicUsize::new(0),
+                summarized: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn summary_calls(&self) -> usize {
+            self.summary_calls.load(Ordering::SeqCst)
+        }
+
+        fn summarized(&self) -> Vec<Vec<Message>> {
+            self.summarized.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Provider for CompactingProvider {
+        async fn complete(
+            &self,
+            request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            let is_summary = request
+                .system
+                .iter()
+                .any(|block| block.text.starts_with("Summarize the conversation"));
+            if is_summary {
+                self.summary_calls.fetch_add(1, Ordering::SeqCst);
+                self.summarized
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.as_slice().to_vec());
+                return Ok(CompletionResponse {
+                    content: vec![ContentBlock::Text {
+                        text: Text::from("condensed history"),
+                    }],
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage {
+                        input_tokens: 2,
+                        output_tokens: 1,
+                    },
+                });
+            }
+            match self.responses.lock().unwrap().pop_front() {
+                Some(response) => Ok(response),
+                None if self.fail_when_empty => Err(ProviderError::Transport {
+                    message: Text::from("offline"),
+                }),
+                None => panic!("the provider ran out of scripted responses"),
+            }
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    fn compaction_counts(events: &[AgentEvent]) -> (usize, usize) {
+        let started = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::CompactionStarted { .. }))
+            .count();
+        let finished = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::CompactionFinished { .. }))
+            .count();
+        (started, finished)
+    }
+
+    fn checkpoint_from_log(stored: &[agnes_history::StoredEvent]) -> crate::CompactionCheckpoint {
+        stored
+            .iter()
+            .find_map(|stored| match &stored.event {
+                Event::Downstream(downstream)
+                    if downstream.kind.as_str() == crate::COMPACTION_KIND =>
+                {
+                    Some(
+                        serde_json::from_value::<crate::CompactionCheckpoint>(
+                            downstream.payload.clone(),
+                        )
+                        .unwrap(),
+                    )
+                }
+                _ => None,
+            })
+            .expect("the turn wrote a compaction checkpoint")
+    }
+
+    fn summarizer_for(provider: &Arc<CompactingProvider>) -> crate::SummarizerHandle {
+        crate::SummarizerHandle::new(crate::ProviderSummarizer::new(Arc::clone(provider)))
+    }
+
+    #[tokio::test]
+    async fn budget_pressure_compacts_before_the_next_provider_call() {
+        let mut tool_use = tool_use_response("call_1", "Echo", json!({"value": "hi"}));
+        tool_use.usage = Usage {
+            input_tokens: 60,
+            output_tokens: 5,
+        };
+        let mut final_response = text_response("done");
+        final_response.usage = Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+        };
+        let provider = CompactingProvider::new(vec![
+            text_response("first answer"),
+            tool_use,
+            final_response,
+        ]);
+        let summarizer = summarizer_for(&provider);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session =
+            TurnSession::in_memory_with_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer);
+        let observer = RecordingObserver::default();
+        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
+            .with_context_budget(Some(50))
+            .with_observer(Arc::new(observer.clone()));
+
+        engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                None,
+                &Prompt::try_from("first").unwrap(),
+            )
+            .await
+            .unwrap();
+        let result = engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                None,
+                &Prompt::try_from("second").unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(provider.summary_calls(), 1);
+        assert_eq!(
+            provider.summarized(),
+            vec![vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: Text::from("first"),
+                    }],
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: Text::from("first answer"),
+                    }],
+                },
+            ]]
+        );
+        assert_eq!(
+            result.usage,
+            Usage {
+                input_tokens: 72,
+                output_tokens: 8,
+            }
+        );
+        assert_eq!(session.last_input_tokens(), Some(10));
+        assert_eq!(session.history().summarized_through(), Some(Seq::from(3)));
+        let stored = stored_events(&session).await;
+        let checkpoint = checkpoint_from_log(&stored);
+        assert_eq!(checkpoint.trigger.as_str(), "budget_pressure");
+        assert_eq!(checkpoint.usage.input_tokens, 2);
+        assert_eq!(
+            checkpoint.messages[0],
+            session.history().entries()[0].message
+        );
+        assert_eq!(
+            session.history().entries()[0].message.content[0],
+            ContentBlock::Text {
+                text: Text::from("[conversation summary]\ncondensed history"),
+            }
+        );
+        assert_eq!(compaction_counts(&observer.events()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_resumed_summary_session_does_not_summarize_again() {
+        let mut tool_use = tool_use_response("call_1", "Echo", json!({"value": "hi"}));
+        tool_use.usage = Usage {
+            input_tokens: 60,
+            output_tokens: 5,
+        };
+        let provider = CompactingProvider::new(vec![
+            text_response("first answer"),
+            tool_use,
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session =
+            TurnSession::in_memory_with_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer_for(&provider));
+        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap()).with_context_budget(Some(50));
+        engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                None,
+                &Prompt::try_from("first").unwrap(),
+            )
+            .await
+            .unwrap();
+        engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                None,
+                &Prompt::try_from("second").unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let stored = stored_events(&session).await;
+        let log = InMemoryEventLog::new();
+        for stored in &stored {
+            log.append(stored.event.clone()).await.unwrap();
+        }
+
+        let resumed = TurnSession::resume(
+            EventReaderHandle::new(log.clone()),
+            EventWriterHandle::new(log.clone()),
+            HistoryPolicyHandle::new(SummaryHistoryPolicy),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resumed.history().entries()[0].message.content[0],
+            ContentBlock::Text {
+                text: Text::from("[conversation summary]\ncondensed history"),
+            }
+        );
+        assert_eq!(provider.summary_calls(), 1);
+
+        let raw = TurnSession::resume(
+            EventReaderHandle::new(log.clone()),
+            EventWriterHandle::new(log),
+            HistoryPolicyHandle::new(RawHistoryPolicy),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            raw.history().entries()[0].message.content[0],
+            ContentBlock::Text {
+                text: Text::from("first"),
+            }
+        );
+        let raw_messages = raw
+            .history()
+            .messages()
+            .iter()
+            .filter_map(|message| match message.content.first() {
+                Some(ContentBlock::Text { text }) => Some(text.as_str().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(raw_messages.contains(&"first answer".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_in_an_aborted_turn_is_ignored_on_restore() {
+        let mut tool_use = tool_use_response("call_1", "Echo", json!({"value": "hi"}));
+        tool_use.usage = Usage {
+            input_tokens: 60,
+            output_tokens: 5,
+        };
+        let provider =
+            CompactingProvider::failing_after(vec![text_response("first answer"), tool_use]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session =
+            TurnSession::in_memory_with_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer_for(&provider));
+        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap()).with_context_budget(Some(50));
+        engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                None,
+                &Prompt::try_from("first").unwrap(),
+            )
+            .await
+            .unwrap();
+        let error = engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                None,
+                &Prompt::try_from("second").unwrap(),
+            )
+            .await
+            .expect_err("the second turn fails after compacting");
+        assert!(matches!(error, TurnError::Provider { .. }));
+        assert_eq!(provider.summary_calls(), 1);
+
+        let stored = stored_events(&session).await;
+        let log = InMemoryEventLog::new();
+        for stored in &stored {
+            log.append(stored.event.clone()).await.unwrap();
+        }
+        let resumed = TurnSession::resume(
+            EventReaderHandle::new(log.clone()),
+            EventWriterHandle::new(log),
+            HistoryPolicyHandle::new(SummaryHistoryPolicy),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(provider.summary_calls(), 1);
+        assert_eq!(resumed.history().len(), 2);
+        assert_eq!(
+            resumed.history().entries()[0].message.content[0],
+            ContentBlock::Text {
+                text: Text::from("first"),
+            }
+        );
     }
 
     struct FailingWriter;

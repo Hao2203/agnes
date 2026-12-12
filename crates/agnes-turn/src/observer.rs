@@ -5,6 +5,7 @@
 //! render the same events. [`TurnObserver`] is the callback seam the turn
 //! engine writes to.
 
+use agnes_history::Seq;
 use agnes_message::{Text, ToolId, ToolName};
 use agnes_provider::{StopReason, Usage};
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,22 @@ pub enum AgentEvent {
     TurnFinished {
         /// Why the model stopped.
         stop_reason: StopReason,
+    },
+    /// A context policy is about to replace history with a summary.
+    CompactionStarted {
+        /// Why compaction ran.
+        trigger: crate::Trigger,
+        /// Sequence of the current turn's `TurnStarted`.
+        turn_start: Seq,
+    },
+    /// A compaction checkpoint was written.
+    CompactionFinished {
+        /// Ranges replaced by the summary.
+        superseded: Vec<crate::SeqRange>,
+        /// Last sequence covered by the summary.
+        summarized_through: Option<Seq>,
+        /// Usage spent producing the summary.
+        usage: Usage,
     },
     /// The turn failed.
     Error {

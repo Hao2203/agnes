@@ -1,6 +1,6 @@
 # Agnes：后端 Agent 内核与事件溯源契约
 
-> 状态：契约修订版；J1a 已实施（2026-12-12），J1b → K1 待实施
+> 状态：契约修订版；J1a、J1b 已实施（2026-12-12），K1 待实施
 > 架构准则：见根目录 `DESIGN.md`；实施计划见 `docs/plans/`。本文件是内核契约与决策日志。
 > 日期：2026-12-11（同日审阅后修订：恢复/对账入口、预算触发输入、下游事件类型、审计元数据、K1 配置出口；随后按根目录 `DESIGN.md` 收敛摘要能力边界）
 > 前置文档：`docs/agent-cli-and-workflow-review.md`（v1 CLI/工作流决策，已冻结）
@@ -418,7 +418,7 @@ pub trait HistoryPolicy: Send + Sync {
 }
 
 pub struct PolicyCapabilities<'a> {
-    /// 摘要能力；J1a 恒为 None，J1b 由宿主注入。
+    /// 摘要能力；由宿主注入，`TurnSession::with_summarizer` 提供。
     pub summarizer: Option<&'a SummarizerHandle>,
     pub trace_id: &'a str,
 }
@@ -1246,6 +1246,14 @@ impl AgentSpec {
 | 摘要能力失败 | `ContextError::Policy` → `TurnError::Context` |
 | 摘要溢出重试 | `SummarizeError::Overflow` 裁旧消息后重试，次数有界 |
 | restore 写入 | `appended` 非空或 `usage` 非 0 的恢复投影被拒绝（规则 8） |
+
+**实施状态**：已实施（2026-12-12）。实现偏差：
+
+- 摘要句柄由 `TurnSession` 持有（`with_summarizer`），经 `PolicyCapabilities` 传给策略；`AgentSpec` / `AgentSpecBuilder` / `AgentBuilder` 同步提供 `with_summarizer`。
+- `validate_projection` 用 `ProjectionMode::{Restore, Materialize}` 取代 bool 参数，以满足工作区 `max-fn-params-bools = 0`。
+- `SummarizerHandle` 对 `Arc<T>` 透明实现 `Summarizer`，便于宿主共享同一个摘要器。
+- `SummaryHistoryPolicy` 在一次 turn 内最多压缩一次：只摘要当前 turn 之前的 `Event` 条目；若历史中只剩旧摘要（没有更早的 `Event` 条目），返回 raw 投影而不做“摘要的摘要”。
+- 检查点格式非法时 `restore` 忽略它并回退到 raw 历史，不使恢复失败。
 
 ### 11.3 K1：运行时护栏
 

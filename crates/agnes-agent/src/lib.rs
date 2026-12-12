@@ -32,6 +32,7 @@ pub struct AgentBuilder<P> {
     session: Option<TurnSession>,
     event_store: Option<(EventReaderHandle, EventWriterHandle)>,
     history_policy: Option<HistoryPolicyHandle>,
+    summarizer: Option<SummarizerHandle>,
 }
 
 impl<P> fmt::Debug for AgentBuilder<P> {
@@ -61,6 +62,7 @@ impl<P: Provider> AgentBuilder<P> {
             session: None,
             event_store: None,
             history_policy: None,
+            summarizer: None,
         }
     }
 
@@ -132,6 +134,17 @@ impl<P: Provider> AgentBuilder<P> {
         self
     }
 
+    /// Injects the summarizer context policies may use.
+    ///
+    /// The policy receives it through `PolicyCapabilities`; the provider is
+    /// still used only by the engine.
+    #[must_use]
+    pub fn with_summarizer(mut self, summarizer: SummarizerHandle) -> Self {
+        self.summarizer = Some(summarizer.clone());
+        self.spec = self.spec.with_summarizer(summarizer);
+        self
+    }
+
     /// Sets the per-response output token budget.
     #[must_use]
     pub fn max_output(mut self, max_output: u32) -> Self {
@@ -143,6 +156,20 @@ impl<P: Provider> AgentBuilder<P> {
     #[must_use]
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
         self.spec = self.spec.with_max_iterations(max_iterations);
+        self
+    }
+
+    /// Sets the explicit input-token budget for one request context.
+    #[must_use]
+    pub fn with_context_budget(mut self, budget: u64) -> Self {
+        self.spec = self.spec.with_context_budget(budget);
+        self
+    }
+
+    /// Sets the provider's total context window in tokens.
+    #[must_use]
+    pub fn with_context_window(mut self, window: u64) -> Self {
+        self.spec = self.spec.with_context_window(window);
         self
     }
 
@@ -206,6 +233,10 @@ impl<P: Provider> AgentBuilder<P> {
                 Some((reader, writer)) => TurnSession::new(reader, writer, policy),
                 None => TurnSession::in_memory_with_policy(policy),
             },
+        };
+        let session = match self.summarizer {
+            Some(summarizer) => session.with_summarizer(summarizer),
+            None => session,
         };
         Ok(Agent {
             provider: self.provider,
@@ -411,9 +442,9 @@ pub use agnes_tool::{
     RegistryError, Tool, ToolError, ToolPreview, ToolRegistry, Workspace, Write,
 };
 pub use agnes_turn::{
-    AgentEvent, DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, RawHistoryPolicy,
-    StructuredOutputError, ToolCall, ToolCallRecord, TurnEngine, TurnError, TurnObserver,
-    TurnResult, TurnSession,
+    AgentEvent, DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, ProviderSummarizer, RawHistoryPolicy,
+    StructuredOutputError, SummarizerHandle, SummaryHistoryPolicy, ToolCall, ToolCallRecord,
+    TurnEngine, TurnError, TurnObserver, TurnResult, TurnSession,
 };
 pub use spec::{AgentRun, AgentSpec, AgentSpecBuilder, StructuredAgentRun};
 
@@ -634,11 +665,11 @@ mod tests {
         assert_eq!(agent.history().len(), 4);
         assert_eq!(
             agent.session().reader().latest_seq().await.unwrap(),
-            Seq::from(8)
+            Seq::from(10)
         );
         assert_eq!(
             agent.session().history().materialized_through(),
-            Some(Seq::from(8))
+            Some(Seq::from(10))
         );
     }
 
@@ -657,7 +688,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(reader.latest_seq().await.unwrap(), Seq::from(4));
+        assert_eq!(reader.latest_seq().await.unwrap(), Seq::from(5));
         assert_eq!(agent.history().len(), 2);
     }
 
@@ -700,7 +731,7 @@ mod tests {
         assert_eq!(agent.history().len(), 3);
         assert_eq!(
             agent.session().reader().latest_seq().await.unwrap(),
-            Seq::from(7)
+            Seq::from(8)
         );
     }
 
@@ -813,7 +844,7 @@ mod tests {
         assert_eq!(agent.history().len(), 4);
         assert_eq!(
             agent.session().reader().latest_seq().await.unwrap(),
-            Seq::from(8)
+            Seq::from(10)
         );
     }
 

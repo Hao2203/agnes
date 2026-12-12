@@ -19,7 +19,7 @@ use agnes_skill::SkillSet;
 use agnes_tool::{Approver, Tool, ToolRegistry};
 use agnes_turn::{
     DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, RawHistoryPolicy, StructuredOutputError,
-    TurnEngine, TurnError, TurnObserver, TurnResult, TurnSession,
+    SummarizerHandle, TurnEngine, TurnError, TurnObserver, TurnResult, TurnSession,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -62,6 +62,9 @@ pub struct AgentSpec {
     observer: Option<Arc<dyn TurnObserver>>,
     approver: Option<Arc<dyn Approver>>,
     history_policy: HistoryPolicyHandle,
+    summarizer: Option<SummarizerHandle>,
+    context_budget: Option<u64>,
+    context_window: Option<u64>,
 }
 
 impl fmt::Debug for AgentSpec {
@@ -77,6 +80,9 @@ impl fmt::Debug for AgentSpec {
             .field("has_observer", &self.observer.is_some())
             .field("has_approver", &self.approver.is_some())
             .field("history_policy", &self.history_policy)
+            .field("summarizer", &self.summarizer)
+            .field("context_budget", &self.context_budget)
+            .field("context_window", &self.context_window)
             .finish()
     }
 }
@@ -137,6 +143,63 @@ impl AgentSpec {
     pub fn with_history_policy(&self, policy: HistoryPolicyHandle) -> Self {
         Self {
             history_policy: policy,
+            ..self.clone()
+        }
+    }
+
+    /// The summarizer context policies may use, if any.
+    #[must_use]
+    pub fn summarizer(&self) -> Option<&SummarizerHandle> {
+        self.summarizer.as_ref()
+    }
+
+    /// Returns a copy whose fresh sessions offer `summarizer` to the context
+    /// policy.
+    #[must_use]
+    pub fn with_summarizer(&self, summarizer: SummarizerHandle) -> Self {
+        Self {
+            summarizer: Some(summarizer),
+            ..self.clone()
+        }
+    }
+
+    /// The explicit input-token budget for one request context, if any.
+    ///
+    /// When set, context policies compact once the last provider response
+    /// reported at least this many input tokens.
+    #[must_use]
+    pub fn context_budget(&self) -> Option<u64> {
+        self.context_budget
+    }
+
+    /// The provider's total context window, if known.
+    ///
+    /// Without an explicit budget, the implicit budget is this window minus
+    /// the per-response output budget.
+    #[must_use]
+    pub fn context_window(&self) -> Option<u64> {
+        self.context_window
+    }
+
+    /// Returns a copy with a different explicit context budget.
+    ///
+    /// `None` falls back to the implicit budget derived from the context
+    /// window.
+    #[must_use]
+    pub fn with_context_budget(&self, budget: Option<u64>) -> Self {
+        Self {
+            context_budget: budget,
+            ..self.clone()
+        }
+    }
+
+    /// Returns a copy with a different total context window.
+    ///
+    /// `None` disables the implicit budget.
+    #[must_use]
+    pub fn with_context_window(&self, window: Option<u64>) -> Self {
+        Self {
+            context_window: window,
             ..self.clone()
         }
     }
@@ -230,6 +293,14 @@ impl AgentSpec {
         }
     }
 
+    fn fresh_session(&self) -> TurnSession {
+        let session = TurnSession::in_memory_with_policy(self.history_policy.clone());
+        match &self.summarizer {
+            Some(summarizer) => session.with_summarizer(summarizer.clone()),
+            None => session,
+        }
+    }
+
     fn engine(&self) -> TurnEngine {
         let engine = TurnEngine::new(self.max_output);
         let engine = match self.max_iterations {
@@ -240,6 +311,8 @@ impl AgentSpec {
             Some(timeout) => engine.with_stall_timeout(timeout),
             None => engine,
         };
+        let engine = engine.with_context_budget(self.context_budget);
+        let engine = engine.with_context_window(self.context_window);
         let engine = match &self.observer {
             Some(observer) => engine.with_observer(Arc::clone(observer)),
             None => engine,
@@ -264,7 +337,7 @@ impl AgentSpec {
     where
         P: Provider + ?Sized,
     {
-        let mut session = TurnSession::in_memory_with_policy(self.history_policy.clone());
+        let mut session = self.fresh_session();
         let result = self
             .run_with_session(provider, &mut session, prompt)
             .await?;
@@ -289,7 +362,7 @@ impl AgentSpec {
         T: DeserializeOwned + JsonSchema,
         P: Provider + ?Sized,
     {
-        let mut session = TurnSession::in_memory_with_policy(self.history_policy.clone());
+        let mut session = self.fresh_session();
         let turn = self
             .run_as_with_session(provider, &mut session, prompt)
             .await?;
@@ -317,7 +390,7 @@ impl AgentSpec {
         T: DeserializeOwned,
         P: Provider + ?Sized,
     {
-        let mut session = TurnSession::in_memory_with_policy(self.history_policy.clone());
+        let mut session = self.fresh_session();
         let turn = self
             .run_with_schema_into_session(provider, &mut session, prompt, schema)
             .await?;
@@ -436,6 +509,9 @@ pub struct AgentSpecBuilder {
     observer: Option<Arc<dyn TurnObserver>>,
     approver: Option<Arc<dyn Approver>>,
     history_policy: HistoryPolicyHandle,
+    summarizer: Option<SummarizerHandle>,
+    context_budget: Option<u64>,
+    context_window: Option<u64>,
 }
 
 impl AgentSpecBuilder {
@@ -453,6 +529,9 @@ impl AgentSpecBuilder {
             observer: None,
             approver: None,
             history_policy: HistoryPolicyHandle::new(RawHistoryPolicy),
+            summarizer: None,
+            context_budget: None,
+            context_window: None,
         }
     }
 
@@ -538,6 +617,27 @@ impl AgentSpecBuilder {
         self
     }
 
+    /// Sets the summarizer context policies may use.
+    #[must_use]
+    pub fn with_summarizer(mut self, summarizer: SummarizerHandle) -> Self {
+        self.summarizer = Some(summarizer);
+        self
+    }
+
+    /// Sets the explicit input-token budget for one request context.
+    #[must_use]
+    pub fn with_context_budget(mut self, budget: u64) -> Self {
+        self.context_budget = Some(budget);
+        self
+    }
+
+    /// Sets the provider's total context window in tokens.
+    #[must_use]
+    pub fn with_context_window(mut self, window: u64) -> Self {
+        self.context_window = Some(window);
+        self
+    }
+
     /// Validates the configuration and builds the spec.
     ///
     /// # Errors
@@ -562,6 +662,9 @@ impl AgentSpecBuilder {
             observer: self.observer,
             approver: self.approver,
             history_policy: self.history_policy,
+            summarizer: self.summarizer,
+            context_budget: self.context_budget,
+            context_window: self.context_window,
         })
     }
 }
@@ -583,6 +686,9 @@ impl fmt::Debug for AgentSpecBuilder {
             .field("stall_timeout", &self.stall_timeout)
             .field("has_observer", &self.observer.is_some())
             .field("has_approver", &self.approver.is_some())
+            .field("summarizer", &self.summarizer)
+            .field("context_budget", &self.context_budget)
+            .field("context_window", &self.context_window)
             .finish_non_exhaustive()
     }
 }

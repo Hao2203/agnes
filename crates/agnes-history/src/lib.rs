@@ -455,6 +455,7 @@ pub struct History {
     entries: Vec<HistoryEntry>,
     messages: Vec<Message>,
     materialized_through: Option<Seq>,
+    summarized_through: Option<Seq>,
 }
 
 impl History {
@@ -472,6 +473,7 @@ impl History {
             entries,
             messages,
             materialized_through,
+            summarized_through: None,
         }
     }
 
@@ -500,11 +502,9 @@ impl History {
     }
 
     /// The highest sequence represented by a summary, if any.
-    ///
-    /// J1a has no compaction producer, so this is always `None`.
     #[must_use]
     pub fn summarized_through(&self) -> Option<Seq> {
-        None
+        self.summarized_through
     }
 
     /// Number of messages.
@@ -539,6 +539,14 @@ impl History {
     /// should consume [`History`] read-only.
     pub fn set_materialized_through(&mut self, seq: Seq) {
         self.materialized_through = Some(seq);
+    }
+
+    /// Records the highest sequence a summary represents.
+    ///
+    /// This is meant for the session or policy layer that owns the write
+    /// side; hosts should consume [`History`] read-only.
+    pub fn set_summarized_through(&mut self, seq: Option<Seq>) {
+        self.summarized_through = seq;
     }
 }
 
