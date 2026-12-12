@@ -2,6 +2,7 @@
 //! asks for, feed the results back, and repeat until the model answers.
 
 use std::fmt;
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,6 +48,36 @@ pub use summary::SummaryHistoryPolicy;
 /// [`TurnEngine::with_max_iterations`].
 pub const DEFAULT_MAX_ITERATIONS: Option<usize> = None;
 
+/// Default cap on one tool result, in bytes.
+///
+/// A larger result is truncated at a character boundary before it is emitted,
+/// recorded, or written to the log.
+pub const DEFAULT_MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
+
+/// Token and tool-call limits for one turn.
+///
+/// Both limits are optional and independent. A turn that exceeds either fails
+/// with [`TurnError::BudgetExceeded`] and is rolled back like any other failed
+/// turn. Tool side effects are not undone.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnBudget {
+    /// Combined input and output tokens the whole turn may consume.
+    pub max_total_tokens: Option<u64>,
+    /// Number of tool calls the whole turn may make.
+    pub max_tool_calls: Option<usize>,
+}
+
+/// Which turn budget was exhausted.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetLimit {
+    /// [`TurnBudget::max_total_tokens`].
+    Tokens,
+    /// [`TurnBudget::max_tool_calls`].
+    ToolCalls,
+}
+
 /// System prompts at least this long are offered to providers for caching.
 const CACHE_SYSTEM_AFTER_BYTES: usize = 2_000;
 
@@ -72,6 +103,8 @@ pub struct ToolCallRecord {
     pub output: Text,
     /// Whether the tool failed.
     pub is_error: bool,
+    /// Whether `output` was shortened to fit the tool-result cap.
+    pub truncated: bool,
 }
 
 /// The outcome of one full turn.
@@ -119,6 +152,7 @@ impl TurnResult {
 /// Inputs shared by the outer and inner turn methods.
 struct TurnInput<'a> {
     context: &'a RequestContext,
+    deadline: Option<std::time::Instant>,
     system: Option<&'a Prompt>,
     prompt: &'a Prompt,
     output_schema: Option<&'a Value>,
@@ -140,12 +174,81 @@ struct MaterializeScope<'a> {
     context: &'a RequestContext,
 }
 
+/// Why a guarded wait ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    Cancelled,
+    Deadline,
+}
+
+/// Waits for `future`, aborting when the request is cancelled or its effective
+/// deadline passes.
+///
+/// Cancellation wins over the deadline: an already-cancelled context never
+/// runs the guarded future.
+async fn guard<T>(
+    context: &RequestContext,
+    deadline: Option<std::time::Instant>,
+    future: impl Future<Output = T>,
+) -> Result<T, Interrupt> {
+    tokio::select! {
+        biased;
+        () = context.cancellation().cancelled() => Err(Interrupt::Cancelled),
+        result = async {
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    future,
+                )
+                .await
+                .map_err(|_| Interrupt::Deadline),
+                None => Ok(future.await),
+            }
+        } => result,
+    }
+}
+
+fn interrupt_error(interrupt: Interrupt, usage: Usage) -> TurnError {
+    match interrupt {
+        Interrupt::Cancelled => TurnError::Cancelled { usage },
+        Interrupt::Deadline => TurnError::DeadlineExceeded { usage },
+    }
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Shortens a tool result at a character boundary and marks it as truncated.
+fn truncate_tool_output(text: &str, limit: usize) -> (Text, bool) {
+    if text.len() <= limit {
+        return (Text::from(text), false);
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    (
+        Text::from(format!(
+            "{}\n\n[tool output truncated: {omitted} of {} bytes omitted]",
+            &text[..end],
+            text.len()
+        )),
+        true,
+    )
+}
+
 /// Runs turns against a provider with a fixed token budget.
 #[derive(Clone)]
 pub struct TurnEngine {
     max_tokens: NonZeroU32,
     max_iterations: Option<usize>,
     stall_timeout: Option<Duration>,
+    turn_timeout: Option<Duration>,
+    tool_timeout: Option<Duration>,
+    max_tool_result_bytes: usize,
+    turn_budget: TurnBudget,
     model: Option<ModelId>,
     observer: Option<Arc<dyn TurnObserver>>,
     context_budget: Option<u64>,
@@ -159,6 +262,10 @@ impl fmt::Debug for TurnEngine {
             .field("max_tokens", &self.max_tokens)
             .field("max_iterations", &self.max_iterations)
             .field("stall_timeout", &self.stall_timeout)
+            .field("turn_timeout", &self.turn_timeout)
+            .field("tool_timeout", &self.tool_timeout)
+            .field("max_tool_result_bytes", &self.max_tool_result_bytes)
+            .field("turn_budget", &self.turn_budget)
             .field("model", &self.model)
             .field("has_observer", &self.observer.is_some())
             .field("context_budget", &self.context_budget)
@@ -175,6 +282,10 @@ impl TurnEngine {
             max_tokens,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             stall_timeout: None,
+            turn_timeout: None,
+            tool_timeout: None,
+            max_tool_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
+            turn_budget: TurnBudget::default(),
             model: None,
             observer: None,
             context_budget: None,
@@ -236,6 +347,74 @@ impl TurnEngine {
     pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
         self.stall_timeout = Some(timeout);
         self
+    }
+
+    /// Caps the total wall-clock time of one turn.
+    ///
+    /// The effective deadline is the earlier of this limit and the
+    /// [`RequestContext::deadline`] passed to [`TurnEngine::run`]. A turn that
+    /// passes it fails with [`TurnError::DeadlineExceeded`] and is rolled back.
+    #[must_use]
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = Some(timeout);
+        self
+    }
+
+    /// Caps one tool execution.
+    ///
+    /// A tool that exceeds this limit reports a timeout to the model as an
+    /// error tool result; the turn continues. The turn deadline still aborts
+    /// the whole turn.
+    #[must_use]
+    pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.tool_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the byte cap for one tool result.
+    ///
+    /// Output above the cap is cut at a character boundary and suffixed with a
+    /// truncation marker before it reaches the model or the event log.
+    #[must_use]
+    pub fn with_max_tool_result_bytes(mut self, limit: usize) -> Self {
+        self.max_tool_result_bytes = limit;
+        self
+    }
+
+    /// Sets the token and tool-call limits for one turn.
+    #[must_use]
+    pub fn with_turn_budget(mut self, budget: TurnBudget) -> Self {
+        self.turn_budget = budget;
+        self
+    }
+
+    /// The earliest instant at which the turn must stop.
+    ///
+    /// Combines the caller's deadline with this engine's turn timeout.
+    #[must_use]
+    pub fn effective_deadline(&self, context: &RequestContext) -> Option<std::time::Instant> {
+        let turn_deadline = self
+            .turn_timeout
+            .and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        match (context.deadline(), turn_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+            (None, None) => None,
+        }
+    }
+
+    fn check_token_budget(&self, usage: Usage) -> Result<(), TurnError> {
+        let Some(limit) = self.turn_budget.max_total_tokens else {
+            return Ok(());
+        };
+        let total = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
+        if total > limit {
+            return Err(TurnError::BudgetExceeded {
+                limit: BudgetLimit::Tokens,
+                usage,
+            });
+        }
+        Ok(())
     }
 
     /// Sets the input-token budget used for `BudgetPressure`.
@@ -363,6 +542,7 @@ impl TurnEngine {
         self.recover_if_needed(session)
             .await
             .inspect_err(|error| self.emit_error(context, error))?;
+        let deadline = self.effective_deadline(context);
         let snapshot = session.history().clone();
         let turn_start = session
             .append(Event::TurnStarted)
@@ -375,6 +555,7 @@ impl TurnEngine {
 
         let input = TurnInput {
             context,
+            deadline,
             system,
             prompt,
             output_schema,
@@ -460,8 +641,16 @@ impl TurnEngine {
             .map_or_else(|| provider.model().as_str(), ModelId::as_str);
         let mut records = Vec::new();
         let mut usage = Usage::default();
-        self.start_turn(session, input, turn_start, model, &mut usage)
-            .await?;
+        let mut tool_calls = 0_usize;
+        self.start_turn(
+            session,
+            input,
+            turn_start,
+            model,
+            &mut usage,
+            input.deadline,
+        )
+        .await?;
 
         let mut round = 0_usize;
         loop {
@@ -472,9 +661,10 @@ impl TurnEngine {
             }
             round += 1;
             let response = self
-                .complete_round(provider, tools, session, input, usage)
+                .complete_round(provider, tools, session, input, usage, input.deadline)
                 .await?;
             usage += response.usage;
+            self.check_token_budget(usage)?;
             let response_usage = response.usage;
             self.emit(
                 input.context,
@@ -531,8 +721,8 @@ impl TurnEngine {
             }
 
             let (result_blocks, call_records) = self
-                .execute_calls(tools, calls, input.context)
-                .await;
+                .execute_calls(tools, calls, input.context, input.deadline, usage, &mut tool_calls)
+                .await?;
             records.extend(call_records);
             session
                 .append(Event::ToolResult(Message {
@@ -543,16 +733,30 @@ impl TurnEngine {
                 .map_err(|source| TurnError::Store { source, usage })?;
 
             if self.under_pressure(session.last_input_tokens()) {
-                self.materialize_on_pressure(
-                    session,
-                    turn_start,
-                    model,
-                    &mut usage,
-                    input.context,
-                )
-                .await?;
+                self.compact_if_needed(session, turn_start, model, &mut usage, input)
+                    .await?;
             }
         }
+    }
+
+    async fn compact_if_needed(
+        &self,
+        session: &mut TurnSession,
+        turn_start: Seq,
+        model: &str,
+        usage: &mut Usage,
+        input: &TurnInput<'_>,
+    ) -> Result<(), TurnError> {
+        self.materialize_on_pressure(
+            session,
+            turn_start,
+            model,
+            usage,
+            input.context,
+            input.deadline,
+        )
+        .await?;
+        self.check_token_budget(*usage)
     }
 
     async fn start_turn(
@@ -562,6 +766,7 @@ impl TurnEngine {
         turn_start: Seq,
         model: &str,
         usage: &mut Usage,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(), TurnError> {
         session
             .append(Event::UserMessage(Message {
@@ -587,7 +792,7 @@ impl TurnEngine {
                     context_window: self.context_window,
                 },
                 input.context,
-                input.context.deadline(),
+                deadline,
             )
             .await
             .map_err(|source| TurnError::Context {
@@ -615,6 +820,7 @@ impl TurnEngine {
         model: &str,
         usage: &mut Usage,
         context: &RequestContext,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(), TurnError> {
         let materialized = session
             .materialize(
@@ -628,7 +834,7 @@ impl TurnEngine {
                     context_window: self.context_window,
                 },
                 context,
-                context.deadline(),
+                deadline,
             )
             .await
             .map_err(|source| TurnError::Context {
@@ -682,6 +888,7 @@ impl TurnEngine {
         scope: MaterializeScope<'_>,
     ) -> Result<(), TurnError> {
         *usage += materialized.usage;
+        self.check_token_budget(*usage)?;
         if materialized.usage != Usage::default() {
             self.emit(
                 scope.context,
@@ -719,6 +926,7 @@ impl TurnEngine {
         session: &TurnSession,
         input: &TurnInput<'_>,
         usage: Usage,
+        deadline: Option<std::time::Instant>,
     ) -> Result<CompletionResponse, TurnError>
     where
         P: Provider + ?Sized,
@@ -743,7 +951,7 @@ impl TurnEngine {
             max_tokens: self.max_tokens.get(),
             output_schema: input.output_schema,
         };
-        self.complete(provider, request, usage, input.context)
+        self.complete(provider, request, usage, input.context, deadline)
             .await
     }
 
@@ -794,12 +1002,18 @@ impl TurnEngine {
     }
 
     /// Runs the tool calls of one model response, emitting their events.
+    ///
+    /// A denied or unknown tool becomes an error tool result and the turn
+    /// continues. Cancellation and the turn deadline abort the whole turn.
     async fn execute_calls(
         &self,
         tools: &ToolRegistry,
         calls: Vec<ToolCall>,
         context: &RequestContext,
-    ) -> (Vec<ContentBlock>, Vec<ToolCallRecord>) {
+        deadline: Option<std::time::Instant>,
+        usage: Usage,
+        tool_calls: &mut usize,
+    ) -> Result<(Vec<ContentBlock>, Vec<ToolCallRecord>), TurnError> {
         let mut result_blocks = Vec::with_capacity(calls.len());
         let mut records = Vec::with_capacity(calls.len());
         for call in calls {
@@ -812,7 +1026,20 @@ impl TurnEngine {
                     input: input.clone(),
                 },
             );
-            let (output, is_error) = self.execute(tools, &name, input.clone(), context).await;
+            let (raw_output, is_error) = self
+                .execute(tools, &name, input.clone(), context, deadline, usage)
+                .await?;
+            let (output, truncated) =
+                truncate_tool_output(raw_output.as_str(), self.max_tool_result_bytes);
+            *tool_calls += 1;
+            if let Some(limit) = self.turn_budget.max_tool_calls {
+                if *tool_calls > limit {
+                    return Err(TurnError::BudgetExceeded {
+                        limit: BudgetLimit::ToolCalls,
+                        usage,
+                    });
+                }
+            }
             self.emit(
                 context,
                 &AgentEvent::ToolFinished {
@@ -827,6 +1054,7 @@ impl TurnEngine {
                 input,
                 output: output.clone(),
                 is_error,
+                truncated,
             });
             result_blocks.push(ContentBlock::ToolResult {
                 tool_use_id: id,
@@ -834,7 +1062,7 @@ impl TurnEngine {
                 is_error,
             });
         }
-        (result_blocks, records)
+        Ok((result_blocks, records))
     }
 
     async fn execute(
@@ -843,25 +1071,40 @@ impl TurnEngine {
         name: &ToolName,
         input: Value,
         context: &RequestContext,
-    ) -> (Text, bool) {
-        let call = match tools.authorize(name, &input, context).await {
-            Ok(call) => call,
-            Err(AuthorizeError::UnknownTool { .. }) => {
-                return (Text::from(format!("unknown tool `{name}`")), true);
-            }
-            Err(AuthorizeError::Denied { reason }) => {
-                return (Text::from(format!("permission denied: {reason}")), true);
-            }
-            Err(error) => {
-                return (
-                    Text::from(format!("permission denied: {error}")),
-                    true,
-                );
+        deadline: Option<std::time::Instant>,
+        usage: Usage,
+    ) -> Result<(Text, bool), TurnError> {
+        let authorized =
+            match guard(context, deadline, tools.authorize(name, &input, context)).await {
+                Ok(Ok(call)) => call,
+                Ok(Err(AuthorizeError::UnknownTool { .. })) => {
+                    return Ok((Text::from(format!("unknown tool `{name}`")), true));
+                }
+                Ok(Err(AuthorizeError::Denied { reason })) => {
+                    return Ok((Text::from(format!("permission denied: {reason}")), true));
+                }
+                Ok(Err(error)) => {
+                    return Ok((Text::from(format!("permission denied: {error}")), true));
+                }
+                Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
+            };
+        let execution = async {
+            match self.tool_timeout {
+                Some(timeout) => {
+                    match tokio::time::timeout(timeout, authorized.call(context)).await {
+                        Ok(result) => result,
+                        Err(_) => Err(agnes_tool::ToolError::Timeout {
+                            after_ms: duration_millis(timeout),
+                        }),
+                    }
+                }
+                None => authorized.call(context).await,
             }
         };
-        match call.call(context).await {
-            Ok(output) => (output, false),
-            Err(error) => (Text::from(error.to_string()), true),
+        match guard(context, deadline, execution).await {
+            Ok(Ok(output)) => Ok((output, false)),
+            Ok(Err(error)) => Ok((Text::from(error.to_string()), true)),
+            Err(interrupt) => Err(interrupt_error(interrupt, usage)),
         }
     }
 
@@ -871,6 +1114,7 @@ impl TurnEngine {
         request: CompletionRequest<'_>,
         usage: Usage,
         context: &RequestContext,
+        deadline: Option<std::time::Instant>,
     ) -> Result<CompletionResponse, TurnError>
     where
         P: Provider + ?Sized,
@@ -879,22 +1123,36 @@ impl TurnEngine {
 
         // The timer also covers the initial request: backends that open the
         // response inside `complete_stream` would otherwise stall unobserved.
-        let mut events = match self.stall_timeout {
-            Some(timeout) => tokio::time::timeout(timeout, provider.complete_stream(request))
-                .await
-                .map_err(|_| Self::stalled_after(timeout, usage))?
-                .map_err(|source| TurnError::Provider { source, usage })?,
-            None => provider
-                .complete_stream(request)
-                .await
-                .map_err(|source| TurnError::Provider { source, usage })?,
-        };
-        loop {
-            let next = match self.stall_timeout {
-                Some(timeout) => tokio::time::timeout(timeout, events.next())
+        let open = async {
+            let opened = match self.stall_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, provider.complete_stream(request))
                     .await
                     .map_err(|_| Self::stalled_after(timeout, usage))?,
-                None => events.next().await,
+                None => provider.complete_stream(request).await,
+            };
+            opened.map_err(|source| TurnError::Provider { source, usage })
+        };
+        let mut events = match guard(context, deadline, open).await {
+            Ok(opened) => opened?,
+            Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
+        };
+        loop {
+            let next = async {
+                let item = match self.stall_timeout {
+                    Some(timeout) => tokio::time::timeout(timeout, events.next())
+                        .await
+                        .map_err(|_| Self::stalled_after(timeout, usage))?,
+                    None => events.next().await,
+                };
+                match item {
+                    Some(Ok(event)) => Ok(Some(event)),
+                    Some(Err(source)) => Err(TurnError::Provider { source, usage }),
+                    None => Ok(None),
+                }
+            };
+            let next = match guard(context, deadline, next).await {
+                Ok(next) => next?,
+                Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
             };
             let Some(event) = next else {
                 return Err(TurnError::Provider {
@@ -904,7 +1162,7 @@ impl TurnEngine {
                     usage,
                 });
             };
-            match event.map_err(|source| TurnError::Provider { source, usage })? {
+            match event {
                 StreamEvent::Delta(text) => {
                     self.emit(context, &AgentEvent::AssistantDelta { text });
                 }
@@ -918,7 +1176,7 @@ impl TurnEngine {
 
     fn stalled_after(timeout: Duration, usage: Usage) -> TurnError {
         TurnError::Stalled {
-            after_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            after_ms: duration_millis(timeout),
             usage,
         }
     }
@@ -991,6 +1249,26 @@ pub enum TurnError {
         /// Tokens consumed before the truncation.
         usage: Usage,
     },
+    /// The turn deadline expired before the turn finished.
+    #[error("turn deadline exceeded")]
+    DeadlineExceeded {
+        /// Tokens consumed before the deadline.
+        usage: Usage,
+    },
+    /// The caller cancelled the turn.
+    #[error("turn was cancelled")]
+    Cancelled {
+        /// Tokens consumed before cancellation.
+        usage: Usage,
+    },
+    /// A turn budget was exhausted.
+    #[error("turn budget exceeded: {limit:?}")]
+    BudgetExceeded {
+        /// Which budget ran out.
+        limit: BudgetLimit,
+        /// Tokens consumed before the failure.
+        usage: Usage,
+    },
     /// The event log could not be written or read.
     #[error("event store error: {source}")]
     Store {
@@ -1020,6 +1298,9 @@ impl TurnError {
             | Self::Stalled { usage, .. }
             | Self::TooManyIterations { usage, .. }
             | Self::Truncated { usage }
+            | Self::DeadlineExceeded { usage }
+            | Self::Cancelled { usage }
+            | Self::BudgetExceeded { usage, .. }
             | Self::Store { usage, .. }
             | Self::Context { usage, .. } => *usage,
         }
@@ -1036,6 +1317,9 @@ impl TurnError {
             | Self::Stalled { usage, .. }
             | Self::TooManyIterations { usage, .. }
             | Self::Truncated { usage }
+            | Self::DeadlineExceeded { usage }
+            | Self::Cancelled { usage }
+            | Self::BudgetExceeded { usage, .. }
             | Self::Store { usage, .. }
             | Self::Context { usage, .. } => *usage += extra,
         }
@@ -1046,9 +1330,14 @@ impl TurnError {
 fn abort_category(error: &TurnError) -> AbortCategory {
     match error {
         TurnError::Provider { .. } => AbortCategory::Provider,
-        TurnError::Stalled { .. } => AbortCategory::DeadlineExceeded,
+        TurnError::Stalled { .. } | TurnError::DeadlineExceeded { .. } => {
+            AbortCategory::DeadlineExceeded
+        }
         TurnError::TooManyIterations { .. } => AbortCategory::TooManyIterations,
-        TurnError::Truncated { .. } => AbortCategory::BudgetExceeded,
+        TurnError::Truncated { .. } | TurnError::BudgetExceeded { .. } => {
+            AbortCategory::BudgetExceeded
+        }
+        TurnError::Cancelled { .. } => AbortCategory::Cancelled,
         TurnError::Store { .. } | TurnError::Context { .. } => AbortCategory::Internal,
     }
 }
@@ -1064,7 +1353,7 @@ mod tests {
     use agnes_tool::{
         Approval, ApprovalPolicy, ApprovalRequest, Tool, ToolAccess, ToolError,
     };
-    use agnes_runtime::RequestContext;
+    use agnes_runtime::{Cancellation, RequestContext};
     use async_trait::async_trait;
     use futures_util::{StreamExt, stream};
     use serde_json::{Value, json};
@@ -1072,7 +1361,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use agnes_history::{
         Event, EventLogError, EventReaderHandle, EventWriter, EventWriterHandle, InMemoryEventLog,
@@ -1083,8 +1372,8 @@ mod tests {
     use crate::downstream::{USAGE_KIND, UsagePayload};
 
     use super::{
-        AgentEvent, HistoryPolicyHandle, RawHistoryPolicy, SummaryHistoryPolicy, ToolRegistry,
-        TurnEngine, TurnError, TurnObserver, TurnSession,
+        AgentEvent, BudgetLimit, HistoryPolicyHandle, RawHistoryPolicy, SummaryHistoryPolicy,
+        ToolRegistry, TurnBudget, TurnEngine, TurnError, TurnObserver, TurnSession,
     };
 
     #[derive(Clone, Default)]
@@ -1178,6 +1467,57 @@ mod tests {
     }
 
     struct ContextTool(Arc<Mutex<Option<String>>>);
+
+    struct SlowTool;
+
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn name(&self) -> &'static str {
+            "Slow"
+        }
+
+        fn description(&self) -> &'static str {
+            "sleeps for a while"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn access(&self) -> ToolAccess {
+            ToolAccess::ReadOnly
+        }
+
+        async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(Text::from("finished"))
+        }
+    }
+
+    struct LargeTool;
+
+    #[async_trait]
+    impl Tool for LargeTool {
+        fn name(&self) -> &'static str {
+            "Large"
+        }
+
+        fn description(&self) -> &'static str {
+            "returns a large string"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn access(&self) -> ToolAccess {
+            ToolAccess::ReadOnly
+        }
+
+        async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
+            Ok(Text::from("0123456789abcdefghijklmn"))
+        }
+    }
 
     #[async_trait]
     impl Tool for ContextTool {
@@ -2534,6 +2874,162 @@ mod tests {
                     .iter()
                     .all(|trace| trace.as_deref() == Some("trace-1"))
         );
+    }
+
+    #[tokio::test]
+    async fn deadline_aborts_and_rolls_back() {
+        let provider = SilentProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("say something").unwrap();
+        let context =
+            RequestContext::new().with_deadline(Instant::now() + Duration::from_millis(20));
+
+        let error = engine(4)
+            .run(&provider, &tools, &mut session, &context, None, &prompt)
+            .await
+            .expect_err("the deadline aborts the turn");
+
+        assert!(matches!(error, TurnError::DeadlineExceeded { .. }));
+        assert!(session.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_and_rolls_back() {
+        let cancellation = Cancellation::new();
+        let signal = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            signal.cancel();
+        });
+        let provider = SilentProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("say something").unwrap();
+        let context = RequestContext::new().with_cancellation(cancellation);
+
+        let error = engine(4)
+            .run(&provider, &tools, &mut session, &context, None, &prompt)
+            .await
+            .expect_err("cancellation aborts the turn");
+
+        assert!(matches!(error, TurnError::Cancelled { .. }));
+        assert!(session.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_timeout_becomes_a_tool_result_and_the_turn_continues() {
+        let provider = MockProvider::with_responses([
+            tool_use_response("call_1", "Slow", json!({})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([SlowTool]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("run the slow tool").unwrap();
+
+        let result = engine(4)
+            .with_tool_timeout(Duration::from_millis(10))
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .await
+            .expect("the turn continues after a tool timeout");
+
+        assert_eq!(result.final_text.as_str(), "done");
+        assert!(result.tool_calls[0].is_error);
+        assert!(result.tool_calls[0].output.as_str().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn oversized_tool_output_is_truncated_before_logging() {
+        let provider = MockProvider::with_responses([
+            tool_use_response("call_1", "Large", json!({})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([LargeTool]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("run the large tool").unwrap();
+
+        let result = engine(4)
+            .with_max_tool_result_bytes(8)
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .await
+            .unwrap();
+
+        assert!(result.tool_calls[0].truncated);
+        assert!(
+            result.tool_calls[0]
+                .output
+                .as_str()
+                .contains("[tool output truncated:")
+        );
+        assert!(session.history().messages().iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. }
+                    if content.as_str().contains("[tool output truncated:"))
+            })
+        }));
+    }
+
+    #[tokio::test]
+    async fn token_budget_fails_the_turn() {
+        let provider = MockProvider::with_responses([CompletionResponse {
+            content: vec![ContentBlock::Text {
+                text: Text::from("done"),
+            }],
+            stop_reason: StopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 0,
+            },
+        }]);
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("spend tokens").unwrap();
+
+        let error = engine(4)
+            .with_turn_budget(TurnBudget {
+                max_total_tokens: Some(5),
+                max_tool_calls: None,
+            })
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .await
+            .expect_err("the token budget is exhausted");
+
+        assert!(matches!(
+            error,
+            TurnError::BudgetExceeded {
+                limit: BudgetLimit::Tokens,
+                ..
+            }
+        ));
+        assert!(session.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_call_budget_is_checked_after_each_call() {
+        let provider = MockProvider::with_responses([
+            tool_use_response("call_1", "Echo", json!({"value": "a"})),
+            tool_use_response("call_2", "Echo", json!({"value": "b"})),
+        ]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("keep calling tools").unwrap();
+
+        let error = engine(4)
+            .with_turn_budget(TurnBudget {
+                max_total_tokens: None,
+                max_tool_calls: Some(1),
+            })
+            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .await
+            .expect_err("the tool-call budget is exhausted");
+
+        assert!(matches!(
+            error,
+            TurnError::BudgetExceeded {
+                limit: BudgetLimit::ToolCalls,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
