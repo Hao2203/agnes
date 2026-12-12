@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agnes_agent::{AgentSpec, Text, Tool, ToolError, ToolPreview};
+use agnes_agent::{AgentSpec, RequestContext, Text, Tool, ToolError, ToolPreview};
 use agnes_provider::Provider;
 use agnes_workflow::{
     RunLog, RunMetadata, RunStats, RunStatus, WorkflowContext, WorkflowError, WorkflowLimits,
@@ -226,7 +226,7 @@ impl Tool for WorkflowTool {
         })
     }
 
-    async fn preview(&self, input: &Value) -> Option<ToolPreview> {
+    async fn preview(&self, _context: &RequestContext, input: &Value) -> Option<ToolPreview> {
         let name = input
             .get("name")
             .and_then(Value::as_str)
@@ -238,7 +238,7 @@ impl Tool for WorkflowTool {
         )))
     }
 
-    async fn call(&self, input: Value) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let Input { name, args } =
             serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
                 message: Text::from(error.to_string()),
@@ -330,7 +330,10 @@ mod tests {
     async fn runs_a_workflow_and_reports_the_log() {
         let root = temp_root();
         let output = tool(root.clone())
-            .call(json!({"name": "review-files", "args": {"files": ["src/lib.rs"]}}))
+            .call(
+                &RequestContext::new(),
+                json!({"name": "review-files", "args": {"files": ["src/lib.rs"]}}),
+            )
             .await
             .expect("the mock provider answers");
         let decoded: Value = serde_json::from_str(output.as_str()).unwrap();
@@ -346,7 +349,7 @@ mod tests {
     async fn unknown_workflows_are_invalid_input() {
         let root = temp_root();
         let error = tool(root.clone())
-            .call(json!({"name": "missing"}))
+            .call(&RequestContext::new(), json!({"name": "missing"}))
             .await
             .expect_err("no workflow has that name");
         assert!(matches!(error, ToolError::InvalidInput { .. }));
@@ -357,7 +360,10 @@ mod tests {
     async fn arguments_that_do_not_match_the_workflow_are_invalid_input() {
         let root = temp_root();
         let error = tool(root.clone())
-            .call(json!({"name": "review-files", "args": {}}))
+            .call(
+                &RequestContext::new(),
+                json!({"name": "review-files", "args": {}}),
+            )
             .await
             .expect_err("`files` is required");
         assert!(matches!(error, ToolError::InvalidInput { .. }));

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use agnes_agent::{AgentEvent, TurnObserver};
+use agnes_agent::{AgentEvent, RequestContext, TurnObserver};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -23,7 +23,7 @@ enum SinkItem {
 pub(crate) struct SilentObserver;
 
 impl TurnObserver for SilentObserver {
-    fn on_event(&self, _event: &AgentEvent) {}
+    fn on_event(&self, _context: &RequestContext, _event: &AgentEvent) {}
 }
 
 /// Receives turn events and forwards them to a rendering task.
@@ -76,7 +76,7 @@ impl CliObserver {
 }
 
 impl TurnObserver for CliObserver {
-    fn on_event(&self, event: &AgentEvent) {
+    fn on_event(&self, _context: &RequestContext, event: &AgentEvent) {
         match event {
             AgentEvent::AssistantDelta { .. } => {
                 self.saw_delta.store(true, Ordering::Relaxed);
@@ -178,7 +178,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use agnes_agent::{AgentEvent, Text, TurnObserver, Usage};
+    use agnes_agent::{AgentEvent, RequestContext, Text, TurnObserver, Usage};
     use agnes_provider::StopReason;
 
     use crate::config::OutputFormat;
@@ -189,23 +189,32 @@ mod tests {
     async fn tracks_streamed_text_and_usage_per_turn() {
         let observer = CliObserver::spawn(OutputFormat::Json);
 
-        observer.on_event(&AgentEvent::AssistantDelta {
-            text: Text::from("hi"),
-        });
-        observer.on_event(&AgentEvent::Usage {
-            usage: Usage {
-                input_tokens: 123,
-                output_tokens: 7,
+        observer.on_event(
+            &RequestContext::new(),
+            &AgentEvent::AssistantDelta {
+                text: Text::from("hi"),
             },
-        });
+        );
+        observer.on_event(
+            &RequestContext::new(),
+            &AgentEvent::Usage {
+                usage: Usage {
+                    input_tokens: 123,
+                    output_tokens: 7,
+                },
+            },
+        );
         observer.flush().await;
 
         assert_eq!(observer.input_tokens(), 123);
 
         observer.begin_turn();
-        observer.on_event(&AgentEvent::TurnFinished {
-            stop_reason: StopReason::EndTurn,
-        });
+        observer.on_event(
+            &RequestContext::new(),
+            &AgentEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+            },
+        );
         observer.flush().await;
     }
 }

@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Mutex;
 
-use agnes_agent::{Approval, ApprovalRequest, Approver, Text, ToolPreview};
+use agnes_agent::{
+    Approval, ApprovalPolicy, ApprovalRequest, RequestContext, Text, ToolAccess, ToolPreview,
+};
 use async_trait::async_trait;
 
 use crate::config::PermissionMode;
@@ -20,14 +22,17 @@ pub(crate) enum Prompting {
 }
 
 /// Applies the CLI permission mode, prompting when the mode requires it.
+///
+/// The policy decides by the tool's declared [`ToolAccess`], so a mutating
+/// tool is covered even when its name is not one of the built-ins.
 #[derive(Debug)]
-pub(crate) struct CliApprover {
+pub(crate) struct CliApprovalPolicy {
     mode: PermissionMode,
     prompting: Prompting,
     allowed: Mutex<HashSet<String>>,
 }
 
-impl CliApprover {
+impl CliApprovalPolicy {
     pub(crate) fn new(
         mode: PermissionMode,
         prompting: Prompting,
@@ -56,21 +61,27 @@ impl CliApprover {
 }
 
 #[async_trait]
-impl Approver for CliApprover {
-    async fn approve(&self, request: ApprovalRequest<'_>) -> Approval {
+impl ApprovalPolicy for CliApprovalPolicy {
+    async fn decide(&self, _context: &RequestContext, request: ApprovalRequest<'_>) -> Approval {
         let tool = request.tool;
         match self.mode {
             PermissionMode::Danger => return Approval::Allow,
             PermissionMode::Plan | PermissionMode::ReadOnly => {
-                return Approval::Deny(Text::from(format!(
-                    "`{tool}` is disabled in {} mode",
-                    self.mode.label()
-                )));
+                return match request.access {
+                    ToolAccess::ReadOnly => Approval::Allow,
+                    _ => Approval::Deny(Text::from(format!(
+                        "`{tool}` is disabled in {} mode",
+                        self.mode.label()
+                    ))),
+                };
             }
             PermissionMode::WorkspaceWrite => {}
         }
-        // The path jail confines these tools; the mode trusts it.
-        if matches!(tool, "Write" | "Edit") || self.is_allowed(tool) {
+        // The path jail confines the file tools; the mode trusts it.
+        if request.access == ToolAccess::ReadOnly
+            || matches!(tool, "Write" | "Edit")
+            || self.is_allowed(tool)
+        {
             return Approval::Allow;
         }
         if self.prompting == Prompting::Headless {
@@ -121,7 +132,14 @@ fn prompt_user(prompt: &str) -> Decision {
 }
 
 fn render_request(request: &ApprovalRequest<'_>) -> String {
-    let mut output = format!("tool: {}\n", request.tool);
+    let access = match request.access {
+        ToolAccess::ReadOnly => "read-only",
+        _ => "mutating",
+    };
+    let mut output = format!(
+        "tool: {} ({access})\ndescription: {}\n",
+        request.tool, request.description
+    );
     match request.preview {
         Some(ToolPreview::Text { text }) => {
             output.push_str(text.as_str());
@@ -153,67 +171,117 @@ fn render_request(request: &ApprovalRequest<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use agnes_agent::{Approval, ApprovalRequest, Approver, ToolPreview};
+    use agnes_agent::{
+        Approval, ApprovalPolicy, ApprovalRequest, RequestContext, ToolAccess, ToolPreview,
+    };
     use serde_json::json;
 
     use crate::config::PermissionMode;
 
-    use super::{CliApprover, Prompting, render_request};
+    use super::{CliApprovalPolicy, Prompting, render_request};
 
-    fn request<'a>(tool: &'a str, input: &'a serde_json::Value) -> ApprovalRequest<'a> {
-        ApprovalRequest::new(tool, input, None)
+    fn request<'a>(
+        tool: &'a str,
+        description: &'a str,
+        access: ToolAccess,
+        input: &'a serde_json::Value,
+    ) -> ApprovalRequest<'a> {
+        ApprovalRequest::new(tool, description, access, input, None)
     }
 
     #[tokio::test]
-    async fn danger_allows_everything() {
-        let approver = CliApprover::new(PermissionMode::Danger, Prompting::Headless, []);
-        let input = json!({"command": "rm -rf target"});
+    async fn plan_mode_allows_read_only_tools() {
+        let policy = CliApprovalPolicy::new(PermissionMode::Plan, Prompting::Interactive, []);
+        let input = json!({"path": "src/lib.rs"});
+        let request = request("Read", "read a file", ToolAccess::ReadOnly, &input);
         assert_eq!(
-            approver.approve(request("Bash", &input)).await,
+            policy.decide(&RequestContext::new(), request).await,
             Approval::Allow
         );
     }
 
     #[tokio::test]
-    async fn plan_denies_mutations() {
-        let approver = CliApprover::new(PermissionMode::Plan, Prompting::Interactive, []);
-        let input = json!({"command": "touch x"});
+    async fn plan_mode_denies_mutations() {
+        let policy = CliApprovalPolicy::new(PermissionMode::Plan, Prompting::Interactive, []);
+        let input = json!({"command": "rm -rf target"});
+        let request = request("Bash", "run a command", ToolAccess::Mutating, &input);
         assert!(matches!(
-            approver.approve(request("Bash", &input)).await,
+            policy.decide(&RequestContext::new(), request).await,
             Approval::Deny(_)
         ));
     }
 
+    #[test]
+    fn rendering_includes_the_description_and_access() {
+        let input = json!({});
+        let request = request("Edit", "edit a file", ToolAccess::Mutating, &input);
+        let rendered = render_request(&request);
+        assert!(rendered.contains("tool: Edit (mutating)"));
+        assert!(rendered.contains("description: edit a file"));
+    }
+
+    #[tokio::test]
+    async fn danger_allows_everything() {
+        let policy = CliApprovalPolicy::new(PermissionMode::Danger, Prompting::Headless, []);
+        let input = json!({"command": "rm -rf target"});
+        assert_eq!(
+            policy
+                .decide(
+                    &RequestContext::new(),
+                    request("Bash", "run a command", ToolAccess::Mutating, &input),
+                )
+                .await,
+            Approval::Allow
+        );
+    }
+
     #[tokio::test]
     async fn workspace_write_trusts_file_tools() {
-        let approver = CliApprover::new(PermissionMode::WorkspaceWrite, Prompting::Headless, []);
+        let policy =
+            CliApprovalPolicy::new(PermissionMode::WorkspaceWrite, Prompting::Headless, []);
         let input = json!({"path": "src/lib.rs", "content": "x"});
         assert_eq!(
-            approver.approve(request("Write", &input)).await,
+            policy
+                .decide(
+                    &RequestContext::new(),
+                    request("Write", "write a file", ToolAccess::Mutating, &input),
+                )
+                .await,
             Approval::Allow
         );
     }
 
     #[tokio::test]
     async fn workspace_write_denies_bash_without_a_prompt() {
-        let approver = CliApprover::new(PermissionMode::WorkspaceWrite, Prompting::Headless, []);
+        let policy =
+            CliApprovalPolicy::new(PermissionMode::WorkspaceWrite, Prompting::Headless, []);
         let input = json!({"command": "cargo test"});
         assert!(matches!(
-            approver.approve(request("Bash", &input)).await,
+            policy
+                .decide(
+                    &RequestContext::new(),
+                    request("Bash", "run a command", ToolAccess::Mutating, &input),
+                )
+                .await,
             Approval::Deny(_)
         ));
     }
 
     #[tokio::test]
     async fn preapproved_tools_skip_the_prompt() {
-        let approver = CliApprover::new(
+        let policy = CliApprovalPolicy::new(
             PermissionMode::WorkspaceWrite,
             Prompting::Headless,
             ["Bash".to_owned()],
         );
         let input = json!({"command": "cargo test"});
         assert_eq!(
-            approver.approve(request("Bash", &input)).await,
+            policy
+                .decide(
+                    &RequestContext::new(),
+                    request("Bash", "run a command", ToolAccess::Mutating, &input),
+                )
+                .await,
             Approval::Allow
         );
     }
@@ -222,9 +290,15 @@ mod tests {
     fn request_rendering_shows_the_diff() {
         let input = json!({});
         let preview = ToolPreview::diff("src/lib.rs", "old", "new");
-        let request = ApprovalRequest::new("Edit", &input, Some(&preview));
+        let request = ApprovalRequest::new(
+            "Edit",
+            "edit a file",
+            ToolAccess::Mutating,
+            &input,
+            Some(&preview),
+        );
         let rendered = render_request(&request);
-        assert!(rendered.contains("tool: Edit"));
+        assert!(rendered.contains("tool: Edit (mutating)"));
         assert!(rendered.contains("--- before ---\nold"));
         assert!(rendered.contains("--- after ---\nnew"));
     }
