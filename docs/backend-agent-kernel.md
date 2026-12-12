@@ -31,7 +31,7 @@
 
 1. **事实层可持久化**：`EventWriter` 一次写一条、`flush` 作为持久化边界；`EventReader` 提供增量流。默认 `InMemoryEventLog` 同时实现两者，宿主可分别实现 SQL/Redis/file。服务端每请求用 `TurnSession::resume` 从日志恢复（§10.1）。
 2. **上下文可派生、可裁剪**：`History` 只是物化读模型；`HistoryPolicy` 决定保留、摘要、替代哪些事件，压缩状态以 `Downstream` 事件写回日志。恢复以日志为准，尾追加不得跨过缺口（§4.3）。
-3. **运行时受控**：`RequestContext`（trace/deadline/cancellation/extensions）贯穿 Tool、Approver、Observer；turn 超时/取消、工具超时、工具结果上限、token 预算、错误分类与共享 HTTP 客户端。
+3. **运行时受控**：`RequestContext`（trace/deadline/cancellation/extensions）贯穿 Tool、ApprovalPolicy、Observer；turn 超时/取消、工具超时、工具结果上限、token 预算、错误分类与共享 HTTP 客户端。
 
 ### 不做
 
@@ -43,7 +43,7 @@ HTTP 服务框架、鉴权、限流、计费、租户模型、RAG/向量库、SQ
 | --- | --- | --- |
 | **J1a** | `EventReader`/`EventWriter` + 核心事件 + 物化 `History` + `TurnSession::resume` + 默认 raw 策略 + `TurnAborted` 回滚 + Agent/引擎集成 | 是（0.2） |
 | **J1b** | `Downstream` 事件 + 投影校验 + 预算触发 + 假压缩策略端到端 | 增量 |
-| **K1** | `RequestContext`、Tool/Approver/Observer 签名、超时/取消、结果上限、预算、错误分类、共享 client、工作流/CLI 取消 | 是（0.2） |
+| **K1** | `RequestContext`、Tool/ApprovalPolicy/Observer 签名、授权令牌、超时/取消、结果上限、预算、错误分类、共享 client、工作流/CLI 取消 | 是（0.2） |
 | **K2** | 反应式 `ContextOverflow` 压缩、`RetryingProvider`、prompt 缓存、tracing、工具筛选 | 增量 |
 | **K3** | 并行工具、动态工具、压测与基准 | 增量 |
 
@@ -88,7 +88,7 @@ HTTP 请求
 | --- | --- | --- |
 | 多轮对话 | `Agent` + `TurnSession` | 已具备（J1 改造后） |
 | 知识库检索 | 自定义 `SearchKnowledge` 工具 | `Tool`；RAG 本身不在本项目 |
-| 工单/CRM 操作 | 自定义工具 + 审批策略 | `Tool` + `Approver` + 上下文 |
+| 工单/CRM 操作 | 自定义工具 + 审批策略 | `Tool` + `ApprovalPolicy` + 授权令牌 |
 | 意图/字段抽取 | 结构化输出 + 修复轮 | `run_turn_as` |
 | 会话恢复 | 持久化事件存储 + 策略物化 | 宿主实现读写端 |
 | 长会话上下文 | 压缩/摘要 | `HistoryPolicy` |
@@ -103,7 +103,7 @@ HTTP 请求
 | 物化 `History`、turn 标记回滚 | `agnes-history` + `agnes-turn`（J1a） |
 | 上下文策略缝、投影校验、默认 raw 策略 | `agnes-turn`（J1a/J1b） |
 | 请求上下文、取消、截止时间 | `agnes-runtime`（K1） |
-| 把上下文传给工具、审批器、观察者 | `agnes-tool` / `agnes-turn`（K1） |
+| 把上下文传给工具、授权策略、观察者 | `agnes-tool` / `agnes-turn`（K1） |
 | turn/工具超时、结果上限、token 预算 | `agnes-turn`（K1） |
 | 错误分类（可重试/不可重试） | `agnes-provider`（K1） |
 | 共享 HTTP 客户端 | `agnes-provider`（K1） |
@@ -754,16 +754,22 @@ impl Cancellation {
 - 默认 `RequestContext` 无 deadline、未取消、无扩展。
 - `Extensions` 不序列化、不写日志，避免把凭据/句柄泄漏到审计。
 
-### 8.2 Tool / Approver / Observer
+### 8.2 Tool / 授权 / Observer
 
 ```rust
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolAccess {
+    ReadOnly,
+    Mutating,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;              // 原为 &'static str
     fn description(&self) -> &str;       // 原为 &'static str
     fn input_schema(&self) -> Value;
-    fn is_read_only(&self) -> bool { false }
-    fn requires_approval(&self) -> bool { !self.is_read_only() }
+    fn access(&self) -> ToolAccess { ToolAccess::Mutating }
 
     async fn preview(
         &self,
@@ -778,13 +784,60 @@ pub trait Tool: Send + Sync {
     ) -> Result<Text, ToolError>;
 }
 
+pub struct ApprovalRequest<'a> {
+    pub tool: &'a str,
+    pub access: ToolAccess,
+    pub input: &'a Value,
+    pub preview: Option<&'a ToolPreview>,
+}
+
 #[async_trait]
-pub trait Approver: Send + Sync {
-    async fn approve(
+pub trait ApprovalPolicy: Send + Sync {
+    async fn decide(
         &self,
         context: &RequestContext,
         request: ApprovalRequest<'_>,
     ) -> Approval;
+}
+
+// 默认策略：只读放行、变更拒绝；AllowAll / DenyAll 由宿主显式选择。
+pub struct DenyWrites;
+pub struct AllowAll;
+pub struct DenyAll;
+
+/// 审批通过的凭证；只能由 ToolRegistry::authorize 构造，不实现 Clone。
+#[must_use = "an authorized call that is dropped never runs"]
+pub struct AuthorizedCall { /* private: Arc<dyn Tool> + Value */ }
+
+impl AuthorizedCall {
+    pub async fn call(self, context: &RequestContext) -> Result<Text, ToolError>;
+}
+
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum AuthorizeError {
+    #[error("unknown tool `{name}`")]
+    UnknownTool { name: ToolName },
+    #[error("permission denied: {reason}")]
+    Denied { reason: Text },
+}
+
+impl ToolRegistry {
+    pub fn new<T>(tools: impl IntoIterator<Item = T>) -> Result<Self, RegistryError>
+        where T: Tool + 'static; // 使用 DenyWrites
+    pub fn with_policy<T>(tools, policy: Arc<dyn ApprovalPolicy>) -> Result<Self, RegistryError>
+        where T: Tool + 'static;
+
+    pub async fn authorize(
+        &self,
+        name: &ToolName,
+        input: &Value,
+        context: &RequestContext,
+    ) -> Result<AuthorizedCall, AuthorizeError>;
+
+    pub fn access(&self, name: &ToolName) -> Option<ToolAccess>;
+    pub fn contains(&self, name: &ToolName) -> bool;
+    pub fn specs(&self) -> &[ToolSpec];
 }
 
 pub trait TurnObserver: Send + Sync {
@@ -792,9 +845,17 @@ pub trait TurnObserver: Send + Sync {
 }
 ```
 
+- `Tool::access` 取代 `is_read_only` / `requires_approval`：工具只声明副作用级别，是否需要审批完全由宿主策略决定。`ToolAccess` 标记 `#[non_exhaustive]`，为后续更细的级别留位。
+- `ToolRegistry` 持有 `Arc<dyn ApprovalPolicy>`；`authorize` 是获得可执行工具的唯一入口。它先调用 `tool.preview`，构造带 `access` 的 `ApprovalRequest`，再调用 `policy.decide`。`Allow` / `AllowForSession` 返回 `AuthorizedCall`；`Deny` 返回 `AuthorizeError::Denied`。
+- `new` / `from_shared` 默认装配 `DenyWrites`；`with_policy` / `from_shared_with_policy` 接收宿主策略。四条构造入口都不允许“无策略且无默认”的注册表。
+- `AuthorizedCall` 拥有工具和本次输入，不实现 `Clone`，`call` 消费它；它证明“这个工具 + 这份输入”已被批准。`ToolRegistry::get` 被移除（读接口只剩 `access` / `contains` / `specs`），因此注册表不提供绕过授权的执行路径。
+- 默认策略是 `DenyWrites`：只读放行，变更拒绝，并在原因里点名工具。`AllowAll` / `DenyAll` 必须显式选择。`AllowForSession` 仍只是提示；会话缓存由策略自己维护，可用 `RequestContext` 的扩展字段区分租户/会话。
+- `preview` 在 `authorize` 内执行，属于授权成本；策略可以忽略它。`preview` 可以读文件，但不得产生副作用。
+- `TurnEngine` 不再持有 `Approver`，也没有 `with_approver`：先 `authorize`（受 turn 截止/取消约束），再在 `tool_timeout` 下执行 `AuthorizedCall::call`。细节见 §8.3。
 - `name()/description() -> &str`：运行时生成的工具（OpenAPI、每表一工具、MCP 适配）不必 `Box::leak`；`ToolRegistry` 在构造时已复制名字/描述。这个改动会波及所有 `Tool` impl（内置 6 个、`SkillTool`、测试），不只是把 `call/preview` 的参数改成 `_context`。
 - 所有签名一次改完，不保留“忽略 context”的兼容层；默认实现会静默丢上下文，是多租户最危险的路径。
 - 内置工具把参数改为 `_context` 即可，行为不变。
+- `Tool` / `ApprovalPolicy` 暂时仍用 `#[async_trait]`；异步形态按 `DESIGN.md` §16.1 另行迁移，本次只改授权边界。
 - `TurnObserver` 仍必须廉价：转发到 channel，不做终端/文件/网络 I/O。context 是引用，观察者需要什么就复制什么。
 - K1 的 `TurnEngine::run` / `run_with_schema` 增加 `context: &RequestContext` 参数（§10.1）；`Agent` 的 `run_turn_with_context` / `run_once_with_context` 只是薄封装。`HistoryPolicy` 不再接收 provider；`PolicyCapabilities` 只带 `SummarizerHandle`，因此 `run<P: Provider + ?Sized>` 不需要为策略做强制转换。
 
@@ -804,12 +865,15 @@ pub trait TurnObserver: Send + Sync {
 | --- | --- | --- |
 | 请求超过 `deadline` 或 `turn_timeout` | 中止 turn，回滚历史 | `TurnError::DeadlineExceeded { usage }` |
 | 取消信号触发 | 中止 turn，回滚历史 | `TurnError::Cancelled { usage }` |
-| 单个工具超过 `tool_timeout` | 丢弃工具 future，返回 tool error，turn 继续 | `ToolError::Timeout { after_ms }` |
+| 授权等待超过 turn 截止或被取消 | 中止 turn，不执行工具 | `TurnError::DeadlineExceeded` / `TurnError::Cancelled` |
+| 单个工具执行超过 `tool_timeout` | 丢弃执行 future，返回 tool error，turn 继续 | `ToolError::Timeout { after_ms }` |
 | provider 流无进展 | 中止 turn | `TurnError::Stalled`（已有） |
 
 - turn 的生效截止时间取 `RequestContext.deadline` 与 `turn_timeout` 中更早者。
 - provider 请求与 `stall_timeout` 取更早的截止。
-- `Approver::approve` 的等待与 `Summarizer::summarize` 调用（通过 `PolicyCapabilities` 注入）也受同一个 turn 截止时间/取消约束：审批超时按 `DeadlineExceeded` 处理；摘要超时/取消映射为 `ContextError::Policy`，再由引擎转成 `TurnError::Context`。
+- `ToolRegistry::authorize` 的等待（`preview` + `ApprovalPolicy::decide`）受同一个 turn 截止时间/取消约束：超时或取消中止 turn，不产生工具调用。`tool_timeout` 只包住 `AuthorizedCall::call`，因此人工审批耗时不会触发工具超时。
+- 策略自身的内部超时应返回 `Approval::Deny(reason)`，作为工具结果返回模型，而不是 turn 级错误。
+- `Summarizer::summarize` 调用（通过 `PolicyCapabilities` 注入）也受 turn 截止/取消约束；摘要超时/取消映射为 `ContextError::Policy`，再由引擎转成 `TurnError::Context`。
 - `tool_timeout` 默认不设；工具自己的上限（如 Bash 120s）与引擎上限取更早者。
 - 取消/超时会 drop 正在执行的工具 future；**工具副作用不回滚**。
 - 工具执行仍默认串行；并行在 K3。
@@ -926,12 +990,14 @@ impl AgentSpecBuilder {
     pub fn with_context_budget(self, budget: u64) -> Self;
     pub fn with_history_policy(self, policy: HistoryPolicyHandle) -> Self;
     pub fn with_summarizer(self, summarizer: SummarizerHandle) -> Self;
+    pub fn with_approval_policy(self, policy: Arc<dyn ApprovalPolicy>) -> Self;
 }
 
 impl AgentSpec {
     pub fn with_history_policy(&self, policy: HistoryPolicyHandle) -> Self;
     pub fn with_summarizer(&self, summarizer: SummarizerHandle) -> Self;
-    // 其余旋钮同样提供 copy-with 方法
+    // 其余旋钮同样提供 copy-with 方法；审批策略在注册表构造时固定，
+    // 需要换策略时重新构建 AgentSpec。
 }
 ```
 
@@ -945,7 +1011,7 @@ impl AgentSpec {
 
 | 内核保证 | 内核不保证 |
 | --- | --- |
-| `requires_approval` 的工具在执行前询问 `Approver` | `Approver` 的决策是否正确；`AllowAll` 会放行一切 |
+| 工具执行前必须经过 `ToolRegistry::authorize` 并取得 `AuthorizedCall` | `ApprovalPolicy` 的决策是否正确；`AllowAll` 会放行一切 |
 | 文件工具通过 `Workspace` 做路径包含检查 | 进程级沙箱；TOCTOU 竞态；Bash 可访问任意路径 |
 | 工具结果有引擎级字节上限 | 上限内部的 SQL 注入、PII、提示注入 |
 | turn 有截止时间与取消 | 工具内部资源一定被释放 |
@@ -1050,6 +1116,8 @@ impl<P: Provider> AgentBuilder<P> {
     pub fn with_summarizer(self, summarizer: SummarizerHandle) -> Self;
     /// 直接注入已恢复的 session（优先级最高）。
     pub fn with_session(self, session: TurnSession) -> Self;
+    /// 在 build 时把策略装进工具注册表；默认 DenyWrites。
+    pub fn with_approval_policy(self, policy: Arc<dyn ApprovalPolicy>) -> Self;
 }
 ```
 
@@ -1092,6 +1160,7 @@ impl AgentSpec {
 
 - `AgentSpec` 持有 `HistoryPolicyHandle`；一次 `run_once` 使用新的 `TurnSession::in_memory_with_policy(...)`，不跨调用泄漏状态。
 - `AgentSpecBuilder` 也提供 `with_history_policy`、`with_summarizer` 和 §8.9 的 K1 旋钮；`AgentSpec` 的 copy-with 方法只用于已构建的 spec。
+- `AgentSpecBuilder::with_approval_policy` 在 build 时把策略装进 `ToolRegistry`；`AgentSpec` / `AgentBuilder` 不再有 `with_approver`。策略随注册表固定，改变策略要重新构建注册表/spec；子代理复用已授权的注册表。
 - `run_once_with_session` 使用 session 自带的策略；`AgentSpec` 的 policy 只用于 `run_once` 新建的 session。两者不一致时以 session 为准。
 - `AgentBuilder::with_history` 被移除：新模型下 History 必须由日志派生。已有消息要么在构造时写成 `UserMessage`/`AssistantMessage` 事件，要么继续留在旧 API（0.2 不支持两者混用）。
 - 工作流 subagent 每次独立 session（独立日志），满足隔离。
@@ -1101,7 +1170,7 @@ impl AgentSpec {
 
 - `AgentEvent` 仍是观察者契约与 `stream-json` 载荷，**不**把事件存储的核心事件直接暴露给终端消费者。事实事件与观察者事件是两条契约：前者可持久化、可重放；后者是运行时通知，不作为恢复依据。
 - J1 不新增 `AgentEvent` 变体；K1 的 `TurnObserver::on_event` 增加 `&RequestContext` 参数。
-- 当前 `AgentEvent` 没有 `ApprovalRequested`。服务端审批按 §8.2 以 `Approver` 策略同步完成；如果以后需要人工在环的异步审批，再增加事件与挂起/恢复协议，不在 K1 范围。
+- 当前 `AgentEvent` 没有 `ApprovalRequested`。服务端审批按 §8.2 在 `ToolRegistry::authorize` 内以 `ApprovalPolicy` 同步完成；如果以后需要人工在环的异步审批，再增加事件与挂起/恢复协议，不在 K1 范围。
 - 摘要调用的 usage 也发 `AgentEvent::Usage`（§8.8），宿主计费不需要读内核内部。
 - 宿主若要做审计，读事件存储（`EventReader`）或实现一个 observer；两者职责不同：日志是事实，事件是实时流。
 
@@ -1185,20 +1254,22 @@ impl AgentSpec {
 | crate | 改动 |
 | --- | --- |
 | `agnes-runtime`（新） | `RequestContext` / `Cancellation` / `Extensions` |
-| `agnes-tool` | `Tool::call/preview`、`Approver::approve` 加 context；`ToolError::{External, Timeout, Cancelled}`；`name/description -> &str` |
+| `agnes-tool` | `Tool::call/preview`、`ApprovalPolicy::decide` 加 context；`Tool::access`；`ToolRegistry::authorize` + `AuthorizedCall` + `AuthorizeError`；移除 `ToolRegistry::get`；`ToolError::{External, Timeout, Cancelled}`；`name/description -> &str` |
 | `agnes-turn` | `TurnObserver::on_event` 加 context；`HistoryPolicy::materialize` 加 context；turn/tool timeout；取消；工具结果上限；`TurnBudget`；`TurnError::{DeadlineExceeded, Cancelled, BudgetExceeded}`；`ToolCallRecord.truncated` |
 | `agnes-provider` | `ProviderError::is_retryable`；`Status.retry_after`；`default_client()`；`with_client()` |
-| `agnes-agent` | context 透传；`run_turn_with_context` / `run_once_with_context`；re-export `RequestContext`；`AgentSpec` / `AgentSpecBuilder` 增加 §8.9 的旋钮 setter |
+| `agnes-agent` | context 透传；`run_turn_with_context` / `run_once_with_context`；re-export `RequestContext`；`AgentSpecBuilder::with_approval_policy` 取代 `with_approver`；`AgentSpec` / `AgentSpecBuilder` 增加 §8.9 的旋钮 setter |
 | `agnes-workflow` | subagent 取消传播（`SubagentRunner::run` 带 context）；重试分类去重 |
-| `agnes-cli` | 适配新签名；SIGINT → `Cancellation` |
+| `agnes-cli` | `CliApprover` → `CliApprovalPolicy`，装进 `ToolRegistry`；适配新签名；SIGINT → `Cancellation` |
 
 **测试**
 
 | 测试 | 断言 |
 | --- | --- |
-| context 透传 | Tool/Approver/Observer/Policy 拿到同一 context |
+| context 透传 | Tool/ApprovalPolicy/Observer/Policy 拿到同一 context |
 | deadline | turn 中止；History 回滚 |
-| 审批/摘要超时 | approver 等待受 deadline 约束；摘要取消 → `TurnError::Context` |
+| 授权令牌 | `authorize` 返回的 `AuthorizedCall` 不可 Clone；拒绝/未知工具不产生执行 |
+| 默认策略 | `DenyWrites` 放行只读、拒绝变更；`AllowAll` 显式放行 |
+| 审批/摘要超时 | `authorize` 等待受 deadline 约束；摘要取消 → `TurnError::Context` |
 | cancellation | provider/工具中取消；中止 |
 | 工具 timeout | 作为 tool_result 错误；turn 继续 |
 | 64 KiB cap | 截断并标注；日志存截断文本 |
@@ -1247,17 +1318,18 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 - 版本升到 0.2；不提供旧签名兼容层。
 - `TurnEngine::run` 的 `&mut History` 改为 `&mut TurnSession`；`History` 的内部形状与 `push_*`/`truncate`/`Marker` 变化。CLI、Agent、工作流同步改。
-- `Tool::name/description -> &str`、`Tool::call/preview`、`Approver::approve`、`TurnObserver::on_event` 在 K1 一次性破坏；`HistoryPolicy::{restore, materialize}`、`Trigger`、`PolicyCapabilities`、`TurnSession::resume`/`reload` 在 0.2 破坏（见下）。
+- `Tool::name/description -> &str`、`Tool::call/preview`、`TurnObserver::on_event` 在 K1 一次性破坏；`HistoryPolicy::{restore, materialize}`、`Trigger`、`PolicyCapabilities`、`TurnSession::resume`/`reload` 在 0.2 破坏（见下）。
+- 授权重设计：`Tool::is_read_only` / `requires_approval` 合并为 `Tool::access`；`Approver` 改为 `ApprovalPolicy`；`TurnEngine` 删除 `with_approver`，工具执行改为 `ToolRegistry::authorize` + `AuthorizedCall::call`；`ToolRegistry::get` 移除，新增 `authorize` / `access` / `contains`；`AgentSpec` / `AgentSpecBuilder` 的 `with_approver` 改为 `with_approval_policy`；注册表默认策略为 `DenyWrites`。
 - `AgentEvent` 的 `non_exhaustive` 契约不变；J1b 新增 `CompactionStarted` / `CompactionFinished`，旧观察者无需改动。
 - `History` 不再是持久化格式；持久化契约是 `EventReader`/`EventWriter` 与 `Event` schema。
 - 事件读写分离：不再提供合并的 `EventLog` trait；`TurnSession` 接收读/写句柄对，宿主必须保证 read-your-writes。
 - 0.2 的事件形状变化：`StoredEvent.recorded_at_millis`、`Event::Downstream(DownstreamEvent)`、`TurnAborted { category, reason }`、`Seq::get`。没有旧版本日志需要迁移（0.1 尚未实现事件日志）。
 - `Projection.appended` 从 `Vec<Event>` 改为 `Vec<DownstreamEvent>`；`Projection` 增加 `materialized_through`；`MaterializeRequest` 增加 `last_input_tokens` / `context_window`。
 - `TurnSession::resume` / `reload` 是新增入口，且不再接收 provider；`AgentBuilder` 增加 `with_event_store` / `with_history_policy` / `with_summarizer` / `with_session`，移除 `with_history`（History 必须由日志派生）。`AgentSpec` / `AgentSpecBuilder` 增加 `with_summarizer`；`HistoryPolicy` 不再接收 `&dyn Provider`，改为 `PolicyCapabilities`。
-- 公开异步接口改用 RPITIT + `Send`，`async-trait` 只允许出现在私有对象安全适配层；存量 `Provider` / `Tool` / `Approver` / `SubagentRunner` / `Workflow` 按 `DESIGN.md` §16.1 逐步迁移，不与 J1a/J1b 混做。
+- 公开异步接口改用 RPITIT + `Send`，`async-trait` 只允许出现在私有对象安全适配层；存量 `Provider` / `Tool` / `ApprovalPolicy` / `SubagentRunner` / `Workflow` 按 `DESIGN.md` §16.1 逐步迁移，不与 J1a/J1b 混做。授权令牌重设计与异步形态迁移分开提交。
 - 前置文档 v1 的 Q1–Q32 决策不变；本文只影响内核路径，CLI 接入节奏不变。
 - 前置文档 Q6（首个非只读工具后禁用整轮重试）继续有效。
-- 前置文档 §5.2/§5.3 的 `Approver`/`Tool` 签名是 v1 评审版本；本文 §8.2 是 K1 目标契约，冲突处以本文为准。
+- 前置文档 §5.2/§5.3 的 `ApprovalPolicy`/`Tool` 签名是 v1 评审版本；本文 §8.2 是 K1 目标契约，冲突处以本文为准。
 
 ---
 
@@ -1286,19 +1358,19 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 | 策略、投影、校验、引擎 | `crates/agnes-turn/src/lib.rs`（J1a/J1b） |
 | 事件观察者契约 | `crates/agnes-turn/src/observer.rs` |
 | 请求上下文（K1） | `crates/agnes-runtime/src/lib.rs` |
-| Tool / Approver | `crates/agnes-tool/src/tool.rs`、`approver.rs` |
+| Tool / 授权 | `crates/agnes-tool/src/tool.rs`、`policy.rs`、`authorized.rs` |
 | 工具注册与 spec | `crates/agnes-tool/src/registry.rs` |
 | 内置工具 | `crates/agnes-tool/src/builtin/` |
 | Agent / AgentSpec | `crates/agnes-agent/src/lib.rs`、`spec.rs` |
 | Provider 请求与错误 | `crates/agnes-provider/src/provider.rs`、`error.rs` |
 | HTTP 客户端 | `crates/agnes-provider/src/http.rs` |
 | 工作流限额与重试分类 | `crates/agnes-workflow/src/limits.rs`、`runner.rs` |
-| CLI 适配点 | `crates/agnes-cli/src/main.rs`、`provider.rs`、`approver.rs`、`observer.rs` |
+| CLI 适配点 | `crates/agnes-cli/src/main.rs`、`provider.rs`、`policy.rs`、`observer.rs` |
 
 ## 附录 B：与 v1 决策的关系
 
 - 本文不改变 `agent-cli-and-workflow-review.md` 的 v1 范围与 Q1–Q32 决策。
 - 前置文档中列为 v1.1 的 `SessionStore`、`/compact`、`tracing`、USD 预算，因后端嵌入需求提前进入内核路径；`SessionStore` 的角色由 `EventReader`/`EventWriter` 承担，CLI 仍按 v1.1 节奏接入持久化。
 - 前置文档 Q15（prompt caching 进 v1）只覆盖 system block；本文的会话前缀缓存属于 K2。
-- 前置文档 §5.2（`Approver`）与 §5.3（`Tool`）的签名草案是 v1 评审版本；本文 §8.2 是 K1 目标契约，冲突处以本文为准。
+- 前置文档 §5.2（`ApprovalPolicy`，原 `Approver`）与 §5.3（`Tool`）的签名草案是 v1 评审版本；本文 §8.2 是 K1 目标契约，冲突处以本文为准。
 - 本文此前的 Q33–Q53 讨论按主题并入各节；Q 编号不再作为稳定标识，后续以章节与小节为准。

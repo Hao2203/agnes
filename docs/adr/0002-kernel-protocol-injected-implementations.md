@@ -22,4 +22,4 @@ accepted
 - 每个可替换接口都必须有契约测试；读写配对还必须通过 read-your-writes 测试。
 - 读写端可以来自不同后端，但必须一致配对；延迟副本会让恢复看到旧前缀。
 - 自定义检查点 `kind` 放弃跨策略互操作，换策略时全量重放。
-- 存量 `Provider` / `Tool` / `Approver` / `SubagentRunner` / `Workflow` 的异步 trait 形态迁移单独安排，不与 J1a/J1b 混做。
+- 存量 `Provider` / `Tool` / `ApprovalPolicy`（原 `Approver`）/ `SubagentRunner` / `Workflow` 的异步 trait 形态迁移单独安排，不与 J1a/J1b 混做。

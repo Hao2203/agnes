@@ -405,7 +405,7 @@ impl<P: Provider> AgentBuilder<P> {
 
 - `agnes-workflow`：`AgentSpecRunner` 继续用 `AgentSpec::run_once`；如内部直接构造 `History`，改为 `TurnSession::in_memory_with_policy`。`SubagentRunner` 签名暂不加 `RequestContext`（K1）。
 - `agnes-cli`：`main.rs` 若用 `AgentBuilder::with_history` 则删除；默认 session 即可。REPL 的 `Agent` 跨 turn 保持同一 session。
-- `agnes-cli` 的 `observer.rs` 不变；`Approver` 不变。
+- `agnes-cli` 的 `observer.rs` 不变；`Approver` 在 J1a 保持不变。K1 将改为 `ApprovalPolicy` + `ToolRegistry::authorize` / `AuthorizedCall`（见内核契约 §8.2）。
 
 ### 3.8 文档与门禁
 
