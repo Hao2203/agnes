@@ -6,6 +6,7 @@ members = [
   "crates/agnes-history",
   "crates/agnes-message",
   "crates/agnes-provider",
+  "crates/agnes-runtime",
   "crates/agnes-skill",
   "crates/agnes-tool",
   "crates/agnes-turn",
