@@ -9,7 +9,7 @@ use agnes_history::{
     DownstreamEvent, EntrySource, Event, EventLogError, EventReaderHandle, History, HistoryEntry,
     Seq,
 };
-use agnes_message::{Message, Text};
+use agnes_message::{ContentBlock, Message, Text, ToolId};
 use agnes_provider::Usage;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -376,7 +376,7 @@ impl HistoryPolicy for RawHistoryPolicy {
         request: RestoreRequest<'_>,
     ) -> impl Future<Output = Result<Projection, ContextError>> + Send {
         let reader = reader.clone();
-        async move { replay(&reader, request.turn_start, Seq::ZERO).await }
+        async move { replay(&reader, request.turn_start, Seq::ZERO, request.through).await }
     }
 
     fn materialize(
@@ -387,7 +387,9 @@ impl HistoryPolicy for RawHistoryPolicy {
         _capabilities: PolicyCapabilities<'_>,
     ) -> impl Future<Output = Result<Projection, ContextError>> + Send {
         let reader = reader.clone();
-        async move { replay(&reader, request.turn_start, Seq::ZERO).await }
+        // `MaterializeRequest` has no `through`: materialization always runs
+        // to the latest event.
+        async move { replay(&reader, request.turn_start, Seq::ZERO, None).await }
     }
 }
 
@@ -395,6 +397,7 @@ async fn replay(
     reader: &EventReaderHandle,
     current_turn: Seq,
     after: Seq,
+    through: Option<Seq>,
 ) -> Result<Projection, ContextError> {
     let mut stream = reader.stream_from(after).await?;
     let mut committed = Vec::new();
@@ -403,6 +406,9 @@ async fn replay(
 
     while let Some(stored) = stream.next().await {
         let stored = stored?;
+        if through.is_some_and(|limit| stored.seq > limit) {
+            break;
+        }
         last_seq = stored.seq;
         match stored.event {
             Event::TurnStarted => {
@@ -452,63 +458,164 @@ async fn replay(
         superseded: Vec::new(),
         appended: Vec::new(),
         summarized_through: None,
-        materialized_through: last_seq,
+        materialized_through: through.map_or(last_seq, |limit| limit.min(last_seq)),
         usage: Usage::default(),
     })
 }
 
-/// Validates the J1a subset of projection rules.
+/// The current turn's in-memory events, used to check rules 4 and 5.
+pub(crate) struct CurrentTurn<'a> {
+    pub turn_start: Seq,
+    pub messages: &'a [(Seq, Message)],
+}
+
+/// Validates a projection against the kernel's rules 1–6 and 8.
 pub(crate) fn validate_projection(
     projection: &Projection,
     latest_seq: Seq,
+    current: Option<&CurrentTurn<'_>>,
 ) -> Result<(), ContextError> {
+    let invalid = |message: &'static str| ContextError::InvalidProjection {
+        message: Text::from(message),
+    };
+
+    // Rule 8: restore must not write, and J1a policies cannot append.
     if !projection.appended.is_empty() {
-        return Err(ContextError::InvalidProjection {
-            message: Text::from("J1a policies may not append downstream events"),
-        });
+        return Err(invalid("J1a policies may not append downstream events"));
     }
     if projection.usage != Usage::default() {
-        return Err(ContextError::InvalidProjection {
-            message: Text::from("J1a projections must not report usage"),
-        });
+        return Err(invalid("J1a projections must not report usage"));
     }
     if projection.materialized_through > latest_seq {
-        return Err(ContextError::InvalidProjection {
-            message: Text::from("projection is ahead of the event log"),
-        });
+        return Err(invalid("projection is ahead of the event log"));
+    }
+    if latest_seq == Seq::ZERO && projection.materialized_through != Seq::ZERO {
+        return Err(invalid("an empty log materializes through ZERO"));
     }
 
-    let mut sources = HashSet::new();
+    // Rule 3: the supersession ledger is ordered, disjoint, and within bounds.
+    let mut previous_end: Option<Seq> = None;
+    for range in &projection.superseded {
+        if range.start > range.end {
+            return Err(invalid("superseded range starts after it ends"));
+        }
+        if range.end > latest_seq {
+            return Err(invalid("superseded range is beyond the event log"));
+        }
+        if previous_end.is_some_and(|end| range.start <= end) {
+            return Err(invalid("superseded ranges overlap or are unordered"));
+        }
+        previous_end = Some(range.end);
+    }
+    let is_superseded = |seq: Seq| {
+        projection
+            .superseded
+            .iter()
+            .any(|range| range.start <= seq && seq <= range.end)
+    };
+
+    // Rules 1–3: unique sources, ordered event entries, no superseded survivors.
+    let mut seen = HashSet::new();
     let mut last_event = Seq::ZERO;
     for entry in &projection.entries {
         let seq = match entry.source {
             ProjectedSource::Event(seq) | ProjectedSource::Downstream(seq) => seq,
             ProjectedSource::Appended(_) => {
-                return Err(ContextError::InvalidProjection {
-                    message: Text::from("J1a projections may not reference appended events"),
-                });
+                return Err(invalid("J1a projections may not reference appended events"));
             }
         };
         if seq > projection.materialized_through {
-            return Err(ContextError::InvalidProjection {
-                message: Text::from("entry is beyond the materialized watermark"),
-            });
+            return Err(invalid("entry is beyond the materialized watermark"));
         }
-        if !sources.insert(entry.source) {
-            return Err(ContextError::InvalidProjection {
-                message: Text::from("duplicate projection source"),
-            });
+        if !seen.insert(seq) {
+            return Err(invalid("duplicate projection source"));
         }
         if let ProjectedSource::Event(seq) = entry.source {
             if seq <= last_event {
-                return Err(ContextError::InvalidProjection {
-                    message: Text::from("event entries are not in sequence order"),
-                });
+                return Err(invalid("event entries are not in sequence order"));
             }
             last_event = seq;
+            if is_superseded(seq) {
+                return Err(invalid("retained entry falls in a superseded range"));
+            }
         }
     }
+
+    // Rules 4–5: the current prompt and current-turn entries are verbatim.
+    if let Some(current) = current {
+        if let Some((prompt_seq, prompt)) = current.messages.first() {
+            let retained = projection
+                .entries
+                .iter()
+                .find(|entry| entry.source == ProjectedSource::Event(*prompt_seq));
+            match retained {
+                Some(entry) if entry.message == *prompt => {}
+                _ => return Err(invalid("the current prompt was dropped or rewritten")),
+            }
+        }
+        for entry in &projection.entries {
+            if let ProjectedSource::Event(seq) = entry.source {
+                if seq > current.turn_start
+                    && !current
+                        .messages
+                        .iter()
+                        .any(|(known, message)| *known == seq && *message == entry.message)
+                {
+                    return Err(invalid("a current-turn entry does not match the log"));
+                }
+            }
+        }
+    }
+
+    validate_tool_pairing(&projection.entries)
+}
+
+fn validate_tool_pairing(entries: &[ProjectedEntry]) -> Result<(), ContextError> {
+    let invalid = |message: &'static str| ContextError::InvalidProjection {
+        message: Text::from(message),
+    };
+    let mut index = 0;
+    while index < entries.len() {
+        let message = &entries[index].message;
+        let uses = tool_uses(message);
+        if !tool_results(message).is_empty() && uses.is_empty() {
+            return Err(invalid("orphan tool result in the projection"));
+        }
+        if uses.is_empty() {
+            index += 1;
+            continue;
+        }
+        let Some(next) = entries.get(index + 1) else {
+            return Err(invalid("a tool use has no matching result"));
+        };
+        if !tool_uses(&next.message).is_empty() || tool_results(&next.message) != uses {
+            return Err(invalid("tool use and result ids do not match"));
+        }
+        index += 2;
+    }
     Ok(())
+}
+
+fn tool_uses(message: &Message) -> HashSet<ToolId> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_results(message: &Message) -> HashSet<ToolId> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(crate) fn history_from_projection(projection: Projection) -> History {
@@ -720,6 +827,152 @@ mod tests {
         assert_eq!(projection.materialized_through, seqs[1]);
     }
 
+    #[tokio::test]
+    async fn restore_stops_at_the_requested_through() {
+        let (reader, seqs) = log_with(vec![
+            Event::TurnStarted,
+            Event::UserMessage(message(Role::User, "one")),
+            Event::AssistantMessage(message(Role::Assistant, "two")),
+            Event::TurnFinished {
+                turn_start: Seq::START,
+            },
+            Event::TurnStarted,
+            Event::UserMessage(message(Role::User, "after")),
+        ])
+        .await;
+
+        let projection = RawHistoryPolicy
+            .restore(
+                &reader,
+                RestoreRequest {
+                    turn_start: Seq::from(7),
+                    through: Some(seqs[3]),
+                    trace_id: "",
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(projection.entries.len(), 2);
+        assert_eq!(
+            projection.entries[1].source,
+            ProjectedSource::Event(seqs[2])
+        );
+        assert_eq!(projection.materialized_through, seqs[3]);
+    }
+
+    #[test]
+    fn validate_projection_rejects_overlapping_superseded_ranges() {
+        let projection = super::Projection {
+            entries: Vec::new(),
+            superseded: vec![
+                super::SeqRange {
+                    start: Seq::START,
+                    end: Seq::from(3),
+                },
+                super::SeqRange {
+                    start: Seq::from(3),
+                    end: Seq::from(4),
+                },
+            ],
+            appended: Vec::new(),
+            summarized_through: None,
+            materialized_through: Seq::from(4),
+            usage: agnes_provider::Usage::default(),
+        };
+
+        assert!(validate_projection(&projection, Seq::from(4), None).is_err());
+    }
+
+    #[test]
+    fn validate_projection_rejects_a_retained_superseded_entry() {
+        let projection = super::Projection {
+            entries: vec![super::ProjectedEntry {
+                source: ProjectedSource::Event(Seq::START),
+                message: message(Role::User, "one"),
+            }],
+            superseded: vec![super::SeqRange {
+                start: Seq::START,
+                end: Seq::START,
+            }],
+            appended: Vec::new(),
+            summarized_through: None,
+            materialized_through: Seq::START,
+            usage: agnes_provider::Usage::default(),
+        };
+
+        assert!(validate_projection(&projection, Seq::START, None).is_err());
+    }
+
+    #[test]
+    fn validate_projection_rejects_a_duplicate_sequence_across_kinds() {
+        let projection = super::Projection {
+            entries: vec![
+                super::ProjectedEntry {
+                    source: ProjectedSource::Event(Seq::START),
+                    message: message(Role::User, "one"),
+                },
+                super::ProjectedEntry {
+                    source: ProjectedSource::Downstream(Seq::START),
+                    message: message(Role::User, "two"),
+                },
+            ],
+            superseded: Vec::new(),
+            appended: Vec::new(),
+            summarized_through: None,
+            materialized_through: Seq::START,
+            usage: agnes_provider::Usage::default(),
+        };
+
+        assert!(validate_projection(&projection, Seq::START, None).is_err());
+    }
+
+    #[test]
+    fn validate_projection_rejects_a_rewritten_current_prompt() {
+        let projection = super::Projection {
+            entries: vec![super::ProjectedEntry {
+                source: ProjectedSource::Event(Seq::from(2)),
+                message: message(Role::User, "rewritten"),
+            }],
+            superseded: Vec::new(),
+            appended: Vec::new(),
+            summarized_through: None,
+            materialized_through: Seq::from(2),
+            usage: agnes_provider::Usage::default(),
+        };
+        let known = [(Seq::from(2), message(Role::User, "original"))];
+        let current = super::CurrentTurn {
+            turn_start: Seq::START,
+            messages: &known,
+        };
+
+        assert!(validate_projection(&projection, Seq::from(2), Some(&current)).is_err());
+    }
+
+    #[test]
+    fn validate_projection_rejects_an_orphan_tool_result() {
+        let projection = super::Projection {
+            entries: vec![super::ProjectedEntry {
+                source: ProjectedSource::Event(Seq::START),
+                message: Message {
+                    role: Role::User,
+                    content: vec![agnes_message::ContentBlock::ToolResult {
+                        tool_use_id: agnes_message::ToolId::try_from("call_1").unwrap(),
+                        content: Text::from("orphan"),
+                        is_error: false,
+                    }],
+                },
+            }],
+            superseded: Vec::new(),
+            appended: Vec::new(),
+            summarized_through: None,
+            materialized_through: Seq::START,
+            usage: agnes_provider::Usage::default(),
+        };
+
+        assert!(validate_projection(&projection, Seq::START, None).is_err());
+    }
+
     #[test]
     fn validate_projection_rejects_out_of_order_entries() {
         let projection = super::Projection {
@@ -740,6 +993,6 @@ mod tests {
             usage: agnes_provider::Usage::default(),
         };
 
-        assert!(validate_projection(&projection, Seq::from(2)).is_err());
+        assert!(validate_projection(&projection, Seq::from(2), None).is_err());
     }
 }

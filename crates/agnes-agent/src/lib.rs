@@ -1,4 +1,4 @@
-//! High-level agent assembly: a builder collects a provider, tools, history,
+//! High-level agent assembly: a builder collects a provider, tools, a session,
 //! and prompt settings, then [`Agent::run_turn`] drives the tool-use loop.
 //!
 //! [`Agent::run_turn_as`] drives the same loop while constraining the final
@@ -23,8 +23,8 @@ pub const DEFAULT_MAX_OUTPUT: u32 = 1_024;
 /// Configures and builds an [`Agent`].
 ///
 /// A provider is required; there is no default backend. The remaining
-/// defaults: no tools, empty history, a 1024-token output budget, and no
-/// system prompt.
+/// defaults: no tools, a fresh in-memory session, a 1024-token output budget,
+/// and no system prompt.
 pub struct AgentBuilder<P> {
     provider: P,
     spec: AgentSpecBuilder,
@@ -190,13 +190,16 @@ impl<P: Provider> AgentBuilder<P> {
     /// Returns [`BuildError`] when the output budget is zero, a tool name is
     /// invalid or duplicated, or the composed system prompt is too long.
     pub fn build(self) -> Result<Agent<P>, BuildError> {
-        let spec = match self.override_spec {
+        let mut spec = match self.override_spec {
             Some(spec) => spec,
             None => self.spec.build()?,
         };
         let policy = self
             .history_policy
             .unwrap_or_else(|| spec.history_policy().clone());
+        // Keep the spec and the session on the same policy, including when a
+        // prebuilt spec is supplied through `with_spec`.
+        spec = spec.with_history_policy(policy.clone());
         let session = match self.session {
             Some(session) => session,
             None => match self.event_store {
@@ -416,6 +419,7 @@ pub use spec::{AgentRun, AgentSpec, AgentSpecBuilder, StructuredAgentRun};
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use agnes_history::{
@@ -435,6 +439,10 @@ mod tests {
         AgentBuilder, AgentError, AgentEvent, AgentSpec, BuildError, HistoryPolicyHandle,
         MockProvider, RawHistoryPolicy, StructuredAgentRun, StructuredOutputError, StructuredTurn,
         TurnObserver, TurnSession,
+    };
+    use agnes_turn::{
+        ContextError, HistoryPolicy, MaterializeRequest, PolicyCapabilities, Projection,
+        RestoreRequest,
     };
 
     #[derive(Clone, Default)]
@@ -696,6 +704,59 @@ mod tests {
         );
     }
 
+    struct FailingPolicy;
+
+    impl HistoryPolicy for FailingPolicy {
+        fn restore(
+            &self,
+            _reader: &EventReaderHandle,
+            _request: RestoreRequest<'_>,
+        ) -> impl std::future::Future<Output = Result<Projection, ContextError>> + Send {
+            std::future::ready(Err(ContextError::Policy {
+                message: Text::from("no context"),
+            }))
+        }
+
+        fn materialize(
+            &self,
+            _history: &super::History,
+            _reader: &EventReaderHandle,
+            _request: MaterializeRequest<'_>,
+            _capabilities: PolicyCapabilities<'_>,
+        ) -> impl std::future::Future<Output = Result<Projection, ContextError>> + Send {
+            std::future::ready(Err(ContextError::Policy {
+                message: Text::from("no context"),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_policy_applies_to_a_prebuilt_spec() {
+        let provider = MockProvider::new();
+        let spec = AgentSpec::builder()
+            .max_output(100)
+            .build()
+            .expect("the spec builds");
+        let mut agent = AgentBuilder::new(provider)
+            .with_spec(spec)
+            .with_history_policy(HistoryPolicyHandle::new(FailingPolicy))
+            .build()
+            .unwrap();
+
+        let error = agent
+            .run_turn(Prompt::try_from("hello").unwrap())
+            .await
+            .expect_err("the policy fails before the provider runs");
+        assert!(matches!(error, super::TurnError::Context { .. }));
+
+        let spec_error = agent
+            .spec()
+            .run_once(agent.provider(), Prompt::try_from("again").unwrap())
+            .await
+            .expect_err("the prebuilt spec now carries the builder's policy");
+        assert!(matches!(spec_error, super::TurnError::Context { .. }));
+    }
+
     #[tokio::test]
     async fn accepts_a_boxed_provider() {
         let provider: Box<dyn Provider> = Box::new(MockProvider::new());
@@ -790,6 +851,67 @@ mod tests {
                 output_tokens: 7,
             }
         );
+    }
+
+    #[derive(Clone)]
+    struct FailOnRepairProvider {
+        calls: Arc<AtomicUsize>,
+        model: ModelId,
+    }
+
+    #[async_trait]
+    impl Provider for FailOnRepairProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(text_response_with_usage(
+                    "not json",
+                    StopReason::EndTurn,
+                    Usage {
+                        input_tokens: 10,
+                        output_tokens: 2,
+                    },
+                ));
+            }
+            Err(ProviderError::Transport {
+                message: Text::from("down"),
+            })
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_repair_keeps_the_first_turns_usage() {
+        let provider = FailOnRepairProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            model: ModelId::try_from("mock").unwrap(),
+        };
+        let mut agent = AgentBuilder::new(provider).max_output(200).build().unwrap();
+
+        let error = agent
+            .run_turn_as::<Weather>(Prompt::try_from("上海天气").unwrap())
+            .await
+            .expect_err("the repair turn fails");
+
+        match error {
+            AgentError::Turn(turn) => assert_eq!(
+                turn.usage(),
+                Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                }
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[tokio::test]

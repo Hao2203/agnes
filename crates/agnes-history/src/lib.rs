@@ -427,8 +427,7 @@ impl EventWriter for InMemoryEventLog {
 }
 
 /// Where a [`HistoryEntry`] came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EntrySource {
     /// A core event.
     Event(Seq),
@@ -525,20 +524,19 @@ impl History {
         self.messages.iter()
     }
 
-    /// Removes every entry.
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.messages.clear();
-        self.materialized_through = None;
-    }
-
     /// Appends one entry to the read model.
+    ///
+    /// This mutates provenance and is meant for the session layer that owns
+    /// the write side; hosts should consume [`History`] read-only.
     pub fn push_entry(&mut self, entry: HistoryEntry) {
         self.messages.push(entry.message.clone());
         self.entries.push(entry);
     }
 
     /// Advances the materialization watermark.
+    ///
+    /// This is meant for the session layer that owns the write side; hosts
+    /// should consume [`History`] read-only.
     pub fn set_materialized_through(&mut self, seq: Seq) {
         self.materialized_through = Some(seq);
     }

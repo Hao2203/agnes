@@ -371,7 +371,8 @@ impl AgentSpec {
                 let repair = repair_prompt(message.as_str())?;
                 let mut result = self
                     .run_structured(provider, session, repair, &schema)
-                    .await?;
+                    .await
+                    .map_err(|error| error.with_added_usage(first_usage))?;
                 // A repair turn runs in the same session; report both turns'
                 // token usage so callers do not lose the first attempt.
                 result.usage += first_usage;

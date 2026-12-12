@@ -8,11 +8,15 @@ use agnes_history::{
 };
 
 use crate::policy::{
-    ContextError, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities, RawHistoryPolicy,
-    RestoreRequest, history_from_projection, validate_projection,
+    ContextError, CurrentTurn, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
+    RawHistoryPolicy, RestoreRequest, history_from_projection, validate_projection,
 };
 
 /// A session's event store, materialized history, and context policy.
+///
+/// A session expects one active writer. Hosts that share an event log across
+/// tasks must serialize turns (a process lock or a distributed lease); the
+/// kernel does not provide one.
 #[derive(Clone)]
 pub struct TurnSession {
     history: History,
@@ -92,7 +96,7 @@ impl TurnSession {
                 },
             )
             .await?;
-        validate_projection(&projection, latest)?;
+        validate_projection(&projection, latest, None)?;
         Ok(Self {
             history: history_from_projection(projection),
             reader,
@@ -120,7 +124,7 @@ impl TurnSession {
                 },
             )
             .await?;
-        validate_projection(&projection, latest)?;
+        validate_projection(&projection, latest, None)?;
         self.history = history_from_projection(projection);
         Ok(())
     }
@@ -170,7 +174,24 @@ impl TurnSession {
                 },
             )
             .await?;
-        validate_projection(&projection, latest)?;
+        let turn_start = request.turn_start;
+        let messages: Vec<(Seq, agnes_message::Message)> = self
+            .history
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry.source {
+                EntrySource::Event(seq) if seq > turn_start => Some((seq, entry.message.clone())),
+                _ => None,
+            })
+            .collect();
+        validate_projection(
+            &projection,
+            latest,
+            Some(&CurrentTurn {
+                turn_start,
+                messages: &messages,
+            }),
+        )?;
         self.history = history_from_projection(projection);
         Ok(())
     }

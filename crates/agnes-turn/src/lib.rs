@@ -113,6 +113,14 @@ struct TurnInput<'a> {
     output_schema: Option<&'a Value>,
 }
 
+/// The successful outcome of one turn, before it is recorded.
+struct FinishedTurn {
+    final_text: Text,
+    records: Vec<ToolCallRecord>,
+    stop_reason: StopReason,
+    usage: Usage,
+}
+
 /// Runs turns against a provider with a fixed token budget.
 #[derive(Clone)]
 pub struct TurnEngine {
@@ -287,47 +295,59 @@ impl TurnEngine {
     where
         P: Provider + ?Sized,
     {
-        self.recover_if_needed(session).await?;
+        self.recover_if_needed(session)
+            .await
+            .inspect_err(|error| self.emit_error(error))?;
         let snapshot = session.history().clone();
-        let turn_start =
-            session
-                .append(Event::TurnStarted)
-                .await
-                .map_err(|source| TurnError::Store {
-                    source,
-                    usage: Usage::default(),
-                })?;
+        let turn_start = session
+            .append(Event::TurnStarted)
+            .await
+            .map_err(|source| TurnError::Store {
+                source,
+                usage: Usage::default(),
+            })
+            .inspect_err(|error| self.emit_error(error))?;
 
         let input = TurnInput {
             system,
             prompt,
             output_schema,
         };
+        let mut finished = false;
         match self
-            .run_inner(provider, tools, session, &input, turn_start)
+            .run_inner(provider, tools, session, &input, turn_start, &mut finished)
             .await
         {
             Ok(result) => Ok(result),
             Err(error) => {
                 // A failed turn must not leave a partial conversation behind.
-                // The abort fact stays in the log; the read model rolls back to
-                // the snapshot. Tool side effects are not undone.
-                let _ = session
-                    .append(Event::TurnAborted {
-                        turn_start,
-                        category: Some(abort_category(&error)),
-                        reason: Some(Text::from(error.to_string())),
-                    })
-                    .await;
-                let _ = session.writer().flush().await;
+                // The read model rolls back to the snapshot; tool side effects
+                // are not undone. If `TurnFinished` was already written, the
+                // turn is in the log and an abort fact would be ignored by
+                // replay, so leave the log alone and let `resume`/`reload`
+                // reconcile (the final flush is the uncertain boundary).
+                if !finished {
+                    let _ = session
+                        .append(Event::TurnAborted {
+                            turn_start,
+                            category: Some(abort_category(&error)),
+                            reason: Some(Text::from(error.to_string())),
+                        })
+                        .await;
+                    let _ = session.writer().flush().await;
+                }
                 session.replace_history(snapshot);
-                self.emit(&AgentEvent::Error {
-                    message: Text::from(error.to_string()),
-                    usage: error.usage(),
-                });
+                self.emit_error(&error);
                 Err(error)
             }
         }
+    }
+
+    fn emit_error(&self, error: &TurnError) {
+        self.emit(&AgentEvent::Error {
+            message: Text::from(error.to_string()),
+            usage: error.usage(),
+        });
     }
 
     async fn recover_if_needed(&self, session: &mut TurnSession) -> Result<(), TurnError> {
@@ -360,6 +380,7 @@ impl TurnEngine {
         session: &mut TurnSession,
         input: &TurnInput<'_>,
         turn_start: Seq,
+        finished: &mut bool,
     ) -> Result<TurnResult, TurnError>
     where
         P: Provider + ?Sized,
@@ -442,10 +463,13 @@ impl TurnEngine {
                     .finish_turn(
                         session,
                         turn_start,
-                        final_text,
-                        records,
-                        response.stop_reason,
-                        usage,
+                        finished,
+                        FinishedTurn {
+                            final_text,
+                            records,
+                            stop_reason: response.stop_reason,
+                            usage,
+                        },
                     )
                     .await;
             }
@@ -500,15 +524,22 @@ impl TurnEngine {
         &self,
         session: &mut TurnSession,
         turn_start: Seq,
-        final_text: Text,
-        records: Vec<ToolCallRecord>,
-        stop_reason: StopReason,
-        usage: Usage,
+        finished: &mut bool,
+        turn: FinishedTurn,
     ) -> Result<TurnResult, TurnError> {
+        let FinishedTurn {
+            final_text,
+            records,
+            stop_reason,
+            usage,
+        } = turn;
         session
             .append(Event::TurnFinished { turn_start })
             .await
             .map_err(|source| TurnError::Store { source, usage })?;
+        // From here on the log may already contain the finish fact; the caller
+        // must not append an abort even if the flush below fails.
+        *finished = true;
         session
             .writer()
             .flush()
@@ -754,6 +785,23 @@ impl TurnError {
             | Self::Store { usage, .. }
             | Self::Context { usage, .. } => *usage,
         }
+    }
+
+    /// Adds usage accumulated before this failure, keeping the same error.
+    ///
+    /// A structured repair turn uses this so the first attempt's tokens are
+    /// not lost when the repair itself fails.
+    #[must_use]
+    pub fn with_added_usage(mut self, extra: Usage) -> Self {
+        match &mut self {
+            Self::Provider { usage, .. }
+            | Self::Stalled { usage, .. }
+            | Self::TooManyIterations { usage, .. }
+            | Self::Truncated { usage }
+            | Self::Store { usage, .. }
+            | Self::Context { usage, .. } => *usage += extra,
+        }
+        self
     }
 }
 
@@ -1501,6 +1549,68 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct FlakyFlushLog {
+        log: InMemoryEventLog,
+        flushes: Arc<AtomicUsize>,
+        fail_after: usize,
+    }
+
+    impl EventWriter for FlakyFlushLog {
+        async fn append(&self, event: Event) -> Result<Seq, EventLogError> {
+            self.log.append(event).await
+        }
+
+        async fn flush(&self) -> Result<(), EventLogError> {
+            let failed = self.flushes.fetch_add(1, Ordering::SeqCst) == self.fail_after;
+            if failed {
+                return Err(EventLogError::Unavailable {
+                    message: Text::from("flush failed"),
+                });
+            }
+            self.log.flush().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_finish_flush_does_not_append_an_abort() {
+        let log = InMemoryEventLog::new();
+        let writer = FlakyFlushLog {
+            log: log.clone(),
+            flushes: Arc::new(AtomicUsize::new(0)),
+            fail_after: 0,
+        };
+        let mut session = TurnSession::new(
+            EventReaderHandle::new(log),
+            EventWriterHandle::new(writer),
+            crate::HistoryPolicyHandle::new(crate::RawHistoryPolicy),
+        );
+        let provider = MockProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let prompt = Prompt::try_from("hello").unwrap();
+
+        let error = engine(16)
+            .run(&provider, &tools, &mut session, None, &prompt)
+            .await
+            .expect_err("the finish flush fails");
+
+        assert!(matches!(error, TurnError::Store { .. }));
+        let stored = stored_events(&session).await;
+        assert!(matches!(
+            stored.last().unwrap().event,
+            Event::TurnFinished { .. }
+        ));
+        assert!(
+            !stored
+                .iter()
+                .any(|event| matches!(event.event, Event::TurnAborted { .. }))
+        );
+
+        // The finish fact is in the log, so recovery materializes the turn.
+        session.reload().await.unwrap();
+        assert_eq!(session.history().len(), 2);
+    }
+
     #[tokio::test]
     async fn a_store_failure_is_reported_and_leaves_the_read_model_unchanged() {
         let provider = MockProvider::new();
@@ -1512,14 +1622,22 @@ mod tests {
             crate::HistoryPolicyHandle::new(crate::RawHistoryPolicy),
         );
         let prompt = Prompt::try_from("hello").unwrap();
+        let observer = RecordingObserver::default();
+        let engine = engine(16).with_observer(Arc::new(observer.clone()));
 
-        let error = engine(16)
+        let error = engine
             .run(&provider, &tools, &mut session, None, &prompt)
             .await
             .expect_err("the log is unavailable");
 
         assert!(matches!(error, TurnError::Store { .. }));
         assert!(session.history().is_empty());
+        assert!(
+            observer
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { .. }))
+        );
     }
 
     #[tokio::test]

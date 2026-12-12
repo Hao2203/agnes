@@ -495,3 +495,10 @@ cargo run -q -p agnes-cli -- --provider mock --print "hi"
 - `TurnSession::append`/`materialize`/`replace_history` 为 `pub(crate)`，仅引擎使用；公开面保持 §2.4 的形状。
 - `RawHistoryPolicy` 采用全量重放（O(n)），未做增量优化；aborted/未完成 turn 按 turn 边界丢弃，当前 turn 保留。
 - 提交合并为一个实现提交（计划 §8 的拆分仅作建议；单文件跨阶段拆分无法在 jj 非交互模式下安全完成）。
+- 评审修正（2026-12-12）：
+  - `RestoreRequest.through` 现在生效，`RawHistoryPolicy::replay` 在 `through` 处停止。
+  - `validate_projection` 补齐规则 1–6/8：跨来源 Seq 唯一、superseded 区间记账、当前 prompt 与当前 turn 内容逐字保留、工具 use/result 配对；`materialize` 传入当前 turn 的内存事件做 4/5 校验，`restore` 无当前 turn 时跳过 4/5。
+  - `TurnFinished` 已写入后 flush 失败时不再追加无效的 `TurnAborted`；日志为准，下一次 `resume`/`reload` 对账。
+  - 修复轮失败时把首轮 usage 并入 `TurnError`（新增 `TurnError::with_added_usage`）。
+  - `EntrySource` 去掉 `Serialize`/`Deserialize`：内部标签 + 整数 newtype 的组合在 serde 下无法工作；J1a 不承诺 provenance 的落库格式，持久化需求出现时再设计（J1b/K2）。
+  - store/recovery 早期失败现在也向观察者发 `AgentEvent::Error`；`AgentBuilder` 会把显式策略同步到预构建 spec。
