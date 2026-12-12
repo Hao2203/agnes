@@ -299,7 +299,10 @@ mod tests {
     #[tokio::test]
     async fn runs_in_the_workspace_root() {
         let root = TempDir::new("bash-cwd");
-        let output = bash(&root).call(&RequestContext::new(), json!({"command": "pwd"})).await.unwrap();
+        let output = bash(&root)
+            .call(&RequestContext::new(), json!({"command": "pwd"}))
+            .await
+            .unwrap();
         assert_eq!(
             output.as_str().trim(),
             root.path().canonicalize().unwrap().display().to_string()
@@ -310,7 +313,10 @@ mod tests {
     async fn reports_a_nonzero_exit_with_output() {
         let root = TempDir::new("bash-exit");
         let error = bash(&root)
-            .call(&RequestContext::new(), json!({"command": "echo failed; exit 3"}))
+            .call(
+                &RequestContext::new(),
+                json!({"command": "echo failed; exit 3"}),
+            )
             .await
             .unwrap_err();
         let ToolError::CommandFailed { message } = error else {

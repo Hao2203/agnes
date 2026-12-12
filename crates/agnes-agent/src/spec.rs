@@ -492,13 +492,8 @@ impl AgentSpec {
         T: DeserializeOwned,
         P: Provider + ?Sized,
     {
-        self.run_once_with_schema_and_context(
-            provider,
-            &RequestContext::default(),
-            prompt,
-            schema,
-        )
-        .await
+        self.run_once_with_schema_and_context(provider, &RequestContext::default(), prompt, schema)
+            .await
     }
 
     /// Runs one structured turn with a caller-supplied schema, a fresh history,
@@ -913,11 +908,7 @@ mod tests {
             ToolAccess::Mutating
         }
 
-        async fn call(
-            &self,
-            _context: &RequestContext,
-            _input: Value,
-        ) -> Result<Text, ToolError> {
+        async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(Text::from("ran"))
         }
@@ -970,10 +961,8 @@ mod tests {
             .with_tools([CountingTool(Arc::clone(&calls))])
             .build()
             .unwrap();
-        let provider = MockProvider::with_responses([
-            tool_use_response("c1", "Count"),
-            text_response("done"),
-        ]);
+        let provider =
+            MockProvider::with_responses([tool_use_response("c1", "Count"), text_response("done")]);
         let run = spec
             .run_once(&provider, Prompt::try_from("hi").unwrap())
             .await
@@ -997,10 +986,8 @@ mod tests {
             .with_approval_policy(Arc::new(agnes_tool::AllowAll))
             .build()
             .unwrap();
-        let provider = MockProvider::with_responses([
-            tool_use_response("c1", "Count"),
-            text_response("done"),
-        ]);
+        let provider =
+            MockProvider::with_responses([tool_use_response("c1", "Count"), text_response("done")]);
         let run = spec
             .run_once(&provider, Prompt::try_from("hi").unwrap())
             .await

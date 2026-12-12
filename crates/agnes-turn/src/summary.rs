@@ -305,7 +305,15 @@ async fn summarize_with_overflow(
     capabilities: &PolicyCapabilities<'_>,
     idempotency_key: &str,
 ) -> Result<crate::policy::Summary, ContextError> {
-    match summarize(summarizer, &messages, request, capabilities, idempotency_key).await {
+    match summarize(
+        summarizer,
+        &messages,
+        request,
+        capabilities,
+        idempotency_key,
+    )
+    .await
+    {
         Ok(summary) => Ok(summary),
         Err(SummarizeError::Overflow { .. }) => {
             let drop_count = messages.len() / 2;
@@ -315,9 +323,15 @@ async fn summarize_with_overflow(
                 }));
             }
             messages.drain(..drop_count);
-            summarize(summarizer, &messages, request, capabilities, idempotency_key)
-                .await
-                .map_err(|error| policy_error(&error))
+            summarize(
+                summarizer,
+                &messages,
+                request,
+                capabilities,
+                idempotency_key,
+            )
+            .await
+            .map_err(|error| policy_error(&error))
         }
         Err(error) => Err(policy_error(&error)),
     }

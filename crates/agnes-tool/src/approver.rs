@@ -69,11 +69,7 @@ impl<'a> ApprovalRequest<'a> {
 #[async_trait]
 pub trait ApprovalPolicy: Send + Sync {
     /// Returns the decision for `request`.
-    async fn decide(
-        &self,
-        context: &RequestContext,
-        request: ApprovalRequest<'_>,
-    ) -> Approval;
+    async fn decide(&self, context: &RequestContext, request: ApprovalRequest<'_>) -> Approval;
 }
 
 /// The default policy: allow read-only tools, deny everything else.
@@ -82,11 +78,7 @@ pub struct DenyWrites;
 
 #[async_trait]
 impl ApprovalPolicy for DenyWrites {
-    async fn decide(
-        &self,
-        _context: &RequestContext,
-        request: ApprovalRequest<'_>,
-    ) -> Approval {
+    async fn decide(&self, _context: &RequestContext, request: ApprovalRequest<'_>) -> Approval {
         match request.access {
             ToolAccess::ReadOnly => Approval::Allow,
             _ => Approval::Deny(Text::from(format!(
@@ -106,11 +98,7 @@ pub struct AllowAll;
 
 #[async_trait]
 impl ApprovalPolicy for AllowAll {
-    async fn decide(
-        &self,
-        _context: &RequestContext,
-        _request: ApprovalRequest<'_>,
-    ) -> Approval {
+    async fn decide(&self, _context: &RequestContext, _request: ApprovalRequest<'_>) -> Approval {
         Approval::Allow
     }
 }
@@ -121,11 +109,7 @@ pub struct DenyAll;
 
 #[async_trait]
 impl ApprovalPolicy for DenyAll {
-    async fn decide(
-        &self,
-        _context: &RequestContext,
-        _request: ApprovalRequest<'_>,
-    ) -> Approval {
+    async fn decide(&self, _context: &RequestContext, _request: ApprovalRequest<'_>) -> Approval {
         Approval::Deny(Text::from("approval is disabled"))
     }
 }

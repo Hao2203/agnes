@@ -23,9 +23,7 @@ mod test_support;
 mod tool;
 mod workspace;
 
-pub use approver::{
-    AllowAll, Approval, ApprovalPolicy, ApprovalRequest, DenyAll, DenyWrites,
-};
+pub use approver::{AllowAll, Approval, ApprovalPolicy, ApprovalRequest, DenyAll, DenyWrites};
 pub use authorized::{AuthorizeError, AuthorizedCall};
 pub use builtin::{
     Bash, DEFAULT_TIMEOUT, Edit, Glob, Grep, MAX_BYTES, MAX_FILE_BYTES, MAX_LINE_BYTES,

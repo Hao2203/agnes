@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use walkdir::WalkDir;
 
-use crate::{Tool, ToolError, Workspace, ToolAccess};
+use crate::{Tool, ToolAccess, ToolError, Workspace};
 
 /// Largest number of matching lines the tool will return.
 pub const MAX_MATCHES: usize = 200;
@@ -243,7 +243,10 @@ mod tests {
         root.write("src/a.rs", "needle\n");
         root.write("src/b.txt", "needle\n");
         let output = grepper(&root)
-            .call(&RequestContext::new(), json!({"pattern": "needle", "include": "*.rs"}))
+            .call(
+                &RequestContext::new(),
+                json!({"pattern": "needle", "include": "*.rs"}),
+            )
             .await
             .unwrap();
         assert_eq!(output.as_str(), "src/a.rs:1: needle");
@@ -254,7 +257,10 @@ mod tests {
         let root = TempDir::new("grep-case");
         root.write("a.txt", "Needle\n");
         let output = grepper(&root)
-            .call(&RequestContext::new(), json!({"pattern": "needle", "ignore_case": true}))
+            .call(
+                &RequestContext::new(),
+                json!({"pattern": "needle", "ignore_case": true}),
+            )
             .await
             .unwrap();
         assert_eq!(output.as_str(), "a.txt:1: Needle");
@@ -276,7 +282,10 @@ mod tests {
     async fn rejects_a_search_outside_the_workspace() {
         let root = TempDir::new("grep-jail");
         let error = grepper(&root)
-            .call(&RequestContext::new(), json!({"pattern": "x", "path": ".."}))
+            .call(
+                &RequestContext::new(),
+                json!({"pattern": "x", "path": ".."}),
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::PathOutsideWorkspace { .. }));

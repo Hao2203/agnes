@@ -87,11 +87,7 @@ impl Tool for SkillTool {
         })
     }
 
-    async fn call(
-        &self,
-        _context: &RequestContext,
-        input: Value,
-    ) -> Result<Text, ToolError> {
+    async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let Input { name } =
             serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
                 message: Text::from(error.to_string()),
@@ -238,8 +234,16 @@ mod tests {
     #[tokio::test]
     async fn rejects_unknown_and_invalid_names() {
         let tool = tool(set([skill("demo", "Does things.")]));
-        assert!(tool.call(&RequestContext::new(), json!({"name": "missing"})).await.is_err());
-        assert!(tool.call(&RequestContext::new(), json!({"name": "BAD"})).await.is_err());
+        assert!(
+            tool.call(&RequestContext::new(), json!({"name": "missing"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            tool.call(&RequestContext::new(), json!({"name": "BAD"}))
+                .await
+                .is_err()
+        );
         assert!(tool.call(&RequestContext::new(), json!({})).await.is_err());
     }
 

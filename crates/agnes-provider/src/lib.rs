@@ -22,13 +22,13 @@ mod provider;
 #[cfg(any(feature = "anthropic", feature = "openai"))]
 mod sse;
 
-#[cfg(any(feature = "anthropic", feature = "openai"))]
-pub use http::default_client;
 #[cfg(feature = "anthropic")]
 pub use anthropic::AnthropicProvider;
 pub use api_key::{ApiKey, ApiKeyError};
 pub use backend::ProviderBackend;
 pub use error::ProviderError;
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+pub use http::default_client;
 pub use mock::MockProvider;
 pub use model_id::{ModelId, ModelIdError};
 #[cfg(feature = "openai")]

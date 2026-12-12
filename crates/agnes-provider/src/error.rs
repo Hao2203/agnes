@@ -85,7 +85,10 @@ mod tests {
             assert!(status(code).is_retryable(), "{code} should be retryable");
         }
         for code in [400, 401, 403, 404, 409, 422] {
-            assert!(!status(code).is_retryable(), "{code} should not be retryable");
+            assert!(
+                !status(code).is_retryable(),
+                "{code} should not be retryable"
+            );
         }
         assert!(
             ProviderError::Transport {

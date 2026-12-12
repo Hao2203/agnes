@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolError, Workspace, ToolAccess};
+use crate::{Tool, ToolAccess, ToolError, Workspace};
 
 /// Largest number of paths the tool will return.
 pub const MAX_RESULTS: usize = 1_000;
@@ -172,7 +172,10 @@ mod tests {
         root.write("src/a.rs", "a");
         root.write("tests/b.rs", "b");
         let output = globber(&root)
-            .call(&RequestContext::new(), json!({"pattern": "*.rs", "path": "tests"}))
+            .call(
+                &RequestContext::new(),
+                json!({"pattern": "*.rs", "path": "tests"}),
+            )
             .await
             .unwrap();
         assert_eq!(output.as_str(), "tests/b.rs");

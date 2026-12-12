@@ -55,11 +55,7 @@ pub trait Tool: Send + Sync {
     /// The registry calls this during authorization, so an implementation may
     /// read the target file to build a diff. Returning `None` leaves the
     /// approver with the raw input. A preview must not have side effects.
-    async fn preview(
-        &self,
-        _context: &RequestContext,
-        _input: &Value,
-    ) -> Option<ToolPreview> {
+    async fn preview(&self, _context: &RequestContext, _input: &Value) -> Option<ToolPreview> {
         None
     }
 

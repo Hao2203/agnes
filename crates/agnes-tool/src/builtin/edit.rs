@@ -157,7 +157,10 @@ mod tests {
         let root = TempDir::new("edit");
         root.write("lib.rs", "let a = 1;\nlet b = 2;\n");
         editor(&root)
-            .call(&RequestContext::new(), json!({"path": "lib.rs", "old_string": "let b = 2;", "new_string": "let b = 3;"}))
+            .call(
+                &RequestContext::new(),
+                json!({"path": "lib.rs", "old_string": "let b = 2;", "new_string": "let b = 3;"}),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -171,7 +174,10 @@ mod tests {
         let root = TempDir::new("edit-ambiguous");
         root.write("lib.rs", "x\nx\n");
         let error = editor(&root)
-            .call(&RequestContext::new(), json!({"path": "lib.rs", "old_string": "x", "new_string": "y"}))
+            .call(
+                &RequestContext::new(),
+                json!({"path": "lib.rs", "old_string": "x", "new_string": "y"}),
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::InvalidInput { .. }));
@@ -196,7 +202,10 @@ mod tests {
         let root = TempDir::new("edit-missing");
         root.write("lib.rs", "abc\n");
         let error = editor(&root)
-            .call(&RequestContext::new(), json!({"path": "lib.rs", "old_string": "zzz", "new_string": "y"}))
+            .call(
+                &RequestContext::new(),
+                json!({"path": "lib.rs", "old_string": "zzz", "new_string": "y"}),
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::InvalidInput { .. }));
@@ -207,7 +216,10 @@ mod tests {
         let root = TempDir::new("edit-preview");
         root.write("lib.rs", "one\ntwo\n");
         let preview = editor(&root)
-            .preview(&RequestContext::new(), &json!({"path": "lib.rs", "old_string": "two", "new_string": "three"}))
+            .preview(
+                &RequestContext::new(),
+                &json!({"path": "lib.rs", "old_string": "two", "new_string": "three"}),
+            )
             .await
             .unwrap();
         let ToolPreview::Diff { before, after, .. } = preview else {

@@ -721,7 +721,14 @@ impl TurnEngine {
             }
 
             let (result_blocks, call_records) = self
-                .execute_calls(tools, calls, input.context, input.deadline, usage, &mut tool_calls)
+                .execute_calls(
+                    tools,
+                    calls,
+                    input.context,
+                    input.deadline,
+                    usage,
+                    &mut tool_calls,
+                )
                 .await?;
             records.extend(call_records);
             session
@@ -1350,10 +1357,8 @@ mod tests {
         ProviderError, ProviderKind, StopReason, StreamEvent, Usage,
     };
 
-    use agnes_tool::{
-        Approval, ApprovalPolicy, ApprovalRequest, Tool, ToolAccess, ToolError,
-    };
     use agnes_runtime::{Cancellation, RequestContext};
+    use agnes_tool::{Approval, ApprovalPolicy, ApprovalRequest, Tool, ToolAccess, ToolError};
     use async_trait::async_trait;
     use futures_util::{StreamExt, stream};
     use serde_json::{Value, json};
@@ -1431,11 +1436,7 @@ mod tests {
             ToolAccess::ReadOnly
         }
 
-        async fn call(
-            &self,
-            _context: &RequestContext,
-            input: Value,
-        ) -> Result<Text, ToolError> {
+        async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
             let value = input.get("value").and_then(Value::as_str).unwrap_or("");
             Ok(Text::from(value))
         }
@@ -1457,11 +1458,7 @@ mod tests {
             json!({"type": "object"})
         }
 
-        async fn call(
-            &self,
-            _context: &RequestContext,
-            _input: Value,
-        ) -> Result<Text, ToolError> {
+        async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
             Ok(Text::from("ran"))
         }
     }
@@ -1537,11 +1534,7 @@ mod tests {
             ToolAccess::ReadOnly
         }
 
-        async fn call(
-            &self,
-            context: &RequestContext,
-            _input: Value,
-        ) -> Result<Text, ToolError> {
+        async fn call(&self, context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
             *self.0.lock().expect("the recording is not poisoned") =
                 context.trace_id().map(ToString::to_string);
             Ok(Text::from("done"))
@@ -1940,7 +1933,14 @@ mod tests {
         let engine = engine(2).with_model(Some(ModelId::try_from("override").unwrap()));
 
         engine
-            .run(&provider, &tools, &mut session, &RequestContext::new(), Some(&system), &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                Some(&system),
+                &prompt,
+            )
             .await
             .expect("the capturing provider answers");
 
@@ -1964,7 +1964,14 @@ mod tests {
         let prompt = Prompt::try_from("hi").unwrap();
 
         engine(2)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect("the capturing provider answers");
 
@@ -1986,7 +1993,14 @@ mod tests {
         let prompt = Prompt::try_from("say hello").unwrap();
 
         let result = engine
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -2042,7 +2056,14 @@ mod tests {
         let prompt = Prompt::try_from("write a lot").unwrap();
 
         let error = engine
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect_err("a truncated plain answer is not a result");
         match error {
@@ -2084,7 +2105,14 @@ mod tests {
         let prompt = Prompt::try_from("keep going").unwrap();
 
         let result = engine
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect("the default engine never gives up on tool round trips");
         assert_eq!(result.final_text.as_str(), "done");
@@ -2101,7 +2129,14 @@ mod tests {
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let error = engine
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect_err("the second round trip fails");
 
@@ -2174,7 +2209,14 @@ mod tests {
         let prompt = Prompt::try_from("hello").unwrap();
 
         engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -2214,7 +2256,14 @@ mod tests {
         let prompt = Prompt::try_from("hello").unwrap();
 
         engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -2706,7 +2755,14 @@ mod tests {
         let prompt = Prompt::try_from("hello").unwrap();
 
         let error = engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect_err("the finish flush fails");
 
@@ -2742,7 +2798,14 @@ mod tests {
         let engine = engine(16).with_observer(Arc::new(observer.clone()));
 
         let error = engine
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect_err("the log is unavailable");
 
@@ -2767,7 +2830,14 @@ mod tests {
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -2796,16 +2866,21 @@ mod tests {
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
         assert!(!result.tool_calls[0].is_error);
         assert_eq!(result.tool_calls[0].output.as_str(), "ran");
         assert_eq!(
-            seen.lock()
-                .expect("the policy is not poisoned")
-                .as_slice(),
+            seen.lock().expect("the policy is not poisoned").as_slice(),
             ["Mutate"]
         );
     }
@@ -2826,7 +2901,14 @@ mod tests {
         let prompt = Prompt::try_from("mutate").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -2852,19 +2934,14 @@ mod tests {
 
         engine(4)
             .with_observer(Arc::new(observer.clone()))
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &context,
-                None,
-                &prompt,
-            )
+            .run(&provider, &tools, &mut session, &context, None, &prompt)
             .await
             .unwrap();
 
         assert_eq!(
-            seen.lock().expect("the recording is not poisoned").as_deref(),
+            seen.lock()
+                .expect("the recording is not poisoned")
+                .as_deref(),
             Some("trace-1")
         );
         assert!(
@@ -2929,7 +3006,14 @@ mod tests {
 
         let result = engine(4)
             .with_tool_timeout(Duration::from_millis(10))
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect("the turn continues after a tool timeout");
 
@@ -2950,7 +3034,14 @@ mod tests {
 
         let result = engine(4)
             .with_max_tool_result_bytes(8)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -2990,7 +3081,14 @@ mod tests {
                 max_total_tokens: Some(5),
                 max_tool_calls: None,
             })
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect_err("the token budget is exhausted");
 
@@ -3019,7 +3117,14 @@ mod tests {
                 max_total_tokens: None,
                 max_tool_calls: Some(1),
             })
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect_err("the tool-call budget is exhausted");
 
@@ -3043,7 +3148,14 @@ mod tests {
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -3084,7 +3196,14 @@ mod tests {
         let prompt = Prompt::try_from("please echo").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -3106,7 +3225,14 @@ mod tests {
         let prompt = Prompt::try_from("call a tool").unwrap();
 
         let result = engine(16)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .unwrap();
 
@@ -3131,7 +3257,14 @@ mod tests {
         let prompt = Prompt::try_from("loop").unwrap();
 
         let error = engine(2)
-            .run(&provider, &tools, &mut session, &RequestContext::new(), None, &prompt)
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &prompt,
+            )
             .await
             .expect_err("the turn should hit the iteration cap");
         assert!(matches!(

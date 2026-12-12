@@ -114,12 +114,18 @@ mod tests {
         let root = TempDir::new("write");
         let tool = writer(&root);
 
-        tool.call(&RequestContext::new(), json!({"path": "notes.txt", "content": "first"}))
-            .await
-            .unwrap();
-        tool.call(&RequestContext::new(), json!({"path": "notes.txt", "content": "second"}))
-            .await
-            .unwrap();
+        tool.call(
+            &RequestContext::new(),
+            json!({"path": "notes.txt", "content": "first"}),
+        )
+        .await
+        .unwrap();
+        tool.call(
+            &RequestContext::new(),
+            json!({"path": "notes.txt", "content": "second"}),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(root.path().join("notes.txt")).unwrap(),
@@ -132,7 +138,10 @@ mod tests {
         let root = TempDir::new("write-preview");
         root.write("notes.txt", "old");
         let preview = writer(&root)
-            .preview(&RequestContext::new(), &json!({"path": "notes.txt", "content": "new"}))
+            .preview(
+                &RequestContext::new(),
+                &json!({"path": "notes.txt", "content": "new"}),
+            )
             .await
             .expect("a valid input has a preview");
 
@@ -148,7 +157,10 @@ mod tests {
         let root = TempDir::new("write-large");
         let content = "x".repeat(MAX_WRITE_BYTES + 1);
         let error = writer(&root)
-            .call(&RequestContext::new(), json!({"path": "large.txt", "content": content}))
+            .call(
+                &RequestContext::new(),
+                json!({"path": "large.txt", "content": content}),
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, ToolError::TooLarge { .. }));
@@ -160,7 +172,10 @@ mod tests {
         let outside = root.path().with_extension("outside");
         let input = json!({"path": format!("../{}", outside.file_name().unwrap().to_string_lossy()), "content": "x"});
 
-        let error = writer(&root).call(&RequestContext::new(), input).await.unwrap_err();
+        let error = writer(&root)
+            .call(&RequestContext::new(), input)
+            .await
+            .unwrap_err();
 
         assert!(matches!(error, ToolError::PathOutsideWorkspace { .. }));
     }

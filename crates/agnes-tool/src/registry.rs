@@ -346,11 +346,9 @@ mod tests {
     #[tokio::test]
     async fn denied_calls_never_execute() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let registry = ToolRegistry::with_policy(
-            [CountingTool(Arc::clone(&calls))],
-            Arc::new(DenyAll),
-        )
-        .unwrap();
+        let registry =
+            ToolRegistry::with_policy([CountingTool(Arc::clone(&calls))], Arc::new(DenyAll))
+                .unwrap();
         let name = ToolName::try_from("Count").unwrap();
         let _ = registry
             .authorize(&name, &json!({}), &RequestContext::new())

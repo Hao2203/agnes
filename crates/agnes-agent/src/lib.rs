@@ -533,8 +533,8 @@ mod tests {
 
     use super::{
         AgentBuilder, AgentError, AgentEvent, AgentSpec, BuildError, HistoryPolicyHandle,
-        MockProvider, RawHistoryPolicy, RequestContext, StructuredAgentRun,
-        StructuredOutputError, StructuredTurn, TurnObserver, TurnSession,
+        MockProvider, RawHistoryPolicy, RequestContext, StructuredAgentRun, StructuredOutputError,
+        StructuredTurn, TurnObserver, TurnSession,
     };
     use agnes_turn::{
         ContextError, HistoryPolicy, MaterializeRequest, PolicyCapabilities, Projection,
