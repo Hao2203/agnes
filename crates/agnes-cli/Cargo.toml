@@ -26,7 +26,7 @@ rustix = { workspace = true, features = ["event", "termios"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "rt-multi-thread", "signal", "sync"] }
 toml = { workspace = true }
-ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
+ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 unicode-width = "0.2"
 
 [lints]
