@@ -25,7 +25,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use config::{OutputFormat, Overrides, PermissionMode, Settings};
-use keys::{Interrupt, TerminalMode, TurnKey, TurnKeyReader};
+use keys::{Interrupt, StdinGate, TerminalMode, TurnKey, TurnKeyReader};
 use observer::{CliObserver, SilentObserver};
 use policy::{CliApprovalPolicy, Prompting};
 use workflows::{WorkflowRunner, WorkflowTool};
@@ -166,10 +166,12 @@ async fn main() -> Result<()> {
     } else {
         Prompting::Headless
     };
+    let stdin = Arc::new(StdinGate::new());
     let policy = Arc::new(CliApprovalPolicy::new(
         settings.permission_mode,
         prompting,
         cli.allow_tools.clone(),
+        Arc::clone(&stdin),
     ));
     let observer = Arc::new(CliObserver::spawn(settings.output_format));
     observer.on_event(
@@ -231,6 +233,7 @@ async fn main() -> Result<()> {
                 &observer,
                 &settings,
                 prompting,
+                &stdin,
                 prompt,
                 &mut warned,
             )
@@ -244,6 +247,7 @@ async fn main() -> Result<()> {
                 &observer,
                 &settings,
                 prompting,
+                &stdin,
                 prompt,
                 &mut warned,
             )
@@ -251,7 +255,7 @@ async fn main() -> Result<()> {
             finish_once(outcome)?;
         }
         None => {
-            repl(&mut agent, &observer, &settings, &mut warned).await?;
+            repl(&mut agent, &observer, &settings, &stdin, &mut warned).await?;
             // Interrupting at the prompt leaves a blocking stdin read
             // pending, and dropping the runtime would wait for it forever.
             observer.flush().await;
@@ -421,6 +425,7 @@ async fn run_turn(
     observer: &CliObserver,
     settings: &Settings,
     prompting: Prompting,
+    stdin: &Arc<StdinGate>,
     prompt: String,
     warned: &mut bool,
 ) -> Result<RunOutcome> {
@@ -434,12 +439,12 @@ async fn run_turn(
     // On a terminal, Esc interrupts and a second Ctrl-C exits; the terminal
     // sends keys instead of signals while the mode guard is alive.
     let interactive = if prompting == Prompting::Interactive {
-        TerminalMode::enable().context("could not switch the terminal to key input")?
+        TerminalMode::enable(stdin).context("could not switch the terminal to key input")?
     } else {
         None
     };
     let result = if let Some(_mode) = interactive {
-        let Some(mut keys) = TurnKeyReader::start() else {
+        let Some(mut keys) = TurnKeyReader::start(stdin) else {
             anyhow::bail!("could not start reading terminal keys");
         };
         loop {
@@ -501,6 +506,7 @@ async fn repl(
     agent: &mut Agent<Arc<dyn Provider>>,
     observer: &CliObserver,
     settings: &Settings,
+    stdin: &Arc<StdinGate>,
     warned: &mut bool,
 ) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -544,6 +550,7 @@ async fn repl(
                 observer,
                 settings,
                 Prompting::Interactive,
+                stdin,
                 input.to_owned(),
                 warned,
             )

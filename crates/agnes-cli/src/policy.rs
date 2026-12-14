@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use agnes_agent::{
     Approval, ApprovalPolicy, ApprovalRequest, RequestContext, Text, ToolAccess, ToolPreview,
@@ -11,6 +11,7 @@ use agnes_agent::{
 use async_trait::async_trait;
 
 use crate::config::PermissionMode;
+use crate::keys::StdinGate;
 
 /// Whether the host can ask the user a question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub(crate) struct CliApprovalPolicy {
     mode: PermissionMode,
     prompting: Prompting,
     allowed: Mutex<HashSet<String>>,
+    stdin: Arc<StdinGate>,
 }
 
 impl CliApprovalPolicy {
@@ -37,11 +39,13 @@ impl CliApprovalPolicy {
         mode: PermissionMode,
         prompting: Prompting,
         allowed: impl IntoIterator<Item = String>,
+        stdin: Arc<StdinGate>,
     ) -> Self {
         Self {
             mode,
             prompting,
             allowed: Mutex::new(allowed.into_iter().collect()),
+            stdin,
         }
     }
 
@@ -91,7 +95,14 @@ impl ApprovalPolicy for CliApprovalPolicy {
         }
 
         let prompt = render_request(&request);
-        let decision = match tokio::task::spawn_blocking(move || prompt_user(&prompt)).await {
+        // The turn's Esc reader is also on stdin; the gate pauses it and
+        // restores line editing for the duration of the question.
+        let stdin = Arc::clone(&self.stdin);
+        let decision = match tokio::task::spawn_blocking(move || {
+            stdin.prompt(|| prompt_user(&prompt))
+        })
+        .await
+        {
             Ok(decision) => decision,
             Err(error) => {
                 return Approval::Deny(Text::from(format!("approval prompt failed: {error}")));
@@ -178,7 +189,15 @@ mod tests {
 
     use crate::config::PermissionMode;
 
+    use std::sync::Arc;
+
+    use crate::keys::StdinGate;
+
     use super::{CliApprovalPolicy, Prompting, render_request};
+
+    fn gate() -> Arc<StdinGate> {
+        Arc::new(StdinGate::new())
+    }
 
     fn request<'a>(
         tool: &'a str,
@@ -191,7 +210,8 @@ mod tests {
 
     #[tokio::test]
     async fn plan_mode_allows_read_only_tools() {
-        let policy = CliApprovalPolicy::new(PermissionMode::Plan, Prompting::Interactive, []);
+        let policy =
+            CliApprovalPolicy::new(PermissionMode::Plan, Prompting::Interactive, [], gate());
         let input = json!({"path": "src/lib.rs"});
         let request = request("Read", "read a file", ToolAccess::ReadOnly, &input);
         assert_eq!(
@@ -202,7 +222,8 @@ mod tests {
 
     #[tokio::test]
     async fn plan_mode_denies_mutations() {
-        let policy = CliApprovalPolicy::new(PermissionMode::Plan, Prompting::Interactive, []);
+        let policy =
+            CliApprovalPolicy::new(PermissionMode::Plan, Prompting::Interactive, [], gate());
         let input = json!({"command": "rm -rf target"});
         let request = request("Bash", "run a command", ToolAccess::Mutating, &input);
         assert!(matches!(
@@ -222,7 +243,8 @@ mod tests {
 
     #[tokio::test]
     async fn danger_allows_everything() {
-        let policy = CliApprovalPolicy::new(PermissionMode::Danger, Prompting::Headless, []);
+        let policy =
+            CliApprovalPolicy::new(PermissionMode::Danger, Prompting::Headless, [], gate());
         let input = json!({"command": "rm -rf target"});
         assert_eq!(
             policy
@@ -237,8 +259,12 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_write_trusts_file_tools() {
-        let policy =
-            CliApprovalPolicy::new(PermissionMode::WorkspaceWrite, Prompting::Headless, []);
+        let policy = CliApprovalPolicy::new(
+            PermissionMode::WorkspaceWrite,
+            Prompting::Headless,
+            [],
+            gate(),
+        );
         let input = json!({"path": "src/lib.rs", "content": "x"});
         assert_eq!(
             policy
@@ -253,8 +279,12 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_write_denies_bash_without_a_prompt() {
-        let policy =
-            CliApprovalPolicy::new(PermissionMode::WorkspaceWrite, Prompting::Headless, []);
+        let policy = CliApprovalPolicy::new(
+            PermissionMode::WorkspaceWrite,
+            Prompting::Headless,
+            [],
+            gate(),
+        );
         let input = json!({"command": "cargo test"});
         assert!(matches!(
             policy
@@ -273,6 +303,7 @@ mod tests {
             PermissionMode::WorkspaceWrite,
             Prompting::Headless,
             ["Bash".to_owned()],
+            gate(),
         );
         let input = json!({"command": "cargo test"});
         assert_eq!(
