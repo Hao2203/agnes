@@ -1,6 +1,7 @@
 //! The Agnes command-line harness: a streaming REPL and one-shot runner.
 
 mod config;
+mod keys;
 mod observer;
 mod policy;
 mod provider;
@@ -24,6 +25,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use config::{OutputFormat, Overrides, PermissionMode, Settings};
+use keys::{Interrupt, TerminalMode, TurnKey, TurnKeyReader};
 use observer::{CliObserver, SilentObserver};
 use policy::{CliApprovalPolicy, Prompting};
 use workflows::{WorkflowRunner, WorkflowTool};
@@ -138,6 +140,10 @@ enum WorkflowCommand {
     },
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the composition root reads as one wiring sequence"
+)]
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenvy::dotenv()?;
@@ -220,14 +226,36 @@ async fn main() -> Result<()> {
     let mut warned = false;
     match cli.prompt {
         Some(prompt) => {
-            finish_once(run_turn(&mut agent, &observer, &settings, prompt, &mut warned).await?)?;
+            let outcome = run_turn(
+                &mut agent,
+                &observer,
+                &settings,
+                prompting,
+                prompt,
+                &mut warned,
+            )
+            .await?;
+            finish_once(outcome)?;
         }
         None if cli.print || !std::io::stdin().is_terminal() => {
             let prompt = read_stdin().await?;
-            finish_once(run_turn(&mut agent, &observer, &settings, prompt, &mut warned).await?)?;
+            let outcome = run_turn(
+                &mut agent,
+                &observer,
+                &settings,
+                prompting,
+                prompt,
+                &mut warned,
+            )
+            .await?;
+            finish_once(outcome)?;
         }
         None => {
             repl(&mut agent, &observer, &settings, &mut warned).await?;
+            // Interrupting at the prompt leaves a blocking stdin read
+            // pending, and dropping the runtime would wait for it forever.
+            observer.flush().await;
+            std::process::exit(0);
         }
     }
     observer.flush().await;
@@ -373,8 +401,10 @@ fn absolute(cwd: &Path, path: &Path) -> PathBuf {
 enum RunOutcome {
     /// The turn produced an answer.
     Completed,
-    /// The user interrupted the turn with Ctrl-C.
+    /// The user interrupted the turn, with Esc or Ctrl-C.
     Cancelled,
+    /// The user pressed Ctrl-C twice.
+    Exit,
 }
 
 /// REPL runs continue after a cancelled turn; one-shot runs exit with an error.
@@ -382,6 +412,7 @@ fn finish_once(outcome: RunOutcome) -> Result<()> {
     match outcome {
         RunOutcome::Completed => Ok(()),
         RunOutcome::Cancelled => anyhow::bail!("turn cancelled"),
+        RunOutcome::Exit => anyhow::bail!("interrupted"),
     }
 }
 
@@ -389,6 +420,7 @@ async fn run_turn(
     agent: &mut Agent<Arc<dyn Provider>>,
     observer: &CliObserver,
     settings: &Settings,
+    prompting: Prompting,
     prompt: String,
     warned: &mut bool,
 ) -> Result<RunOutcome> {
@@ -398,16 +430,54 @@ async fn run_turn(
     let context = RequestContext::new().with_cancellation(cancellation.clone());
     let turn = agent.run_turn_with_context(&context, prompt);
     tokio::pin!(turn);
-    let result = tokio::select! {
-        result = &mut turn => result,
-        signal = tokio::signal::ctrl_c() => {
-            signal.context("could not listen for Ctrl-C")?;
-            cancellation.cancel();
-            observer.notice("turn cancelled");
-            // Drive the turn to its rollback before returning to the prompt.
-            let _ = (&mut turn).await;
-            observer.flush().await;
-            return Ok(RunOutcome::Cancelled);
+
+    // On a terminal, Esc interrupts and a second Ctrl-C exits; the terminal
+    // sends keys instead of signals while the mode guard is alive.
+    let interactive = if prompting == Prompting::Interactive {
+        TerminalMode::enable().context("could not switch the terminal to key input")?
+    } else {
+        None
+    };
+    let result = if let Some(_mode) = interactive {
+        let Some(mut keys) = TurnKeyReader::start() else {
+            anyhow::bail!("could not start reading terminal keys");
+        };
+        loop {
+            tokio::select! {
+                result = &mut turn => break result,
+                key = keys.next() => match key {
+                    TurnKey::Cancel => {
+                        cancellation.cancel();
+                        observer.notice("turn cancelled");
+                        // Drive the turn to its rollback before returning
+                        // to the prompt.
+                        let _ = (&mut turn).await;
+                        observer.flush().await;
+                        return Ok(RunOutcome::Cancelled);
+                    }
+                    TurnKey::ArmExit => {
+                        observer.notice("press Ctrl-C again to exit");
+                        observer.flush().await;
+                    }
+                    TurnKey::Exit => {
+                        observer.flush().await;
+                        return Ok(RunOutcome::Exit);
+                    }
+                }
+            }
+        }
+    } else {
+        tokio::select! {
+            result = &mut turn => result,
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("could not listen for Ctrl-C")?;
+                cancellation.cancel();
+                observer.notice("turn cancelled");
+                // Drive the turn to its rollback before returning to the prompt.
+                let _ = (&mut turn).await;
+                observer.flush().await;
+                return Ok(RunOutcome::Cancelled);
+            }
         }
     };
     let result = match result {
@@ -434,18 +504,28 @@ async fn repl(
     warned: &mut bool,
 ) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut interrupt = Interrupt::listen().context("could not listen for Ctrl-C")?;
+    let mut exit_armed = false;
     loop {
         eprint!("> ");
         std::io::stderr()
             .flush()
             .context("could not write the prompt")?;
         let line = tokio::select! {
-            line = lines.next_line() => line.context("could not read stdin")?,
-            signal = tokio::signal::ctrl_c() => {
-                signal.context("could not listen for Ctrl-C")?;
-                observer.notice("interrupted; exiting");
+            line = lines.next_line() => {
+                exit_armed = false;
+                line.context("could not read stdin")?
+            }
+            () = interrupt.next() => {
+                if exit_armed {
+                    observer.notice("exiting");
+                    observer.flush().await;
+                    break;
+                }
+                exit_armed = true;
+                observer.notice("press Ctrl-C again to exit");
                 observer.flush().await;
-                break;
+                continue;
             }
         };
         let Some(line) = line else {
@@ -459,12 +539,22 @@ async fn repl(
                 observer.notice("commands: /exit, /quit, /help");
                 observer.flush().await;
             }
-            _ => match run_turn(agent, observer, settings, input.to_owned(), warned).await {
-                Ok(RunOutcome::Cancelled) => {
-                    observer.notice("turn cancelled");
+            _ => match run_turn(
+                agent,
+                observer,
+                settings,
+                Prompting::Interactive,
+                input.to_owned(),
+                warned,
+            )
+            .await
+            {
+                // `run_turn` already reported a cancellation.
+                Ok(RunOutcome::Cancelled | RunOutcome::Completed) => {}
+                Ok(RunOutcome::Exit) => {
                     observer.flush().await;
+                    break;
                 }
-                Ok(RunOutcome::Completed) => {}
                 Err(error) => {
                     observer.notice(format!("error: {error:#}"));
                     observer.flush().await;

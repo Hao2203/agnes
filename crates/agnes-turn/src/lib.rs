@@ -591,6 +591,11 @@ impl TurnEngine {
     }
 
     fn emit_error(&self, context: &RequestContext, error: &TurnError) {
+        // Cancellation is requested by the caller, which already knows why the
+        // turn stopped. Reporting it here would repeat the host's own notice.
+        if matches!(error, TurnError::Cancelled { .. }) {
+            return;
+        }
         self.emit(
             context,
             &AgentEvent::Error {
@@ -2996,6 +3001,38 @@ mod tests {
 
         assert!(matches!(error, TurnError::Cancelled { .. }));
         assert!(session.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_does_not_emit_an_error_event() {
+        let cancellation = Cancellation::new();
+        let signal = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            signal.cancel();
+        });
+        let provider = SilentProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let prompt = Prompt::try_from("say something").unwrap();
+        let context = RequestContext::new().with_cancellation(cancellation);
+        let observer = RecordingObserver::default();
+        let engine = engine(4).with_observer(Arc::new(observer.clone()));
+
+        let error = engine
+            .run(&provider, &tools, &mut session, &context, None, &prompt)
+            .await
+            .expect_err("cancellation aborts the turn");
+
+        // The caller asked for the cancellation, so it already knows why the
+        // turn stopped; an error event would just repeat the host's notice.
+        assert!(matches!(error, TurnError::Cancelled { .. }));
+        assert!(
+            !observer
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { .. }))
+        );
     }
 
     #[tokio::test]

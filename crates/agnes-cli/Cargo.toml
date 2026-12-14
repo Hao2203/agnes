@@ -22,6 +22,7 @@ clap = { workspace = true }
 dotenvy.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
+rustix = { workspace = true, features = ["event", "termios"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "rt-multi-thread", "signal", "sync"] }
 toml = { workspace = true }

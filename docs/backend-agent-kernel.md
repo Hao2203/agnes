@@ -877,7 +877,7 @@ pub trait TurnObserver: Send + Sync {
 - `tool_timeout` 默认不设；工具自己的上限（如 Bash 120s）与引擎上限取更早者。
 - 取消/超时会 drop 正在执行的工具 future；**工具副作用不回滚**。
 - 工具执行仍默认串行；并行在 K3。
-- CLI 第一次 SIGINT 创建/触发 `Cancellation`，取消当前 turn 并回到 REPL；第二次退出。
+- CLI 在 turn 进行中按 Esc 触发 `Cancellation`，取消当前 turn 并回到 REPL；空闲时第一次 Ctrl-C 提示、第二次退出。
 
 `ToolError` 同时增加 `External { message }`、`Timeout { after_ms }`、`Cancelled`：
 
@@ -974,7 +974,7 @@ impl OpenAiProvider {
 - `WorkflowContext::agent` 的取消继续用 watch/drop；K1 把 `RequestContext` 的取消信号接进去，subagent turn 可被整体取消。`SubagentRequest` 保持可序列化，`RequestContext` 不可序列化，因此 `SubagentRunner::run` 增加 `context: &RequestContext` 参数（或由 `WorkflowContext` 持有并在 runner 内应用）；不要把 context 塞进 `SubagentRequest`。
 - 摘要调用的 usage 通过 `Projection.usage` 计入 turn；引擎为每次摘要调用也发一个 `AgentEvent::Usage`，保证观察者/计费看到的总额与 `TurnResult.usage` 一致。
 - 工作流已有的重试规则保留：失败尝试只有在**没有启动任何非只读工具**时才允许重试（前置文档 Q6）。
-- CLI 的 `--print` 一次性运行和 REPL 都使用默认上下文；REPL 第一次 Ctrl-C 取消当前 turn，第二次退出。
+- CLI 的 `--print` 一次性运行和 REPL 都使用默认上下文；REPL 用 Esc 取消当前 turn，空闲时两次 Ctrl-C 退出。
 - CLI 不为每个请求新增事件；`AgentEvent` 的 NDJSON 契约不变。
 
 ### 8.9 配置出口
@@ -1285,7 +1285,7 @@ impl AgentSpec {
 | retryable | 408/425/429/5xx/transport 分类；stream 见 delta 后不重试；retry_after |
 | 配置出口 | 通过 `AgentSpecBuilder` 设置的 timeout/budget/cap 在引擎上生效 |
 | 共享 client | `with_client` 生效 |
-| workflow/CLI | 取消传播；第一次 Ctrl-C 回 REPL |
+| workflow/CLI | 取消传播；Esc 回 REPL，两次 Ctrl-C 退出 |
 
 **实施状态**：已实施（2026-12-12）。实现记录：
 
@@ -1293,7 +1293,8 @@ impl AgentSpec {
 - `PolicyCapabilities` 按 §5.1 携带 `trace_id`、`cancellation` 与 `deadline`（而非本节表格的概述），`TurnSession::materialize` 与摘要等待同样受取消与截止约束。
 - 工具结果默认上限 64 KiB，按字符边界截断，`ToolCallRecord.truncated` 标注；`TurnBudget` 可分别限制 token 与工具调用次数。
 - 工作流 `SubagentRunner::run` 接收 `&RequestContext`；每次尝试共享 run 的 `Cancellation`，配置 `agent_timeout` 时设置对应 deadline；重试分类复用 `ProviderError::is_retryable()`。
-- CLI 的 `CliApprovalPolicy` 装入 `ToolRegistry` 默认策略；REPL 首次 Ctrl-C 通过 `Cancellation` 取消当前 turn 并回滚，空闲时 Ctrl-C 退出，`--print`/stdin 一次性运行把取消当作错误。
+- CLI 的 `CliApprovalPolicy` 装入 `ToolRegistry` 默认策略；REPL 在 turn 内临时关闭 canonical/echo/ISIG，Esc 通过 `Cancellation` 取消当前 turn 并回滚，首次 Ctrl-C 提示、第二次退出；`--print`/stdin 一次性运行把取消当作错误。
+- 取消是调用方主动请求，因此 `TurnError::Cancelled` 不产生 `AgentEvent::Error`，只追加 `TurnAborted { category: Cancelled }`；宿主自己已有取消提示，事件流不再重复。
 - K2（反应式 `ContextOverflow` 压缩、`RetryingProvider`、prompt 缓存断点等）仍待实施。
 
 ### 11.4 K2 / K3

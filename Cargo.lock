@@ -36,6 +36,7 @@ dependencies = [
  "async-trait",
  "clap",
  "dotenvy",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",
