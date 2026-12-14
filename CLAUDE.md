@@ -40,7 +40,7 @@ CI（`.github/workflows/ci.yml`）会执行 fmt 检查、带 `-D warnings` 的 c
 - **`agnes-agent`**：`Agent` = provider + `AgentSpec` + 持久 `TurnSession`（供 CLI REPL 使用）；`session()` 暴露事件日志与物化历史。`AgentSpec` 是可复用的一次性配置，使用全新内存 session 运行（供工作流使用），持有 `HistoryPolicyHandle`、`ToolRegistry` 及其 `ApprovalPolicy`，并可选携带 `SummarizerHandle`、`context_budget`、`context_window` 与 turn/tool 超时、结果上限、`TurnBudget`。`run_turn_with_context` / `run_once_with_context` 接收宿主 `RequestContext`。结构化输出用 `schemars` 生成 JSON Schema，并允许一次修复轮（两轮 usage 合并）。
 - **`agnes-workflow`**：`WorkflowContext` 依据 `AgentSpec` 运行隔离子代理，支持限制、有界 `pipeline` 扇出、取消、重试/退避、统计和事件。`agent` 经由 `SubagentRunner` 接缝（默认 `AgentSpecRunner`），每次尝试把 run 的 `Cancellation` 与 `agent_timeout` 作为 `RequestContext` 传给子代理；重试分类复用 `ProviderError::is_retryable()`。仅当没有非只读工具启动过才会重试失败的尝试，因为重试会重新运行该轮。这里还包含作者接口——`Workflow`/`ErasedWorkflow`、`WorkflowRegistry`——以及只写的 `RunLog`（`run.json` + `events.jsonl`，用 `jiff` 打时间戳）。
 - **`agnes-workflow-preset`**：本仓库的预设工作流，以及显式的 `register_all(&mut WorkflowRegistry)` 入口。内置 `review-files`；新预设加在这里。
-- **`agnes-cli`**：组合根。`main.rs` 组装 provider、工具、审批策略、观察者、agent 和工作流注册表；`workflows.rs` 持有 `WorkflowRunner` 和主 agent 的 `Workflow` 工具（仅在 `--workflows` 时注册）；`config.rs` 持有分层配置；`provider.rs` 把环境映射到后端；`policy.rs` 的 `CliApprovalPolicy` 按 `ToolAccess` 实现权限模式并在提示中显示工具描述与访问级别；`observer.rs` 通过无界 channel 把事件转发给渲染任务（带有显式 flush 屏障）。REPL 在 turn 内临时切换终端按键模式：Esc 取消当前 turn（`Cancellation`），空闲时第一次 Ctrl-C 提示、第二次退出；审批提示通过共享 stdin gate 暂停按键读取并临时恢复行编辑；`--print`/stdin 一次性运行把取消当作错误退出。
+- **`agnes-cli`**：组合根。`main.rs` 组装 provider、工具、审批策略、观察者、agent 和工作流注册表；`workflows.rs` 持有 `WorkflowRunner` 和主 agent 的 `Workflow` 工具（仅在 `--workflows` 时注册）；`config.rs` 持有分层配置；`provider.rs` 把环境映射到后端；`policy.rs` 的 `CliApprovalPolicy` 按 `ToolAccess` 实现权限模式，经 `Prompter` 询问（终端 UI 或 stdin）并在提示中显示工具描述与访问级别；`observer.rs` 把事件转发给渲染任务或 TUI。交互式 text 会话默认使用 `tui.rs` 的 ratatui 全屏界面（转录区、输入行、状态栏）：turn 事件经 channel 送达终端线程，审批以居中模态框等待 `[y]` 本次 / `[s]` 本会话 / `[n]` 拒绝，Esc 取消当前 turn（`Cancellation`），空闲时第一次 Ctrl-C 提示、第二次退出。`keys.rs` 的行 REPL 保留给 `--output-format json/stream-json`：在 turn 内临时切换终端按键模式，审批提示通过共享 stdin gate 暂停按键读取并临时恢复行编辑；`--print`/stdin 一次性运行把取消当作错误退出。
 
 ### 值得了解的轮次语义
 
@@ -57,7 +57,7 @@ CI（`.github/workflows/ci.yml`）会执行 fmt 检查、带 `-D warnings` 的 c
 - Anthropic：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`、`ANTHROPIC_CUSTOM_HEADERS`。
 - OpenAI 兼容：`OPENAI_API_KEY`（可选，用于本地服务器）、`OPENAI_BASE_URL`（默认 `https://api.openai.com/v1`）、`OPENAI_MODEL`（除非设置了 `AGNES_MODEL`，否则必填）、`OPENAI_CUSTOM_HEADERS`。
 - 权限模式：`plan`/`read-only` 拒绝变更类工具；`workspace-write` 自动允许 `Write`/`Edit`，其余会询问；`danger` 允许一切。无头运行（`--print` 或非 TTY stdin）无法提示，因此其他变更类工具需要 `--allow-tool NAME` 或 `danger`。
-- 输出格式：`text`（默认）、`json`（一个轮次结果对象）、`stream-json`（每行一个 NDJSON 事件）。
+- 输出格式：`text`（默认）、`json`（一个轮次结果对象）、`stream-json`（每行一个 NDJSON 事件）。交互式 text 会话进入全屏 TUI；其他格式沿用行式 REPL。
 - 工作流：`agnes workflow list [--json]` 和 `agnes workflow run NAME [--args JSON | --args-file FILE] [--json]`。运行日志写入 `--run-dir` / `AGNES_RUN_DIR`（默认 `.agnes/runs`，已 gitignore）。主 agent 的 `Workflow` 工具默认关闭，除非设置 `--workflows`（或项目文件中的 `workflows = true`）；每次运行需要一次工具审批。
 
 ## 设计文档

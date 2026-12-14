@@ -1294,6 +1294,7 @@ impl AgentSpec {
 - 工具结果默认上限 64 KiB，按字符边界截断，`ToolCallRecord.truncated` 标注；`TurnBudget` 可分别限制 token 与工具调用次数。
 - 工作流 `SubagentRunner::run` 接收 `&RequestContext`；每次尝试共享 run 的 `Cancellation`，配置 `agent_timeout` 时设置对应 deadline；重试分类复用 `ProviderError::is_retryable()`。
 - CLI 的 `CliApprovalPolicy` 装入 `ToolRegistry` 默认策略；REPL 在 turn 内临时关闭 canonical/echo/ISIG，Esc 通过 `Cancellation` 取消当前 turn 并回滚，首次 Ctrl-C 提示、第二次退出；审批提示通过共享的 stdin gate 暂停按键读取并临时恢复行编辑，避免按键线程吞掉用户回答；`--print`/stdin 一次性运行把取消当作错误。
+- CLI 交互式 text 会话改用 ratatui 全屏 TUI（`tui.rs`，2026-12-14）：终端线程独占 raw mode / alternate screen，渲染转录区、输入行、状态栏并读取按键；turn 循环经 channel 接收 `Submit`/`Interrupt`/`Exit`，观察者与 `UiPrompter` 把事件送回终端线程。审批以居中模态框显示工具、访问级别、描述与参数，`[y]/[s]/[n]` 的答案经 oneshot 直接回到 `ApprovalPolicy::decide`，因此 turn 等待审批时提示必然可见；Esc 取消、空闲两次 Ctrl-C 退出与行式 REPL 一致。`--output-format json/stream-json` 仍使用 `keys.rs` 的行式路径。
 - 取消是调用方主动请求，因此 `TurnError::Cancelled` 不产生 `AgentEvent::Error`，只追加 `TurnAborted { category: Cancelled }`；宿主自己已有取消提示，事件流不再重复。
 - K2（反应式 `ContextOverflow` 压缩、`RetryingProvider`、prompt 缓存断点等）仍待实施。
 

@@ -5,6 +5,7 @@ mod keys;
 mod observer;
 mod policy;
 mod provider;
+mod tui;
 mod workflows;
 
 use std::io::{IsTerminal, Write as _};
@@ -26,8 +27,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use config::{OutputFormat, Overrides, PermissionMode, Settings};
 use keys::{Interrupt, StdinGate, TerminalMode, TurnKey, TurnKeyReader};
-use observer::{CliObserver, SilentObserver};
-use policy::{CliApprovalPolicy, Prompting};
+use observer::{CliObserver, MainObserver, SilentObserver};
+use policy::{CliApprovalPolicy, Prompter, Prompting, StdinPrompter};
+use tui::{UiObserver, UiPrompter};
 use workflows::{WorkflowRunner, WorkflowTool};
 
 /// Command-line options for the Agnes agent.
@@ -167,13 +169,30 @@ async fn main() -> Result<()> {
         Prompting::Headless
     };
     let stdin = Arc::new(StdinGate::new());
+    // The full-screen UI replaces the line REPL for an interactive text
+    // session; one-shot, JSON, and subcommand runs keep the streaming path.
+    let use_tui = cli.command.is_none()
+        && cli.prompt.is_none()
+        && prompting == Prompting::Interactive
+        && settings.output_format == OutputFormat::Text;
+    let channels = use_tui.then(tui::channels);
+    let (observer, prompter): (MainObserver, Arc<dyn Prompter>) = match &channels {
+        Some((channels, _, _)) => (
+            MainObserver::Ui(UiObserver::new(channels.events.clone())),
+            Arc::new(UiPrompter::new(channels.events.clone())),
+        ),
+        None => (
+            MainObserver::Cli(CliObserver::spawn(settings.output_format)),
+            Arc::new(StdinPrompter::new(Arc::clone(&stdin))),
+        ),
+    };
     let policy = Arc::new(CliApprovalPolicy::new(
         settings.permission_mode,
         prompting,
         cli.allow_tools.clone(),
-        Arc::clone(&stdin),
+        prompter,
     ));
-    let observer = Arc::new(CliObserver::spawn(settings.output_format));
+    let observer = Arc::new(observer);
     observer.on_event(
         &RequestContext::new(),
         &AgentEvent::session_started(format!("local-{}", std::process::id()), model.as_str()),
@@ -253,6 +272,11 @@ async fn main() -> Result<()> {
             )
             .await?;
             finish_once(outcome)?;
+        }
+        None if use_tui => {
+            let (channels, events, commands) =
+                channels.expect("the terminal UI channels are created in terminal mode");
+            tui::run(agent, model.as_str().to_owned(), channels, events, commands).await?;
         }
         None => {
             repl(&mut agent, &observer, &settings, &stdin, &mut warned).await?;
@@ -422,7 +446,7 @@ fn finish_once(outcome: RunOutcome) -> Result<()> {
 
 async fn run_turn(
     agent: &mut Agent<Arc<dyn Provider>>,
-    observer: &CliObserver,
+    observer: &MainObserver,
     settings: &Settings,
     prompting: Prompting,
     stdin: &Arc<StdinGate>,
@@ -504,7 +528,7 @@ async fn run_turn(
 
 async fn repl(
     agent: &mut Agent<Arc<dyn Provider>>,
-    observer: &CliObserver,
+    observer: &MainObserver,
     settings: &Settings,
     stdin: &Arc<StdinGate>,
     warned: &mut bool,
@@ -592,7 +616,7 @@ fn load_skills(directories: &[PathBuf]) -> Result<SkillSet> {
     SkillSet::discover_all(directories).context("could not load skills")
 }
 
-fn warn_if_context_is_large(observer: &CliObserver, settings: &Settings, warned: &mut bool) {
+fn warn_if_context_is_large(observer: &MainObserver, settings: &Settings, warned: &mut bool) {
     if *warned || settings.context_window == 0 {
         return;
     }

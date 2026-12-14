@@ -22,6 +22,60 @@ pub(crate) enum Prompting {
     Headless,
 }
 
+/// One approval question, ready to show.
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovalView {
+    /// Tool that wants to run.
+    pub(crate) tool: String,
+    /// What the tool does to the workspace.
+    pub(crate) access: ToolAccess,
+    /// Description, preview, and arguments, already rendered.
+    pub(crate) body: String,
+}
+
+/// The user's answer to an approval question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// Allow this call.
+    Once,
+    /// Allow this tool for the rest of the session.
+    Session,
+    /// Refuse the call.
+    Deny,
+}
+
+/// Asks the user whether a tool may run.
+///
+/// The terminal UI answers through its own event loop; the line REPL reads
+/// stdin. The policy only awaits the answer.
+#[async_trait]
+pub(crate) trait Prompter: std::fmt::Debug + Send + Sync {
+    async fn prompt(&self, view: ApprovalView) -> Decision;
+}
+
+/// Asks on stdin with the turn's key reader paused.
+#[derive(Debug)]
+pub(crate) struct StdinPrompter {
+    gate: Arc<StdinGate>,
+}
+
+impl StdinPrompter {
+    pub(crate) fn new(gate: Arc<StdinGate>) -> Self {
+        Self { gate }
+    }
+}
+
+#[async_trait]
+impl Prompter for StdinPrompter {
+    async fn prompt(&self, view: ApprovalView) -> Decision {
+        let gate = Arc::clone(&self.gate);
+        match tokio::task::spawn_blocking(move || gate.prompt(|| ask_user(&view.body))).await {
+            Ok(decision) => decision,
+            Err(_) => Decision::Deny,
+        }
+    }
+}
+
 /// Applies the CLI permission mode, prompting when the mode requires it.
 ///
 /// The policy decides by the tool's declared [`ToolAccess`], so a mutating
@@ -31,7 +85,7 @@ pub(crate) struct CliApprovalPolicy {
     mode: PermissionMode,
     prompting: Prompting,
     allowed: Mutex<HashSet<String>>,
-    stdin: Arc<StdinGate>,
+    prompter: Arc<dyn Prompter>,
 }
 
 impl CliApprovalPolicy {
@@ -39,13 +93,13 @@ impl CliApprovalPolicy {
         mode: PermissionMode,
         prompting: Prompting,
         allowed: impl IntoIterator<Item = String>,
-        stdin: Arc<StdinGate>,
+        prompter: Arc<dyn Prompter>,
     ) -> Self {
         Self {
             mode,
             prompting,
             allowed: Mutex::new(allowed.into_iter().collect()),
-            stdin,
+            prompter,
         }
     }
 
@@ -94,20 +148,12 @@ impl ApprovalPolicy for CliApprovalPolicy {
             )));
         }
 
-        let prompt = render_request(&request);
-        // The turn's Esc reader is also on stdin; the gate pauses it and
-        // restores line editing for the duration of the question.
-        let stdin = Arc::clone(&self.stdin);
-        let decision = match tokio::task::spawn_blocking(move || {
-            stdin.prompt(|| prompt_user(&prompt))
-        })
-        .await
-        {
-            Ok(decision) => decision,
-            Err(error) => {
-                return Approval::Deny(Text::from(format!("approval prompt failed: {error}")));
-            }
+        let view = ApprovalView {
+            tool: tool.to_owned(),
+            access: request.access,
+            body: render_request(&request),
         };
+        let decision = self.prompter.prompt(view).await;
         match decision {
             Decision::Once => Approval::Allow,
             Decision::Session => {
@@ -119,14 +165,7 @@ impl ApprovalPolicy for CliApprovalPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Decision {
-    Once,
-    Session,
-    Deny,
-}
-
-fn prompt_user(prompt: &str) -> Decision {
+fn ask_user(prompt: &str) -> Decision {
     let mut stderr = std::io::stderr();
     let _ = writeln!(stderr, "{prompt}");
     let _ = write!(stderr, "Allow? [y] once / [s] session / [n] deny: ");
@@ -190,13 +229,70 @@ mod tests {
     use crate::config::PermissionMode;
 
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::keys::StdinGate;
+    use async_trait::async_trait;
 
-    use super::{CliApprovalPolicy, Prompting, render_request};
+    use super::{ApprovalView, CliApprovalPolicy, Decision, Prompter, Prompting, render_request};
 
-    fn gate() -> Arc<StdinGate> {
-        Arc::new(StdinGate::new())
+    /// Approves every question, so tests never touch stdin.
+    #[derive(Debug)]
+    struct Approve;
+
+    #[async_trait]
+    impl Prompter for Approve {
+        async fn prompt(&self, _view: ApprovalView) -> Decision {
+            Decision::Once
+        }
+    }
+
+    fn gate() -> Arc<dyn Prompter> {
+        Arc::new(Approve)
+    }
+
+    /// Answers "allow for this session" and counts how often it is asked.
+    #[derive(Debug, Default)]
+    struct SessionGate {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Prompter for SessionGate {
+        async fn prompt(&self, _view: ApprovalView) -> Decision {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Decision::Session
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_answer_skips_the_next_question() {
+        let prompter = Arc::new(SessionGate::default());
+        let policy = CliApprovalPolicy::new(
+            PermissionMode::WorkspaceWrite,
+            Prompting::Interactive,
+            [],
+            Arc::clone(&prompter) as Arc<dyn Prompter>,
+        );
+        let input = json!({"command": "cargo test"});
+        assert_eq!(
+            policy
+                .decide(
+                    &RequestContext::new(),
+                    request("Bash", "run a command", ToolAccess::Mutating, &input),
+                )
+                .await,
+            Approval::AllowForSession
+        );
+        assert_eq!(
+            policy
+                .decide(
+                    &RequestContext::new(),
+                    request("Bash", "run a command", ToolAccess::Mutating, &input),
+                )
+                .await,
+            Approval::Allow
+        );
+        assert_eq!(prompter.calls.load(Ordering::Relaxed), 1);
     }
 
     fn request<'a>(

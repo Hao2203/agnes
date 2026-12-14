@@ -8,6 +8,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::OutputFormat;
+use crate::tui::UiObserver;
 
 enum SinkItem {
     Event(AgentEvent),
@@ -35,6 +36,58 @@ pub(crate) struct CliObserver {
     sender: mpsc::UnboundedSender<SinkItem>,
     saw_delta: Arc<AtomicBool>,
     input_tokens: Arc<AtomicU32>,
+}
+
+/// Where the main agent's output goes: the terminal UI or the streaming CLI.
+#[derive(Debug, Clone)]
+pub(crate) enum MainObserver {
+    /// Full-screen terminal UI.
+    Ui(UiObserver),
+    /// Streamed lines and text.
+    Cli(CliObserver),
+}
+
+impl MainObserver {
+    /// Clears the per-turn "streamed text" state.
+    pub(crate) fn begin_turn(&self) {
+        if let Self::Cli(observer) = self {
+            observer.begin_turn();
+        }
+    }
+
+    /// The input-token count reported by the most recent provider response.
+    ///
+    /// The terminal UI shows this in its header instead of exposing it.
+    pub(crate) fn input_tokens(&self) -> u32 {
+        match self {
+            Self::Cli(observer) => observer.input_tokens(),
+            Self::Ui(_) => 0,
+        }
+    }
+
+    /// Queues a line for the user.
+    pub(crate) fn notice(&self, message: impl Into<String>) {
+        match self {
+            Self::Cli(observer) => observer.notice(message),
+            Self::Ui(observer) => observer.notice(message),
+        }
+    }
+
+    /// Waits until every queued event has been written.
+    pub(crate) async fn flush(&self) {
+        if let Self::Cli(observer) = self {
+            observer.flush().await;
+        }
+    }
+}
+
+impl TurnObserver for MainObserver {
+    fn on_event(&self, context: &RequestContext, event: &AgentEvent) {
+        match self {
+            Self::Cli(observer) => observer.on_event(context, event),
+            Self::Ui(observer) => observer.on_event(context, event),
+        }
+    }
 }
 
 impl CliObserver {
