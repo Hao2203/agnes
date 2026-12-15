@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agnes_agent::{
-    Agent, AgentConfig, AgentError, AgentEvent, AgentFactory, Cancellation, KernelAgentFactory,
-    Prompt, RequestContext, SubagentConfig, SystemOverride, TurnCall, TurnError, TurnSession,
+    Agent, AgentConfig, AgentEvent, AgentFactory, Cancellation, KernelAgentFactory, Prompt,
+    RequestContext, SubagentConfig, SystemOverride, TurnCall, TurnSession,
 };
 use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 use futures_util::stream::{self, StreamExt};
@@ -132,27 +132,6 @@ struct Started {
 struct Applied {
     started: Started,
     agent: Agent,
-}
-
-/// Builds the request context for one subagent attempt.
-///
-/// Every attempt runs under the run's cancellation signal, so cancelling the
-/// workflow also cancels the turns it spawned, and under a fresh deadline when
-/// [`WorkflowLimits::agent_timeout`] is set.
-#[derive(Clone)]
-struct CallContext {
-    cancellation: Cancellation,
-    timeout: Option<Duration>,
-}
-
-impl CallContext {
-    fn context(&self) -> RequestContext {
-        let context = RequestContext::new().with_cancellation(self.cancellation.clone());
-        match self.timeout {
-            Some(timeout) => context.with_deadline(Instant::now() + timeout),
-            None => context,
-        }
-    }
 }
 
 impl WorkflowContext {
@@ -294,11 +273,13 @@ impl WorkflowContext {
     /// once.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
         let Applied { started, agent } = self.begin(opts).await?;
-        let call = self.call_context();
+        let cancellation = self.inner.cancellation.clone();
         let turn = move |saw_tool: Arc<AtomicBool>| {
             let agent = agent.clone();
             let prompt = prompt.clone();
-            let context = call.context();
+            // The attempt timeout is owned by the outer wall-clock timer; the
+            // request context carries cancellation only.
+            let context = RequestContext::new().with_cancellation(cancellation.clone());
             async move {
                 let mut session = TurnSession::in_memory();
                 let result = agent
@@ -333,11 +314,11 @@ impl WorkflowContext {
         T: DeserializeOwned + JsonSchema,
     {
         let Applied { started, agent } = self.begin(opts).await?;
-        let call = self.call_context();
+        let cancellation = self.inner.cancellation.clone();
         let turn = move |saw_tool: Arc<AtomicBool>| {
             let agent = agent.clone();
             let prompt = prompt.clone();
-            let context = call.context();
+            let context = RequestContext::new().with_cancellation(cancellation.clone());
             async move {
                 let mut session = TurnSession::in_memory();
                 let structured = agent
@@ -411,13 +392,6 @@ impl WorkflowContext {
         Ok(results)
     }
 
-    fn call_context(&self) -> CallContext {
-        CallContext {
-            cancellation: self.inner.cancellation.clone(),
-            timeout: self.inner.limits.agent_timeout,
-        }
-    }
-
     async fn begin(&self, opts: AgentOpts) -> Result<Applied, AgentCallError> {
         let AgentOpts {
             label,
@@ -468,16 +442,8 @@ impl WorkflowContext {
                 result = self.with_timeout(make_turn(Arc::clone(&saw_tool))) => result,
                 () = self.inner.cancellation.cancelled() => Err(AgentCallError::Cancelled),
             };
-            // The turn shares this attempt's deadline, so it may report the
-            // expiry itself before the outer timer fires. Both describe one
-            // exceeded attempt, and the caller sees the run-level timeout.
             let outcome = match outcome {
                 Err(_) if self.is_cancelled() => Err(AgentCallError::Cancelled),
-                Err(error)
-                    if self.inner.limits.agent_timeout.is_some() && is_turn_deadline(&error) =>
-                {
-                    Err(self.timeout_error())
-                }
                 other => other,
             };
             match outcome {
@@ -731,18 +697,6 @@ fn record_tool_start(saw_tool: &AtomicBool, event: &AgentEvent) {
     }
 }
 
-/// Whether `error` is a turn that observed this attempt's deadline.
-///
-/// Structured calls wrap the turn error in [`AgentError`], so both shapes
-/// name the same underlying expiry.
-fn is_turn_deadline(error: &AgentCallError) -> bool {
-    matches!(
-        error,
-        AgentCallError::Turn(TurnError::DeadlineExceeded { .. })
-            | AgentCallError::Agent(AgentError::Turn(TurnError::DeadlineExceeded { .. }))
-    )
-}
-
 impl fmt::Debug for WorkflowContext {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -757,6 +711,7 @@ impl fmt::Debug for WorkflowContext {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use agnes_agent::{
@@ -899,7 +854,7 @@ mod tests {
             _request: CompletionRequest<'_>,
         ) -> Result<CompletionResponse, ProviderError> {
             tokio::time::sleep(Duration::from_secs(30)).await;
-            unreachable!("the attempt deadline expires before the answer arrives")
+            unreachable!("the attempt timeout expires before the answer arrives")
         }
 
         fn model(&self) -> &ModelId {
@@ -975,5 +930,98 @@ mod tests {
             context.is_cancelled(),
             "cancelling through the subagent context reaches the run"
         );
+    }
+
+    struct DeadlineProbe(Arc<std::sync::atomic::AtomicBool>);
+
+    #[async_trait]
+    impl Tool for DeadlineProbe {
+        fn name(&self) -> &'static str {
+            "DeadlineProbe"
+        }
+
+        fn description(&self) -> &'static str {
+            "records whether the request context carried a deadline"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn access(&self) -> ToolAccess {
+            ToolAccess::ReadOnly
+        }
+
+        async fn call(&self, context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
+            self.0.store(context.deadline().is_some(), Ordering::SeqCst);
+            Ok(Text::from("probed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_timeout_is_not_forwarded_as_a_request_deadline() {
+        let saw_deadline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spec = AgentConfig::builder()
+            .with_tools([DeadlineProbe(Arc::clone(&saw_deadline))])
+            .build()
+            .expect("the spec builds");
+        let provider = MockProvider::with_responses([
+            tool_use_response("c1", "DeadlineProbe"),
+            text_response("done"),
+        ]);
+        let context = WorkflowContext::new(
+            Arc::new(provider),
+            spec,
+            WorkflowLimits::default().with_agent_timeout(Duration::from_secs(10)),
+        );
+
+        let value = context
+            .agent(
+                Prompt::try_from("hi").expect("the prompt is valid"),
+                AgentOpts::new(),
+            )
+            .await
+            .expect("the call completes");
+        assert_eq!(value, "done");
+        assert!(
+            !saw_deadline.load(Ordering::SeqCst),
+            "agent_timeout must stay owned by the outer wall-clock timer"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_engine_turn_timeout_is_reported_as_a_turn_error_without_retry() {
+        use agnes_agent::TurnError;
+
+        let spec = AgentConfig::builder()
+            .with_turn_timeout(Duration::from_millis(5))
+            .build()
+            .expect("the spec builds");
+        let provider = Arc::new(SlowProvider {
+            model: ModelId::try_from("slow").expect("the test model id is valid"),
+        });
+        let context = WorkflowContext::new(
+            provider,
+            spec,
+            WorkflowLimits::default()
+                .with_max_attempts(2)
+                .with_agent_timeout(Duration::from_secs(10)),
+        );
+
+        let error = context
+            .agent(
+                Prompt::try_from("hi").expect("the prompt is valid"),
+                AgentOpts::new(),
+            )
+            .await
+            .expect_err("the engine turn timeout fires");
+        assert!(
+            matches!(
+                error,
+                AgentCallError::Turn(TurnError::DeadlineExceeded { .. })
+            ),
+            "got {error}"
+        );
+        assert_eq!(context.stats().retries, 0);
     }
 }

@@ -93,6 +93,9 @@ impl AgentConfig {
     }
 
     /// The active-time limit for one turn, if one is enforced.
+    ///
+    /// Consumer pauses do not count against this limit. It is independent of
+    /// any host-level wall-clock timeout.
     #[must_use]
     pub fn turn_timeout(&self) -> Option<Duration> {
         self.turn.turn_timeout()
@@ -263,6 +266,8 @@ impl AgentConfigBuilder {
     }
 
     /// Sets the active-time limit for one turn.
+    ///
+    /// Consumer pauses do not count against this limit.
     #[must_use]
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn = self.turn.with_turn_timeout(timeout);
