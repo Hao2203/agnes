@@ -16,22 +16,10 @@ use futures_util::StreamExt;
 
 use crate::downstream::{USAGE_KIND, UsagePayload};
 use crate::policy::{
-    ContextError, CurrentTurn, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
-    ProjectedSource, ProjectionMode, RestoreRequest, SeqRange, SummarizerHandle,
-    history_from_projection, validate_projection,
+    ContextError, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities, RestoreRequest,
+    SummarizerHandle,
 };
-
-/// The effect of one materialization.
-pub(crate) struct Materialized {
-    /// Usage spent by the policy (for example, a summary call).
-    pub usage: Usage,
-    /// Event ranges the policy replaced.
-    pub superseded: Vec<SeqRange>,
-    /// Last sequence covered by a summary.
-    pub summarized_through: Option<Seq>,
-    /// Number of downstream events appended.
-    pub appended: usize,
-}
+use crate::projection::{self, Materialized};
 
 /// A session's event store and materialized history.
 ///
@@ -98,24 +86,12 @@ impl TurnSession {
         writer: EventWriterHandle,
         policy: HistoryPolicyHandle,
     ) -> Result<Self, ContextError> {
-        let latest = reader.latest_seq().await.map_err(ContextError::from)?;
-        let projection = policy
-            .restore(
-                &reader,
-                RestoreRequest {
-                    turn_start: Seq::from(latest.get() + 1),
-                    through: None,
-                    trace_id: "",
-                },
-            )
-            .await?;
-        validate_projection(&projection, latest, None, ProjectionMode::Restore)?;
-        let last_input_tokens = latest_input_tokens(&reader).await;
+        let restored = restore_read_model(&reader, &policy).await?;
         Ok(Self {
-            history: history_from_projection(projection),
+            history: restored.history,
             reader,
             writer,
-            last_input_tokens,
+            last_input_tokens: restored.last_input_tokens,
             _not_sync: PhantomData,
         })
     }
@@ -127,20 +103,9 @@ impl TurnSession {
     /// Returns [`ContextError`] when the log cannot be read or the policy
     /// returns an invalid projection.
     pub async fn reload(&mut self, policy: &HistoryPolicyHandle) -> Result<(), ContextError> {
-        let latest = self.reader.latest_seq().await.map_err(ContextError::from)?;
-        let projection = policy
-            .restore(
-                &self.reader,
-                RestoreRequest {
-                    turn_start: Seq::from(latest.get() + 1),
-                    through: None,
-                    trace_id: "",
-                },
-            )
-            .await?;
-        validate_projection(&projection, latest, None, ProjectionMode::Restore)?;
-        self.history = history_from_projection(projection);
-        self.last_input_tokens = latest_input_tokens(&self.reader).await;
+        let restored = restore_read_model(&self.reader, policy).await?;
+        self.history = restored.history;
+        self.last_input_tokens = restored.last_input_tokens;
         Ok(())
     }
 
@@ -150,16 +115,21 @@ impl TurnSession {
         &self.history
     }
 
-    /// The event reader.
+    /// The event reader, for crate-internal diagnostics and tests.
+    #[cfg(test)]
     #[must_use]
-    pub fn reader(&self) -> &EventReaderHandle {
+    pub(crate) fn reader(&self) -> &EventReaderHandle {
         &self.reader
     }
 
-    /// The event writer.
-    #[must_use]
-    pub fn writer(&self) -> &EventWriterHandle {
-        &self.writer
+    /// Reads the latest event sequence from the log.
+    pub(crate) async fn latest_seq(&mut self) -> Result<Seq, agnes_history::EventLogError> {
+        self.reader.latest_seq().await
+    }
+
+    /// Flushes the event writer to its persistence boundary.
+    pub(crate) async fn flush(&mut self) -> Result<(), agnes_history::EventLogError> {
+        self.writer.flush().await
     }
 
     /// Consumes the session and returns its read model.
@@ -179,81 +149,26 @@ impl TurnSession {
         request: MaterializeRequest<'_>,
         context: &RequestContext,
         deadline: Option<Instant>,
-    ) -> Result<Materialized, ContextError> {
-        let latest = self.reader.latest_seq().await.map_err(ContextError::from)?;
-        let projection = policy
-            .materialize(
-                &self.history,
-                &self.reader,
-                request,
-                PolicyCapabilities {
-                    summarizer,
-                    trace_id: context.trace_id().map_or("", Text::as_str),
-                    cancellation: context.cancellation(),
-                    deadline,
-                },
-            )
-            .await?;
-        let turn_start = request.turn_start;
-        let messages: Vec<(Seq, agnes_message::Message)> = self
-            .history
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry.source {
-                EntrySource::Event(seq) if seq > turn_start => Some((seq, entry.message.clone())),
-                _ => None,
-            })
-            .collect();
-        validate_projection(
-            &projection,
-            latest,
-            Some(&CurrentTurn {
-                turn_start,
-                messages: &messages,
-            }),
-            ProjectionMode::Materialize,
-        )?;
-
-        // Validation passed: the appended facts are safe to write. Their
-        // sequence numbers are assigned here and resolved into the entries.
-        let mut appended_seqs = Vec::with_capacity(projection.appended.len());
-        for event in projection.appended {
-            let seq = self
-                .writer
-                .append(agnes_history::Event::Downstream(event))
-                .await
-                .map_err(ContextError::from)?;
-            appended_seqs.push(seq);
-        }
-        let entries = projection
-            .entries
-            .into_iter()
-            .map(|entry| HistoryEntry {
-                source: match entry.source {
-                    ProjectedSource::Event(seq) => EntrySource::Event(seq),
-                    ProjectedSource::Downstream(seq) => EntrySource::Downstream(seq),
-                    ProjectedSource::Appended(index) => {
-                        EntrySource::Downstream(appended_seqs[index])
-                    }
-                },
-                message: entry.message,
-            })
-            .collect::<Vec<_>>();
-        let mut through = projection.materialized_through;
-        if let (Some(first), Some(last)) = (appended_seqs.first(), appended_seqs.last()) {
-            if first.get() == through.get() + 1 {
-                through = *last;
-            }
-        }
-        self.history = History::from_entries(entries, Some(through));
-        self.history
-            .set_summarized_through(projection.summarized_through);
-        Ok(Materialized {
-            usage: projection.usage,
-            superseded: projection.superseded,
-            summarized_through: projection.summarized_through,
-            appended: appended_seqs.len(),
-        })
+    ) -> Result<Option<Materialized>, ContextError> {
+        let applied = projection::apply(
+            policy,
+            &self.history,
+            &self.reader,
+            &self.writer,
+            request,
+            PolicyCapabilities {
+                summarizer,
+                trace_id: context.trace_id().map_or("", Text::as_str),
+                cancellation: context.cancellation(),
+                deadline,
+            },
+        )
+        .await?;
+        let Some(applied) = applied else {
+            return Ok(None);
+        };
+        self.history = applied.history;
+        Ok(Some(applied.receipt))
     }
 
     /// Records the input tokens reported by the latest provider response.
@@ -298,6 +213,33 @@ impl TurnSession {
     }
 }
 
+struct RestoredReadModel {
+    history: History,
+    last_input_tokens: Option<u64>,
+}
+
+async fn restore_read_model(
+    reader: &EventReaderHandle,
+    policy: &HistoryPolicyHandle,
+) -> Result<RestoredReadModel, ContextError> {
+    let latest = reader.latest_seq().await.map_err(ContextError::from)?;
+    let projection = policy
+        .restore(
+            reader,
+            RestoreRequest {
+                turn_start: Seq::from(latest.get() + 1),
+                through: None,
+                trace_id: "",
+            },
+        )
+        .await?;
+    let history = projection::restore_history(projection, latest)?;
+    Ok(RestoredReadModel {
+        history,
+        last_input_tokens: latest_input_tokens(reader).await,
+    })
+}
+
 async fn latest_input_tokens(reader: &EventReaderHandle) -> Option<u64> {
     let mut stream = reader.stream_reverse(None).await.ok()?;
     while let Some(item) = stream.next().await {
@@ -332,8 +274,8 @@ mod tests {
 
     use super::TurnSession;
     use crate::policy::{
-        ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
-        RawHistoryPolicy, RestoreRequest,
+        ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeOutcome, MaterializeRequest,
+        PolicyCapabilities, RawHistoryPolicy, RestoreRequest,
     };
 
     fn user(text: &str) -> Message {
@@ -387,7 +329,7 @@ mod tests {
             _reader: &agnes_history::EventReaderHandle,
             _request: MaterializeRequest<'_>,
             _capabilities: PolicyCapabilities<'_>,
-        ) -> impl std::future::Future<Output = Result<crate::policy::Projection, ContextError>> + Send
+        ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
         {
             std::future::ready(Err(ContextError::Policy {
                 message: Text::from("materialize failed"),
@@ -415,7 +357,7 @@ mod tests {
             _reader: &agnes_history::EventReaderHandle,
             _request: MaterializeRequest<'_>,
             _capabilities: PolicyCapabilities<'_>,
-        ) -> impl std::future::Future<Output = Result<crate::policy::Projection, ContextError>> + Send
+        ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
         {
             std::future::ready(Err(ContextError::Policy {
                 message: Text::from("materialize failed"),
@@ -527,14 +469,14 @@ mod tests {
             reader: &agnes_history::EventReaderHandle,
             request: MaterializeRequest<'_>,
             _capabilities: crate::policy::PolicyCapabilities<'_>,
-        ) -> impl std::future::Future<Output = Result<crate::policy::Projection, ContextError>> + Send
+        ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
         {
             let reader = reader.clone();
             let turn_start = request.turn_start;
             async move {
                 let latest = reader.latest_seq().await.unwrap();
                 let prompt_seq = agnes_history::Seq::from(turn_start.get() + 1);
-                Ok(crate::policy::Projection {
+                Ok(MaterializeOutcome::Projection(crate::policy::Projection {
                     entries: vec![
                         crate::policy::ProjectedEntry {
                             source: crate::policy::ProjectedSource::Appended(0),
@@ -553,7 +495,7 @@ mod tests {
                     summarized_through: Some(turn_start),
                     materialized_through: latest,
                     usage: agnes_provider::Usage::default(),
-                })
+                }))
             }
         }
     }
@@ -578,6 +520,7 @@ mod tests {
                 MaterializeRequest {
                     trigger: crate::policy::Trigger::TurnStart,
                     turn_start: agnes_history::Seq::START,
+                    request_index: 0,
                     model: "test",
                     max_output_tokens: 16,
                     context_budget: None,
@@ -590,6 +533,7 @@ mod tests {
             .await
             .unwrap();
 
+        let materialized = materialized.expect("the policy changed the read model");
         assert_eq!(materialized.appended, 1);
         assert_eq!(
             materialized.summarized_through,
@@ -635,20 +579,22 @@ mod tests {
                 _reader: &agnes_history::EventReaderHandle,
                 request: MaterializeRequest<'_>,
                 _capabilities: crate::policy::PolicyCapabilities<'_>,
-            ) -> impl std::future::Future<Output = Result<crate::policy::Projection, ContextError>> + Send
+            ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
             {
                 let turn_start = request.turn_start;
-                std::future::ready(Ok(crate::policy::Projection {
-                    entries: Vec::new(),
-                    superseded: Vec::new(),
-                    appended: vec![agnes_history::DownstreamEvent {
-                        kind: Text::from("test.compaction@v1"),
-                        payload: serde_json::Value::Null,
-                    }],
-                    summarized_through: None,
-                    materialized_through: turn_start,
-                    usage: agnes_provider::Usage::default(),
-                }))
+                std::future::ready(Ok(MaterializeOutcome::Projection(
+                    crate::policy::Projection {
+                        entries: Vec::new(),
+                        superseded: Vec::new(),
+                        appended: vec![agnes_history::DownstreamEvent {
+                            kind: Text::from("test.compaction@v1"),
+                            payload: serde_json::Value::Null,
+                        }],
+                        summarized_through: None,
+                        materialized_through: turn_start,
+                        usage: agnes_provider::Usage::default(),
+                    },
+                )))
             }
         }
 
@@ -671,6 +617,7 @@ mod tests {
                     MaterializeRequest {
                         trigger: crate::policy::Trigger::TurnStart,
                         turn_start: agnes_history::Seq::START,
+                        request_index: 0,
                         model: "test",
                         max_output_tokens: 16,
                         context_budget: None,
@@ -750,5 +697,133 @@ mod tests {
             .unwrap();
         assert_eq!(session.history().materialized_through(), Some(seq));
         assert_eq!(session.history().len(), 1);
+    }
+
+    struct MultiDownstreamPolicy {
+        checkpoint_seq: agnes_history::Seq,
+        prompt_seq: agnes_history::Seq,
+    }
+
+    impl HistoryPolicy for MultiDownstreamPolicy {
+        fn restore(
+            &self,
+            reader: &agnes_history::EventReaderHandle,
+            request: RestoreRequest<'_>,
+        ) -> impl std::future::Future<Output = Result<crate::policy::Projection, ContextError>> + Send
+        {
+            let reader = reader.clone();
+            async move { RawHistoryPolicy.restore(&reader, request).await }
+        }
+
+        fn materialize(
+            &self,
+            _history: &agnes_history::History,
+            reader: &agnes_history::EventReaderHandle,
+            _request: MaterializeRequest<'_>,
+            _capabilities: PolicyCapabilities<'_>,
+        ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
+        {
+            let reader = reader.clone();
+            let checkpoint_seq = self.checkpoint_seq;
+            let prompt_seq = self.prompt_seq;
+            async move {
+                let latest = reader.latest_seq().await.unwrap();
+                Ok(MaterializeOutcome::Projection(crate::policy::Projection {
+                    entries: vec![
+                        crate::policy::ProjectedEntry {
+                            source: crate::policy::ProjectedSource::Downstream(checkpoint_seq),
+                            message: user("condensed user"),
+                        },
+                        crate::policy::ProjectedEntry {
+                            source: crate::policy::ProjectedSource::Downstream(checkpoint_seq),
+                            message: Message {
+                                role: Role::Assistant,
+                                content: vec![ContentBlock::Text {
+                                    text: Text::from("condensed assistant"),
+                                }],
+                            },
+                        },
+                        crate::policy::ProjectedEntry {
+                            source: crate::policy::ProjectedSource::Event(prompt_seq),
+                            message: user("hello"),
+                        },
+                    ],
+                    superseded: Vec::new(),
+                    appended: Vec::new(),
+                    summarized_through: None,
+                    materialized_through: latest,
+                    usage: agnes_provider::Usage::default(),
+                }))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_checkpoint_can_replace_multiple_messages() {
+        let log = InMemoryEventLog::new();
+        let reader = agnes_history::EventReaderHandle::new(log.clone());
+        let writer = agnes_history::EventWriterHandle::new(log);
+        let mut session = TurnSession::new(reader, writer);
+        session.append(Event::TurnStarted).await.unwrap();
+        let prompt_seq = session
+            .append(Event::UserMessage(user("hello")))
+            .await
+            .unwrap();
+        let checkpoint_seq = session
+            .append(Event::Downstream(agnes_history::DownstreamEvent {
+                kind: Text::from("test.checkpoint@v1"),
+                payload: serde_json::json!({"replacement": ["condensed user", "condensed assistant"]}),
+            }))
+            .await
+            .unwrap();
+        let policy = HistoryPolicyHandle::new(MultiDownstreamPolicy {
+            checkpoint_seq,
+            prompt_seq,
+        });
+
+        let materialized = session
+            .materialize(
+                &policy,
+                None,
+                MaterializeRequest {
+                    trigger: crate::policy::Trigger::BeforeRequest,
+                    turn_start: agnes_history::Seq::START,
+                    request_index: 1,
+                    model: "test",
+                    max_output_tokens: 16,
+                    context_budget: None,
+                    last_input_tokens: None,
+                    context_window: None,
+                },
+                &RequestContext::new(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(materialized.is_some());
+        assert_eq!(session.history().len(), 3);
+        assert_eq!(
+            session.history().entries()[0].source,
+            agnes_history::EntrySource::Downstream(checkpoint_seq)
+        );
+        assert_eq!(
+            session.history().entries()[1].source,
+            agnes_history::EntrySource::Downstream(checkpoint_seq)
+        );
+        assert_eq!(
+            session.history().entries()[2].source,
+            agnes_history::EntrySource::Event(prompt_seq)
+        );
+        assert_eq!(
+            session.history().entries()[0].message,
+            user("condensed user")
+        );
+        assert_eq!(
+            session.history().entries()[1].message.content,
+            vec![ContentBlock::Text {
+                text: Text::from("condensed assistant"),
+            }]
+        );
     }
 }

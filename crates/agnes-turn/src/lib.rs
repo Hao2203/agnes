@@ -2,44 +2,42 @@
 //! asks for, feed the results back, and repeat until the model answers.
 
 use std::fmt;
-use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use agnes_history::{AbortCategory, DownstreamEvent, Event, EventLogError, History, Seq};
-use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName};
-use agnes_provider::{
-    CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, StopReason,
-    StreamEvent, SystemBlock, Usage,
-};
+use agnes_history::EventLogError;
+use agnes_message::{Prompt, Text, ToolId, ToolName};
+use agnes_provider::{ModelId, Provider, ProviderError, StopReason, Usage};
 use agnes_runtime::RequestContext;
-use agnes_tool::{AuthorizeError, ToolRegistry};
+use agnes_tool::ToolRegistry;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::mpsc;
 
 mod clock;
 mod downstream;
 mod observer;
 mod policy;
+mod projection;
 mod session;
 mod stream;
 mod summarizer;
 mod summary;
+mod turn;
 
 pub use downstream::{
     COMPACTION_KIND, COMPACTION_VERSION, CompactionCheckpoint, USAGE_KIND, UsagePayload,
 };
 pub use observer::AgentEvent;
 pub use policy::{
-    ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
-    ProjectedEntry, ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange,
-    SummarizeError, SummarizeRequest, Summarizer, SummarizerHandle, Summary, Trigger,
+    ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeOutcome, MaterializeRequest,
+    PolicyCapabilities, ProjectedEntry, ProjectedSource, Projection, RawHistoryPolicy,
+    RestoreRequest, SeqRange, SummarizeError, SummarizeRequest, Summarizer, SummarizerHandle,
+    Summary, Trigger,
 };
-pub(crate) use session::Materialized;
+pub(crate) use projection::Materialized;
 pub use session::TurnSession;
 pub use stream::{Layer, TurnCall, TurnService, TurnStream, TurnStreamEvent};
 pub use summarizer::ProviderSummarizer;
@@ -81,9 +79,6 @@ pub enum BudgetLimit {
     /// [`TurnBudget::max_tool_calls`].
     ToolCalls,
 }
-
-/// System prompts at least this long are offered to providers for caching.
-const CACHE_SYSTEM_AFTER_BYTES: usize = 2_000;
 
 /// One tool invocation requested by the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -151,163 +146,6 @@ impl TurnResult {
             }
         })
     }
-}
-
-/// Inputs shared by the outer and inner turn methods.
-struct TurnInput<'a> {
-    rt: &'a TurnRuntime<'a>,
-    system: Option<&'a Prompt>,
-    prompt: &'a Prompt,
-    output_schema: Option<&'a Value>,
-}
-
-/// Per-turn runtime state shared by the engine methods.
-struct TurnRuntime<'a> {
-    context: &'a RequestContext,
-    clock: crate::clock::ActiveClock,
-    deadline: Option<Duration>,
-    sink: &'a EventSink,
-}
-
-impl TurnRuntime<'_> {
-    async fn emit(&self, event: AgentEvent) {
-        self.sink.send(event).await;
-    }
-
-    /// One deadline expressed in wall clock for the policy capabilities.
-    fn policy_deadline(&self) -> Option<Instant> {
-        self.deadline.map(|deadline| {
-            let remaining = deadline.saturating_sub(self.clock.active_elapsed());
-            Instant::now() + remaining
-        })
-    }
-
-    async fn guard<T>(&self, future: impl Future<Output = T>) -> Result<T, Interrupt> {
-        tokio::select! {
-            biased;
-            () = self.context.cancellation().cancelled() => Err(Interrupt::Cancelled),
-            result = async {
-                match self.deadline {
-                    Some(deadline) => match crate::clock::active_timeout_at(
-                        &self.clock,
-                        deadline,
-                        future,
-                    )
-                    .await
-                    {
-                        Ok(value) => Ok(value),
-                        Err(_) => Err(Interrupt::Deadline),
-                    },
-                    None => Ok(future.await),
-                }
-            } => result,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct EventSink {
-    sender: Option<mpsc::Sender<AgentEvent>>,
-}
-
-impl EventSink {
-    fn none() -> Self {
-        Self { sender: None }
-    }
-
-    async fn send(&self, event: AgentEvent) {
-        if let Some(sender) = &self.sender {
-            let _ = sender.send(event).await;
-        }
-    }
-}
-
-/// Restores the read model when a turn future is dropped before completion.
-struct TurnTxn<'a> {
-    session: &'a mut TurnSession,
-    snapshot: Option<(History, Option<u64>)>,
-}
-
-impl<'a> TurnTxn<'a> {
-    fn begin(session: &'a mut TurnSession) -> Self {
-        let snapshot = (session.history().clone(), session.last_input_tokens());
-        Self {
-            session,
-            snapshot: Some(snapshot),
-        }
-    }
-
-    fn session(&mut self) -> &mut TurnSession {
-        self.session
-    }
-
-    fn commit(&mut self) {
-        self.snapshot = None;
-    }
-}
-
-impl Drop for TurnTxn<'_> {
-    fn drop(&mut self) {
-        if let Some((history, last_input_tokens)) = self.snapshot.take() {
-            self.session.replace_history(history);
-            self.session.restore_last_input_tokens(last_input_tokens);
-        }
-    }
-}
-
-/// The successful outcome of one turn, before it is recorded.
-struct FinishedTurn {
-    final_text: Text,
-    records: Vec<ToolCallRecord>,
-    stop_reason: StopReason,
-    usage: Usage,
-}
-
-/// Everything the engine needs to report one materialization.
-struct MaterializeScope<'a> {
-    trigger: Trigger,
-    turn_start: Seq,
-    model: &'a str,
-    rt: &'a TurnRuntime<'a>,
-}
-
-/// Why a guarded wait ended early.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Interrupt {
-    Cancelled,
-    Deadline,
-}
-
-/// Converts an interrupted wait into the matching turn error.
-fn interrupt_error(interrupt: Interrupt, usage: Usage) -> TurnError {
-    match interrupt {
-        Interrupt::Cancelled => TurnError::Cancelled { usage },
-        Interrupt::Deadline => TurnError::DeadlineExceeded { usage },
-    }
-}
-
-fn duration_millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Shortens a tool result at a character boundary and marks it as truncated.
-fn truncate_tool_output(text: &str, limit: usize) -> (Text, bool) {
-    if text.len() <= limit {
-        return (Text::from(text), false);
-    }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let omitted = text.len() - end;
-    (
-        Text::from(format!(
-            "{}\n\n[tool output truncated: {omitted} of {} bytes omitted]",
-            &text[..end],
-            text.len()
-        )),
-        true,
-    )
 }
 
 /// Runs turns against a provider with a fixed token budget.
@@ -406,7 +244,7 @@ impl TurnEngine {
 
     /// Aborts a provider response that makes no progress within `timeout`.
     ///
-    /// Progress means any [`StreamEvent`] from
+    /// Progress means any [`agnes_provider::StreamEvent`] from
     /// [`Provider::complete_stream`], either text or a keep-alive. The timer
     /// restarts on every event, so it bounds the gap between events rather
     /// than the whole response. A gap longer than `timeout` returns
@@ -612,29 +450,19 @@ impl TurnEngine {
     where
         P: Provider + ?Sized,
     {
-        let clock = crate::clock::ActiveClock::new();
-        let deadline = self.effective_active_deadline(context, &clock);
-        let sink = EventSink::none();
-        let rt = TurnRuntime {
+        turn::run(
+            self,
+            provider,
+            tools,
+            session,
             context,
-            clock,
-            deadline,
-            sink: &sink,
-        };
-        let input = TurnInput {
-            rt: &rt,
-            system,
-            prompt,
-            output_schema,
-        };
-        let mut txn = TurnTxn::begin(session);
-        let result = self
-            .run_observed(provider, tools, txn.session(), &input)
-            .await;
-        if result.is_ok() {
-            txn.commit();
-        }
-        result
+            turn::TurnInput {
+                system,
+                prompt,
+                output_schema,
+            },
+        )
+        .await
     }
 
     /// Runs one turn and returns its event stream.
@@ -656,660 +484,16 @@ impl TurnEngine {
         prompt: Prompt,
         output_schema: Option<Value>,
     ) -> TurnStream<'a> {
-        let clock = crate::clock::ActiveClock::new();
-        let clock_engine = clock.clone();
-        let (sender, rx) = mpsc::channel(32);
-        let future = async move {
-            let sink = EventSink {
-                sender: Some(sender),
-            };
-            let deadline = self.effective_active_deadline(context, &clock_engine);
-            let rt = TurnRuntime {
-                context,
-                clock: clock_engine,
-                deadline,
-                sink: &sink,
-            };
-            let input = TurnInput {
-                rt: &rt,
-                system: system.as_ref(),
-                prompt: &prompt,
-                output_schema: output_schema.as_ref(),
-            };
-            let mut txn = TurnTxn::begin(session);
-            let result = self
-                .run_observed(provider.as_ref(), &tools, txn.session(), &input)
-                .await;
-            if result.is_ok() {
-                txn.commit();
-            }
-            result
-        };
-        crate::stream::boxed_stream(future, rx, clock)
-    }
-
-    fn effective_active_deadline(
-        &self,
-        context: &RequestContext,
-        clock: &crate::clock::ActiveClock,
-    ) -> Option<Duration> {
-        let context_remaining = context
-            .deadline()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let turn_remaining = self.turn_timeout;
-        let budget = match (context_remaining, turn_remaining) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        budget.map(|budget| clock.deadline_after(budget))
-    }
-
-    async fn run_observed<P>(
-        &self,
-        provider: &P,
-        tools: &ToolRegistry,
-        session: &mut TurnSession,
-        input: &TurnInput<'_>,
-    ) -> Result<TurnResult, TurnError>
-    where
-        P: Provider + ?Sized,
-    {
-        self.recover_if_needed(session).await?;
-        let turn_start =
-            session
-                .append(Event::TurnStarted)
-                .await
-                .map_err(|source| TurnError::Store {
-                    source,
-                    usage: Usage::default(),
-                })?;
-        let mut finished = false;
-        match self
-            .run_inner(provider, tools, session, input, turn_start, &mut finished)
-            .await
-        {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                // A failed turn must not leave a partial conversation behind.
-                // The read model is restored by `TurnTxn`; tool side effects
-                // are not undone. If `TurnFinished` was already written, the
-                // turn is in the log and an abort fact would be ignored by
-                // replay, so leave the log alone and let `resume`/`reload`
-                // reconcile (the final flush is the uncertain boundary).
-                if !finished {
-                    let _ = session
-                        .append(Event::TurnAborted {
-                            turn_start,
-                            category: Some(abort_category(&error)),
-                            reason: Some(Text::from(error.to_string())),
-                        })
-                        .await;
-                    let _ = session.writer().flush().await;
-                }
-                Err(error)
-            }
-        }
-    }
-
-    async fn recover_if_needed(&self, session: &mut TurnSession) -> Result<(), TurnError> {
-        let latest = session
-            .reader()
-            .latest_seq()
-            .await
-            .map_err(|source| TurnError::Store {
-                source,
-                usage: Usage::default(),
-            })?;
-        let materialized = session.history().materialized_through();
-        let behind = materialized.is_none_or(|through| latest > through);
-        if behind {
-            session
-                .reload(&self.history_policy)
-                .await
-                .map_err(|source| TurnError::Context {
-                    source,
-                    usage: Usage::default(),
-                })?;
-        }
-        Ok(())
-    }
-
-    async fn run_inner<P>(
-        &self,
-        provider: &P,
-        tools: &ToolRegistry,
-        session: &mut TurnSession,
-        input: &TurnInput<'_>,
-        turn_start: Seq,
-        finished: &mut bool,
-    ) -> Result<TurnResult, TurnError>
-    where
-        P: Provider + ?Sized,
-    {
-        let model = self
-            .model
-            .as_ref()
-            .map_or_else(|| provider.model().as_str(), ModelId::as_str);
-        let mut records = Vec::new();
-        let mut usage = Usage::default();
-        let mut tool_calls = 0_usize;
-        self.start_turn(session, input, turn_start, model, &mut usage)
-            .await?;
-
-        let mut round = 0_usize;
-        loop {
-            if let Some(limit) = self.max_iterations {
-                if round >= limit {
-                    return Err(TurnError::TooManyIterations { limit, usage });
-                }
-            }
-            round += 1;
-            let response = self
-                .complete_round(provider, tools, session, input, usage)
-                .await?;
-            usage += response.usage;
-            self.check_token_budget(usage)?;
-            let response_usage = response.usage;
-            input
-                .rt
-                .emit(AgentEvent::Usage {
-                    usage: response_usage,
-                })
-                .await;
-            let final_text = text_of(&response.content);
-            let calls: Vec<ToolCall> = response
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::ToolUse { id, name, input } => Some(ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                    }),
-                    _ => None,
-                })
-                .collect();
-            session
-                .append(Event::AssistantMessage(Message {
-                    role: Role::Assistant,
-                    content: response.content,
-                }))
-                .await
-                .map_err(|source| TurnError::Store { source, usage })?;
-            session.record_usage(response_usage);
-            self.append_usage(session, model, response_usage, usage)
-                .await?;
-
-            if calls.is_empty() {
-                // A plain-text answer cut off by the budget is a failed turn;
-                // an empty or partial string would look like a real answer.
-                // Structured turns report truncation through
-                // `TurnResult::parse` instead.
-                if input.output_schema.is_none() && response.stop_reason == StopReason::MaxTokens {
-                    return Err(TurnError::Truncated { usage });
-                }
-                return self
-                    .finish_turn(
-                        session,
-                        turn_start,
-                        finished,
-                        input.rt,
-                        FinishedTurn {
-                            final_text,
-                            records,
-                            stop_reason: response.stop_reason,
-                            usage,
-                        },
-                    )
-                    .await;
-            }
-
-            let (result_blocks, call_records) = self
-                .execute_calls(tools, calls, input.rt, usage, &mut tool_calls)
-                .await?;
-            records.extend(call_records);
-            session
-                .append(Event::ToolResult(Message {
-                    role: Role::User,
-                    content: result_blocks,
-                }))
-                .await
-                .map_err(|source| TurnError::Store { source, usage })?;
-
-            if self.under_pressure(session.last_input_tokens()) {
-                self.compact_if_needed(session, turn_start, model, &mut usage, input)
-                    .await?;
-            }
-        }
-    }
-
-    async fn compact_if_needed(
-        &self,
-        session: &mut TurnSession,
-        turn_start: Seq,
-        model: &str,
-        usage: &mut Usage,
-        input: &TurnInput<'_>,
-    ) -> Result<(), TurnError> {
-        self.materialize_on_pressure(session, turn_start, model, usage, input.rt)
-            .await?;
-        self.check_token_budget(*usage)
-    }
-
-    async fn start_turn(
-        &self,
-        session: &mut TurnSession,
-        input: &TurnInput<'_>,
-        turn_start: Seq,
-        model: &str,
-        usage: &mut Usage,
-    ) -> Result<(), TurnError> {
-        session
-            .append(Event::UserMessage(Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: input.prompt.clone().into(),
-                }],
-            }))
-            .await
-            .map_err(|source| TurnError::Store {
-                source,
-                usage: Usage::default(),
-            })?;
-        let materialized = session
-            .materialize(
-                &self.history_policy,
-                self.summarizer.as_ref(),
-                MaterializeRequest {
-                    trigger: Trigger::TurnStart,
-                    turn_start,
-                    model,
-                    max_output_tokens: self.max_tokens.get(),
-                    context_budget: self.context_budget(),
-                    last_input_tokens: session.last_input_tokens(),
-                    context_window: self.context_window,
-                },
-                input.rt.context,
-                input.rt.policy_deadline(),
-            )
-            .await
-            .map_err(|source| TurnError::Context {
-                source,
-                usage: Usage::default(),
-            })?;
-        self.apply_materialized(
+        turn::run_stream(
+            self,
+            provider,
+            tools,
             session,
-            materialized,
-            usage,
-            MaterializeScope {
-                trigger: Trigger::TurnStart,
-                turn_start,
-                model,
-                rt: input.rt,
-            },
+            context,
+            system,
+            prompt,
+            output_schema,
         )
-        .await
-    }
-
-    async fn materialize_on_pressure(
-        &self,
-        session: &mut TurnSession,
-        turn_start: Seq,
-        model: &str,
-        usage: &mut Usage,
-        rt: &TurnRuntime<'_>,
-    ) -> Result<(), TurnError> {
-        let materialized = session
-            .materialize(
-                &self.history_policy,
-                self.summarizer.as_ref(),
-                MaterializeRequest {
-                    trigger: Trigger::BudgetPressure,
-                    turn_start,
-                    model,
-                    max_output_tokens: self.max_tokens.get(),
-                    context_budget: self.context_budget(),
-                    last_input_tokens: session.last_input_tokens(),
-                    context_window: self.context_window,
-                },
-                rt.context,
-                rt.policy_deadline(),
-            )
-            .await
-            .map_err(|source| TurnError::Context {
-                source,
-                usage: *usage,
-            })?;
-        self.apply_materialized(
-            session,
-            materialized,
-            usage,
-            MaterializeScope {
-                trigger: Trigger::BudgetPressure,
-                turn_start,
-                model,
-                rt,
-            },
-        )
-        .await
-    }
-
-    async fn append_usage(
-        &self,
-        session: &mut TurnSession,
-        model: &str,
-        usage: Usage,
-        accumulated: Usage,
-    ) -> Result<(), TurnError> {
-        let payload = json!({
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "model": model,
-        });
-        session
-            .append(Event::Downstream(DownstreamEvent {
-                kind: Text::from(USAGE_KIND),
-                payload,
-            }))
-            .await
-            .map_err(|source| TurnError::Store {
-                source,
-                usage: accumulated,
-            })?;
-        Ok(())
-    }
-
-    async fn apply_materialized(
-        &self,
-        session: &mut TurnSession,
-        materialized: Materialized,
-        usage: &mut Usage,
-        scope: MaterializeScope<'_>,
-    ) -> Result<(), TurnError> {
-        *usage += materialized.usage;
-        self.check_token_budget(*usage)?;
-        if materialized.usage != Usage::default() {
-            scope
-                .rt
-                .emit(AgentEvent::Usage {
-                    usage: materialized.usage,
-                })
-                .await;
-            self.append_usage(session, scope.model, materialized.usage, *usage)
-                .await?;
-        }
-        if materialized.appended > 0 || !materialized.superseded.is_empty() {
-            scope
-                .rt
-                .emit(AgentEvent::CompactionStarted {
-                    trigger: scope.trigger,
-                    turn_start: scope.turn_start,
-                })
-                .await;
-            scope
-                .rt
-                .emit(AgentEvent::CompactionFinished {
-                    superseded: materialized.superseded,
-                    summarized_through: materialized.summarized_through,
-                    usage: materialized.usage,
-                })
-                .await;
-        }
-        Ok(())
-    }
-
-    async fn complete_round<P>(
-        &self,
-        provider: &P,
-        tools: &ToolRegistry,
-        session: &mut TurnSession,
-        input: &TurnInput<'_>,
-        usage: Usage,
-    ) -> Result<CompletionResponse, TurnError>
-    where
-        P: Provider + ?Sized,
-    {
-        let system_block = input.system.map(|prompt| {
-            let text = prompt.as_str();
-            if text.len() >= CACHE_SYSTEM_AFTER_BYTES {
-                SystemBlock::cached(text)
-            } else {
-                SystemBlock::new(text)
-            }
-        });
-        let system_blocks: &[SystemBlock<'_>] = match &system_block {
-            Some(block) => std::slice::from_ref(block),
-            None => &[],
-        };
-        let request = CompletionRequest {
-            model: self.model.as_ref(),
-            system: system_blocks,
-            messages: session.history().context(),
-            tools: tools.specs(),
-            max_tokens: self.max_tokens.get(),
-            output_schema: input.output_schema,
-        };
-        self.complete(provider, request, usage, input.rt).await
-    }
-
-    async fn finish_turn(
-        &self,
-        session: &mut TurnSession,
-        turn_start: Seq,
-        finished: &mut bool,
-        rt: &TurnRuntime<'_>,
-        turn: FinishedTurn,
-    ) -> Result<TurnResult, TurnError> {
-        let FinishedTurn {
-            final_text,
-            records,
-            stop_reason,
-            usage,
-        } = turn;
-        session
-            .append(Event::TurnFinished { turn_start })
-            .await
-            .map_err(|source| TurnError::Store { source, usage })?;
-        // From here on the log may already contain the finish fact; the caller
-        // must not append an abort even if the flush below fails.
-        *finished = true;
-        session
-            .writer()
-            .flush()
-            .await
-            .map_err(|source| TurnError::Store { source, usage })?;
-        rt.emit(AgentEvent::TurnFinished {
-            stop_reason: stop_reason.clone(),
-        })
-        .await;
-        Ok(TurnResult {
-            final_text,
-            tool_calls: records,
-            stop_reason,
-            usage,
-        })
-    }
-
-    /// Runs the tool calls of one model response, emitting their events.
-    ///
-    /// A denied or unknown tool becomes an error tool result and the turn
-    /// continues. Cancellation and the turn deadline abort the whole turn.
-    async fn execute_calls(
-        &self,
-        tools: &ToolRegistry,
-        calls: Vec<ToolCall>,
-        rt: &TurnRuntime<'_>,
-        usage: Usage,
-        tool_calls: &mut usize,
-    ) -> Result<(Vec<ContentBlock>, Vec<ToolCallRecord>), TurnError> {
-        let mut result_blocks = Vec::with_capacity(calls.len());
-        let mut records = Vec::with_capacity(calls.len());
-        for call in calls {
-            let ToolCall { id, name, input } = call;
-            rt.emit(AgentEvent::ToolStarted {
-                id: id.clone(),
-                name: name.clone(),
-                input: input.clone(),
-            })
-            .await;
-            let (raw_output, is_error) =
-                self.execute(tools, &name, input.clone(), rt, usage).await?;
-            let (output, truncated) =
-                truncate_tool_output(raw_output.as_str(), self.max_tool_result_bytes);
-            *tool_calls += 1;
-            if let Some(limit) = self.turn_budget.max_tool_calls {
-                if *tool_calls > limit {
-                    return Err(TurnError::BudgetExceeded {
-                        limit: BudgetLimit::ToolCalls,
-                        usage,
-                    });
-                }
-            }
-            rt.emit(AgentEvent::ToolFinished {
-                id: id.clone(),
-                name: name.clone(),
-                output: output.clone(),
-                is_error,
-            })
-            .await;
-            records.push(ToolCallRecord {
-                name,
-                input,
-                output: output.clone(),
-                is_error,
-                truncated,
-            });
-            result_blocks.push(ContentBlock::ToolResult {
-                tool_use_id: id,
-                content: output,
-                is_error,
-            });
-        }
-        Ok((result_blocks, records))
-    }
-
-    async fn execute(
-        &self,
-        tools: &ToolRegistry,
-        name: &ToolName,
-        input: Value,
-        rt: &TurnRuntime<'_>,
-        usage: Usage,
-    ) -> Result<(Text, bool), TurnError> {
-        let authorized = match rt.guard(tools.authorize(name, &input, rt.context)).await {
-            Ok(Ok(call)) => call,
-            Ok(Err(AuthorizeError::UnknownTool { .. })) => {
-                return Ok((Text::from(format!("unknown tool `{name}`")), true));
-            }
-            Ok(Err(AuthorizeError::Denied { reason })) => {
-                return Ok((Text::from(format!("permission denied: {reason}")), true));
-            }
-            Ok(Err(error)) => {
-                return Ok((Text::from(format!("permission denied: {error}")), true));
-            }
-            Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
-        };
-        let execution = async {
-            match self.tool_timeout {
-                Some(timeout) => match crate::clock::active_timeout(
-                    &rt.clock,
-                    timeout,
-                    authorized.call(rt.context),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(agnes_tool::ToolError::Timeout {
-                        after_ms: duration_millis(timeout),
-                    }),
-                },
-                None => authorized.call(rt.context).await,
-            }
-        };
-        match rt.guard(execution).await {
-            Ok(Ok(output)) => Ok((output, false)),
-            Ok(Err(error)) => Ok((Text::from(error.to_string()), true)),
-            Err(interrupt) => Err(interrupt_error(interrupt, usage)),
-        }
-    }
-
-    async fn complete<P>(
-        &self,
-        provider: &P,
-        request: CompletionRequest<'_>,
-        usage: Usage,
-        rt: &TurnRuntime<'_>,
-    ) -> Result<CompletionResponse, TurnError>
-    where
-        P: Provider + ?Sized,
-    {
-        use futures_util::StreamExt;
-
-        // The timer also covers the initial request: backends that open the
-        // response inside `complete_stream` would otherwise stall unobserved.
-        let open = async {
-            let opened = match self.stall_timeout {
-                Some(timeout) => crate::clock::active_timeout(
-                    &rt.clock,
-                    timeout,
-                    provider.complete_stream(request),
-                )
-                .await
-                .map_err(|_| Self::stalled_after(timeout, usage))?,
-                None => provider.complete_stream(request).await,
-            };
-            opened.map_err(|source| TurnError::Provider { source, usage })
-        };
-        let mut events = match rt.guard(open).await {
-            Ok(opened) => opened?,
-            Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
-        };
-        loop {
-            let next = async {
-                let item = match self.stall_timeout {
-                    Some(timeout) => {
-                        crate::clock::active_timeout(&rt.clock, timeout, events.next())
-                            .await
-                            .map_err(|_| Self::stalled_after(timeout, usage))?
-                    }
-                    None => events.next().await,
-                };
-                match item {
-                    Some(Ok(event)) => Ok(Some(event)),
-                    Some(Err(source)) => Err(TurnError::Provider { source, usage }),
-                    None => Ok(None),
-                }
-            };
-            let next = match rt.guard(next).await {
-                Ok(next) => next?,
-                Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
-            };
-            let Some(event) = next else {
-                return Err(TurnError::Provider {
-                    source: ProviderError::Stream {
-                        message: Text::from("stream ended without a final response"),
-                    },
-                    usage,
-                });
-            };
-            match event {
-                StreamEvent::Delta(text) => {
-                    rt.emit(AgentEvent::AssistantDelta { text }).await;
-                }
-                StreamEvent::Finished(response) => return Ok(response),
-                // `Progress` and any future variant mean the stream is alive,
-                // which is all the stall timer needs to know.
-                _ => {}
-            }
-        }
-    }
-
-    fn stalled_after(timeout: Duration, usage: Usage) -> TurnError {
-        TurnError::Stalled {
-            after_ms: duration_millis(timeout),
-            usage,
-        }
     }
 }
 
@@ -1329,16 +513,6 @@ pub enum StructuredOutputError {
         /// The decoding failure.
         message: Text,
     },
-}
-
-fn text_of(content: &[ContentBlock]) -> Text {
-    let mut buffer = String::new();
-    for block in content {
-        if let ContentBlock::Text { text } = block {
-            buffer.push_str(text.as_str());
-        }
-    }
-    Text::from(buffer)
 }
 
 /// Failures that abort a turn.
@@ -1466,23 +640,6 @@ impl TurnError {
     }
 }
 
-fn abort_category(error: &TurnError) -> AbortCategory {
-    match error {
-        TurnError::Provider { .. } => AbortCategory::Provider,
-        TurnError::Stalled { .. } | TurnError::DeadlineExceeded { .. } => {
-            AbortCategory::DeadlineExceeded
-        }
-        TurnError::TooManyIterations { .. } => AbortCategory::TooManyIterations,
-        TurnError::Truncated { .. } | TurnError::BudgetExceeded { .. } => {
-            AbortCategory::BudgetExceeded
-        }
-        TurnError::Cancelled { .. } => AbortCategory::Cancelled,
-        TurnError::Store { .. } | TurnError::Context { .. } | TurnError::Incomplete { .. } => {
-            AbortCategory::Internal
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use agnes_message::{ContentBlock, Message, Prompt, Text, ToolId, ToolName};
@@ -1503,16 +660,20 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use agnes_history::{
-        Event, EventLogError, EventReaderHandle, EventWriter, EventWriterHandle, InMemoryEventLog,
-        Seq,
+        EntrySource, Event, EventLogError, EventReaderHandle, EventWriter, EventWriterHandle,
+        History, InMemoryEventLog, Seq,
     };
     use agnes_message::Role;
 
     use crate::downstream::{USAGE_KIND, UsagePayload};
 
     use super::{
-        AgentEvent, BudgetLimit, HistoryPolicyHandle, RawHistoryPolicy, SummaryHistoryPolicy,
-        ToolRegistry, TurnBudget, TurnEngine, TurnError, TurnResult, TurnSession, TurnStreamEvent,
+        AgentEvent, BudgetLimit, ContextError, HistoryPolicy, HistoryPolicyHandle,
+        MaterializeOutcome, MaterializeRequest, PolicyCapabilities, ProjectedEntry,
+        ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange, SummarizeError,
+        SummarizeRequest, Summarizer, SummarizerHandle, Summary, SummaryHistoryPolicy,
+        ToolRegistry, Trigger, TurnBudget, TurnEngine, TurnError, TurnResult, TurnSession,
+        TurnStreamEvent,
     };
 
     async fn collect_stream(
@@ -3877,5 +3038,1294 @@ mod tests {
             error,
             TurnError::TooManyIterations { limit: 2, .. }
         ));
+    }
+
+    fn projected_source(source: EntrySource) -> ProjectedSource {
+        match source {
+            EntrySource::Event(seq) => ProjectedSource::Event(seq),
+            EntrySource::Downstream(seq) => ProjectedSource::Downstream(seq),
+            EntrySource::Summary { compaction } => ProjectedSource::Downstream(compaction),
+        }
+    }
+
+    fn projection_from_history(history: &History, latest: Seq) -> Projection {
+        Projection {
+            entries: history
+                .entries()
+                .iter()
+                .map(|entry| ProjectedEntry {
+                    source: projected_source(entry.source),
+                    message: entry.message.clone(),
+                })
+                .collect(),
+            superseded: Vec::new(),
+            appended: Vec::new(),
+            summarized_through: history.summarized_through(),
+            materialized_through: latest,
+            usage: Usage::default(),
+        }
+    }
+
+    fn is_tool_result(message: &Message) -> bool {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+    }
+
+    fn custom_tool_result(message: &Message) -> Message {
+        Message {
+            role: message.role,
+            content: message
+                .content
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => ContentBlock::ToolResult {
+                        tool_use_id: tool_use_id.clone(),
+                        content: Text::from(format!("projected: {}", content.as_str())),
+                        is_error: *is_error,
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    async fn current_turn_tool_result_seqs(
+        reader: &EventReaderHandle,
+        turn_start: Seq,
+    ) -> Result<Vec<Seq>, ContextError> {
+        let mut stream = reader
+            .stream_from(turn_start)
+            .await
+            .map_err(ContextError::from)?;
+        let mut seqs = Vec::new();
+        while let Some(item) = stream.next().await {
+            let stored = item.map_err(ContextError::from)?;
+            if stored.seq > turn_start && matches!(stored.event, Event::ToolResult(_)) {
+                seqs.push(stored.seq);
+            }
+        }
+        Ok(seqs)
+    }
+
+    struct RecordingRequestsPolicy {
+        seen: Arc<Mutex<Vec<(Trigger, u32)>>>,
+    }
+
+    impl HistoryPolicy for RecordingRequestsPolicy {
+        async fn restore(
+            &self,
+            reader: &EventReaderHandle,
+            request: RestoreRequest<'_>,
+        ) -> Result<Projection, ContextError> {
+            RawHistoryPolicy.restore(reader, request).await
+        }
+
+        fn materialize(
+            &self,
+            _history: &History,
+            _reader: &EventReaderHandle,
+            request: MaterializeRequest<'_>,
+            _capabilities: PolicyCapabilities<'_>,
+        ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
+        {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.trigger, request.request_index));
+            std::future::ready(Ok(MaterializeOutcome::Unchanged))
+        }
+    }
+
+    #[tokio::test]
+    async fn before_request_projection_runs_before_every_round_with_index() {
+        let provider = CompactingProvider::new(vec![
+            tool_use_response("call_1", "Echo", json!({"value": "a"})),
+            tool_use_response("call_2", "Echo", json!({"value": "b"})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let first_engine =
+            engine(3).with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
+                seen: Arc::clone(&seen),
+            }));
+
+        first_engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("first").unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (Trigger::TurnStart, 0),
+                (Trigger::BeforeRequest, 1),
+                (Trigger::BeforeRequest, 2),
+            ]
+        );
+
+        let provider = CompactingProvider::new(vec![
+            tool_use_response("call_1", "Echo", json!({"value": "a"})),
+            tool_use_response("call_2", "Echo", json!({"value": "b"})),
+        ]);
+        let mut session = TurnSession::in_memory();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let second_engine =
+            engine(2).with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
+                seen: Arc::clone(&seen),
+            }));
+        let error = second_engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("capped").unwrap(),
+            )
+            .await
+            .expect_err("the turn hits the iteration cap");
+        assert!(matches!(
+            error,
+            TurnError::TooManyIterations { limit: 2, .. }
+        ));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(Trigger::TurnStart, 0), (Trigger::BeforeRequest, 1)]
+        );
+    }
+
+    struct NoopPolicy;
+
+    impl HistoryPolicy for NoopPolicy {
+        async fn restore(
+            &self,
+            reader: &EventReaderHandle,
+            request: RestoreRequest<'_>,
+        ) -> Result<Projection, ContextError> {
+            RawHistoryPolicy.restore(reader, request).await
+        }
+
+        fn materialize(
+            &self,
+            _history: &History,
+            _reader: &EventReaderHandle,
+            _request: MaterializeRequest<'_>,
+            _capabilities: PolicyCapabilities<'_>,
+        ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
+        {
+            std::future::ready(Ok(MaterializeOutcome::Unchanged))
+        }
+    }
+
+    struct FixedSummarizer {
+        calls: Arc<AtomicUsize>,
+        usage: Usage,
+    }
+
+    impl Summarizer for FixedSummarizer {
+        fn summarize(
+            &self,
+            _request: SummarizeRequest<'_>,
+        ) -> impl std::future::Future<Output = Result<Summary, SummarizeError>> + Send {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(Summary {
+                text: Text::from("fixed summary"),
+                model: Text::from("fixed-model"),
+                usage: self.usage,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn noop_projection_is_not_applied_or_emitted() {
+        let mut session = TurnSession::in_memory();
+        session.append(Event::TurnStarted).await.unwrap();
+        session
+            .append(Event::UserMessage(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: Text::from("hello"),
+                }],
+            }))
+            .await
+            .unwrap();
+        let history_before = session.history().clone();
+        let latest_before = session.reader().latest_seq().await.unwrap();
+        let summarizer_calls = Arc::new(AtomicUsize::new(0));
+        let summarizer = SummarizerHandle::new(Arc::new(FixedSummarizer {
+            calls: Arc::clone(&summarizer_calls),
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 100,
+            },
+        }));
+        let policy = HistoryPolicyHandle::new(NoopPolicy);
+        let materialized = session
+            .materialize(
+                &policy,
+                Some(&summarizer),
+                MaterializeRequest {
+                    trigger: Trigger::BeforeRequest,
+                    turn_start: Seq::START,
+                    request_index: 1,
+                    model: "test-model",
+                    max_output_tokens: 100,
+                    context_budget: None,
+                    last_input_tokens: None,
+                    context_window: None,
+                },
+                &RequestContext::new(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(materialized.is_none());
+        assert_eq!(session.history(), &history_before);
+        assert_eq!(session.reader().latest_seq().await.unwrap(), latest_before);
+        assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
+
+        let mut response = text_response("done");
+        response.usage = Usage {
+            input_tokens: 7,
+            output_tokens: 3,
+        };
+        let provider = CompactingProvider::new(vec![response]);
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut turn_session = TurnSession::in_memory();
+        let engine = engine(4)
+            .with_history_policy(HistoryPolicyHandle::new(NoopPolicy))
+            .with_summarizer(summarizer);
+        let context = RequestContext::new();
+        let (events, outcome) = collect_stream(
+            engine,
+            provider,
+            tools,
+            &mut turn_session,
+            &context,
+            Prompt::try_from("hello").unwrap(),
+        )
+        .await;
+        let result = outcome.unwrap();
+        assert_eq!(
+            result.usage,
+            Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+            }
+        );
+        assert_eq!(compaction_counts(&events), (0, 0));
+        let usage_events = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Usage { .. }))
+            .count();
+        assert_eq!(usage_events, 1);
+        assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
+        let stored = stored_events(&turn_session).await;
+        assert_eq!(stored.len(), 5);
+        let usage_facts = stored
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, Event::Downstream(downstream) if downstream.kind.as_str() == USAGE_KIND)
+            })
+            .count();
+        assert_eq!(usage_facts, 1);
+    }
+
+    #[tokio::test]
+    async fn compacted_session_does_not_emit_compaction_on_later_request() {
+        let mut tool_use = tool_use_response("call_1", "Echo", json!({"value": "hi"}));
+        tool_use.usage = Usage {
+            input_tokens: 60,
+            output_tokens: 5,
+        };
+        let provider = CompactingProvider::new(vec![
+            text_response("first answer"),
+            tool_use,
+            text_response("done"),
+            text_response("third answer"),
+        ]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
+            .with_context_budget(Some(50))
+            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+            .with_summarizer(summarizer_for(&provider));
+        for prompt in ["first", "second"] {
+            engine
+                .run(
+                    &provider,
+                    &tools,
+                    &mut session,
+                    &RequestContext::new(),
+                    None,
+                    &Prompt::try_from(prompt).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(provider.summary_calls(), 1);
+        assert_eq!(session.history().summarized_through(), Some(Seq::from(3)));
+
+        let context = RequestContext::new();
+        let (events, outcome) = collect_stream(
+            engine,
+            provider.clone(),
+            tools,
+            &mut session,
+            &context,
+            Prompt::try_from("third").unwrap(),
+        )
+        .await;
+        outcome.unwrap();
+        assert_eq!(provider.summary_calls(), 1);
+        assert_eq!(compaction_counts(&events), (0, 0));
+        let stored = stored_events(&session).await;
+        let checkpoints = stored
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, Event::Downstream(downstream) if downstream.kind.as_str() == crate::COMPACTION_KIND)
+            })
+            .count();
+        assert_eq!(checkpoints, 1);
+    }
+
+    struct BeforeRequestUsagePolicy;
+
+    impl HistoryPolicy for BeforeRequestUsagePolicy {
+        async fn restore(
+            &self,
+            reader: &EventReaderHandle,
+            request: RestoreRequest<'_>,
+        ) -> Result<Projection, ContextError> {
+            RawHistoryPolicy.restore(reader, request).await
+        }
+
+        async fn materialize(
+            &self,
+            history: &History,
+            reader: &EventReaderHandle,
+            request: MaterializeRequest<'_>,
+            capabilities: PolicyCapabilities<'_>,
+        ) -> Result<MaterializeOutcome, ContextError> {
+            if request.trigger != Trigger::BeforeRequest {
+                return Ok(MaterializeOutcome::Unchanged);
+            }
+            let Some(summarizer) = capabilities.summarizer else {
+                return Err(ContextError::Policy {
+                    message: Text::from("missing summarizer"),
+                });
+            };
+            let messages = history.messages();
+            let summary = summarizer
+                .summarize(SummarizeRequest {
+                    messages,
+                    model: request.model,
+                    max_output_tokens: request.max_output_tokens,
+                    idempotency_key: "before-request",
+                })
+                .await
+                .map_err(|error| ContextError::Policy {
+                    message: Text::from(error.to_string()),
+                })?;
+            let latest = reader.latest_seq().await?;
+            let mut projection = projection_from_history(history, latest);
+            projection.usage = summary.usage;
+            Ok(MaterializeOutcome::Projection(projection))
+        }
+    }
+
+    #[tokio::test]
+    async fn before_request_summary_usage_is_accounted() {
+        let mut tool_use = tool_use_response("call_1", "Echo", json!({"value": "a"}));
+        tool_use.usage = Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let mut final_response = text_response("done");
+        final_response.usage = Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let provider = CompactingProvider::new(vec![tool_use, final_response]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let summarizer_calls = Arc::new(AtomicUsize::new(0));
+        let summarizer = SummarizerHandle::new(Arc::new(FixedSummarizer {
+            calls: Arc::clone(&summarizer_calls),
+            usage: Usage {
+                input_tokens: 5,
+                output_tokens: 2,
+            },
+        }));
+        let mut session = TurnSession::in_memory();
+        let first_engine = engine(4)
+            .with_history_policy(HistoryPolicyHandle::new(BeforeRequestUsagePolicy))
+            .with_summarizer(summarizer.clone())
+            .with_turn_budget(TurnBudget {
+                max_total_tokens: Some(100),
+                max_tool_calls: None,
+            });
+        let context = RequestContext::new();
+        let (events, outcome) = collect_stream(
+            first_engine,
+            provider,
+            tools,
+            &mut session,
+            &context,
+            Prompt::try_from("hello").unwrap(),
+        )
+        .await;
+        let result = outcome.unwrap();
+
+        assert_eq!(summarizer_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            result.usage,
+            Usage {
+                input_tokens: 7,
+                output_tokens: 4,
+            }
+        );
+        assert_eq!(compaction_counts(&events), (0, 0));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Usage { usage }
+                if *usage
+                    == Usage {
+                        input_tokens: 5,
+                        output_tokens: 2,
+                    }
+        )));
+        let stored = stored_events(&session).await;
+        let usage_payloads: Vec<UsagePayload> = stored
+            .iter()
+            .filter_map(|stored| match &stored.event {
+                Event::Downstream(downstream) if downstream.kind.as_str() == USAGE_KIND => {
+                    serde_json::from_value(downstream.payload.clone()).ok()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usage_payloads.len(), 3);
+        assert!(usage_payloads.iter().any(|payload| {
+            payload.input_tokens == 5
+                && payload.output_tokens == 2
+                && payload.model.as_str() == "compact-test"
+        }));
+    }
+
+    #[tokio::test]
+    async fn before_request_summary_usage_respects_turn_budget() {
+        let mut budget_tool_use = tool_use_response("call_1", "Echo", json!({"value": "a"}));
+        budget_tool_use.usage = Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let provider = CompactingProvider::new(vec![budget_tool_use, text_response("done")]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let summarizer = SummarizerHandle::new(Arc::new(FixedSummarizer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            usage: Usage {
+                input_tokens: 5,
+                output_tokens: 2,
+            },
+        }));
+        let mut session = TurnSession::in_memory();
+        let second_engine = engine(4)
+            .with_history_policy(HistoryPolicyHandle::new(BeforeRequestUsagePolicy))
+            .with_summarizer(summarizer)
+            .with_turn_budget(TurnBudget {
+                max_total_tokens: Some(8),
+                max_tool_calls: None,
+            });
+        let error = second_engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("hello").unwrap(),
+            )
+            .await
+            .expect_err("the summary pushes the turn over budget");
+        assert!(matches!(
+            error,
+            TurnError::BudgetExceeded {
+                limit: BudgetLimit::Tokens,
+                usage
+            } if usage
+                == Usage {
+                    input_tokens: 6,
+                    output_tokens: 3,
+                }
+        ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum RewriteCase {
+        DropWithoutSuperseded,
+        RewritePrompt,
+    }
+
+    struct CurrentTurnPolicy {
+        opt_in: bool,
+        case: RewriteCase,
+    }
+
+    impl HistoryPolicy for CurrentTurnPolicy {
+        fn rewrites_current_turn(&self) -> bool {
+            self.opt_in
+        }
+
+        async fn restore(
+            &self,
+            reader: &EventReaderHandle,
+            request: RestoreRequest<'_>,
+        ) -> Result<Projection, ContextError> {
+            RawHistoryPolicy.restore(reader, request).await
+        }
+
+        async fn materialize(
+            &self,
+            history: &History,
+            reader: &EventReaderHandle,
+            request: MaterializeRequest<'_>,
+            _capabilities: PolicyCapabilities<'_>,
+        ) -> Result<MaterializeOutcome, ContextError> {
+            if request.trigger != Trigger::BeforeRequest {
+                return Ok(MaterializeOutcome::Unchanged);
+            }
+            let latest = reader.latest_seq().await?;
+            let mut projection = projection_from_history(history, latest);
+            let prompt_seq = history
+                .entries()
+                .iter()
+                .find_map(|entry| match entry.source {
+                    EntrySource::Event(seq) if seq > request.turn_start => Some(seq),
+                    _ => None,
+                })
+                .expect("the current prompt is in history");
+            match self.case {
+                RewriteCase::DropWithoutSuperseded => {
+                    projection
+                        .entries
+                        .retain(|entry| entry.source == ProjectedSource::Event(prompt_seq));
+                }
+                RewriteCase::RewritePrompt => {
+                    let entry = projection
+                        .entries
+                        .iter_mut()
+                        .find(|entry| entry.source == ProjectedSource::Event(prompt_seq))
+                        .expect("the prompt entry is present");
+                    entry.message = Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: Text::from("rewritten prompt"),
+                        }],
+                    };
+                }
+            }
+            Ok(MaterializeOutcome::Projection(projection))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum OptIn {
+        No,
+        Yes,
+    }
+
+    async fn run_current_turn_policy(case: RewriteCase, opt_in: OptIn) -> TurnError {
+        let provider = CompactingProvider::new(vec![tool_use_response(
+            "call_1",
+            "Echo",
+            json!({"value": "x"}),
+        )]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let engine = engine(4).with_history_policy(HistoryPolicyHandle::new(CurrentTurnPolicy {
+            opt_in: matches!(opt_in, OptIn::Yes),
+            case,
+        }));
+        engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("prompt").unwrap(),
+            )
+            .await
+            .expect_err("the projection is rejected")
+    }
+
+    #[tokio::test]
+    async fn current_turn_projection_requires_opt_in() {
+        let default_error =
+            run_current_turn_policy(RewriteCase::DropWithoutSuperseded, OptIn::No).await;
+        match default_error {
+            TurnError::Context {
+                source: ContextError::InvalidProjection { message },
+                ..
+            } => assert_eq!(message.as_str(), "a current-turn entry was dropped"),
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let uncovered_error =
+            run_current_turn_policy(RewriteCase::DropWithoutSuperseded, OptIn::Yes).await;
+        match uncovered_error {
+            TurnError::Context {
+                source: ContextError::InvalidProjection { message },
+                ..
+            } => assert_eq!(
+                message.as_str(),
+                "a dropped current-turn entry is not covered by superseded"
+            ),
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let prompt_error = run_current_turn_policy(RewriteCase::RewritePrompt, OptIn::Yes).await;
+        match prompt_error {
+            TurnError::Context {
+                source: ContextError::InvalidProjection { message },
+                ..
+            } => assert_eq!(
+                message.as_str(),
+                "the current prompt was dropped or rewritten"
+            ),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    struct RewriteToolResultsPolicy;
+
+    impl HistoryPolicy for RewriteToolResultsPolicy {
+        fn rewrites_current_turn(&self) -> bool {
+            true
+        }
+
+        async fn restore(
+            &self,
+            reader: &EventReaderHandle,
+            request: RestoreRequest<'_>,
+        ) -> Result<Projection, ContextError> {
+            RawHistoryPolicy.restore(reader, request).await
+        }
+
+        async fn materialize(
+            &self,
+            history: &History,
+            reader: &EventReaderHandle,
+            request: MaterializeRequest<'_>,
+            _capabilities: PolicyCapabilities<'_>,
+        ) -> Result<MaterializeOutcome, ContextError> {
+            if request.trigger != Trigger::BeforeRequest {
+                return Ok(MaterializeOutcome::Unchanged);
+            }
+            let latest = reader.latest_seq().await?;
+            let mut entries = Vec::new();
+            let mut appended = Vec::new();
+            let mut changed = false;
+            for entry in history.entries() {
+                match entry.source {
+                    EntrySource::Event(seq)
+                        if seq > request.turn_start && is_tool_result(&entry.message) =>
+                    {
+                        let index = appended.len();
+                        appended.push(agnes_history::DownstreamEvent {
+                            kind: Text::from("test.tool_projection@v1"),
+                            payload: json!({"source_seq": seq.get()}),
+                        });
+                        entries.push(ProjectedEntry {
+                            source: ProjectedSource::Appended(index),
+                            message: custom_tool_result(&entry.message),
+                        });
+                        changed = true;
+                    }
+                    _ => entries.push(ProjectedEntry {
+                        source: projected_source(entry.source),
+                        message: entry.message.clone(),
+                    }),
+                }
+            }
+            if !changed {
+                return Ok(MaterializeOutcome::Unchanged);
+            }
+            let superseded = current_turn_tool_result_seqs(reader, request.turn_start)
+                .await?
+                .into_iter()
+                .map(|seq| SeqRange {
+                    start: seq,
+                    end: seq,
+                })
+                .collect();
+            Ok(MaterializeOutcome::Projection(Projection {
+                entries,
+                superseded,
+                appended,
+                summarized_through: history.summarized_through(),
+                materialized_through: latest,
+                usage: Usage::default(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_policy_can_rewrite_current_turn_tool_results() {
+        let provider = CompactingProvider::new(vec![
+            tool_use_response("call_1", "Echo", json!({"value": "a"})),
+            tool_use_response("call_2", "Echo", json!({"value": "b"})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let engine =
+            engine(4).with_history_policy(HistoryPolicyHandle::new(RewriteToolResultsPolicy));
+        engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("prompt").unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let results: Vec<_> = session
+            .history()
+            .entries()
+            .iter()
+            .filter(|entry| is_tool_result(&entry.message))
+            .collect();
+        assert_eq!(results.len(), 2);
+        for entry in results {
+            assert!(matches!(entry.source, EntrySource::Downstream(_)));
+            let ContentBlock::ToolResult { content, .. } = &entry.message.content[0] else {
+                panic!("expected a tool result");
+            };
+            assert!(content.as_str().starts_with("projected: "));
+        }
+        let stored = stored_events(&session).await;
+        let appended = stored
+            .iter()
+            .filter(|stored| {
+                matches!(&stored.event, Event::Downstream(downstream) if downstream.kind.as_str() == "test.tool_projection@v1")
+            })
+            .count();
+        assert_eq!(appended, 2);
+    }
+
+    const CUSTOM_CHECKPOINT_KIND: &str = "test.custom_projection@v1";
+
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct CustomReplacement {
+        replaced_seq: Seq,
+        message: Message,
+    }
+
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct CustomCheckpoint {
+        version: u32,
+        superseded: Vec<SeqRange>,
+        replacements: Vec<CustomReplacement>,
+    }
+
+    fn parse_custom_checkpoint(payload: &Value, checkpoint_seq: Seq) -> Option<CustomCheckpoint> {
+        let checkpoint: CustomCheckpoint = serde_json::from_value(payload.clone()).ok()?;
+        if checkpoint.version != 1
+            || checkpoint.superseded.is_empty()
+            || checkpoint.replacements.is_empty()
+        {
+            return None;
+        }
+        let mut previous_end: Option<Seq> = None;
+        for range in &checkpoint.superseded {
+            if range.start > range.end || range.end >= checkpoint_seq {
+                return None;
+            }
+            if previous_end.is_some_and(|end| range.start <= end) {
+                return None;
+            }
+            previous_end = Some(range.end);
+        }
+        for replacement in &checkpoint.replacements {
+            if !checkpoint.superseded.iter().any(|range| {
+                range.start <= replacement.replaced_seq && replacement.replaced_seq <= range.end
+            }) {
+                return None;
+            }
+        }
+        Some(checkpoint)
+    }
+
+    struct CustomOpenTurn {
+        start: Seq,
+        entries: Vec<ProjectedEntry>,
+        checkpoint_seen: bool,
+        checkpoint: Option<(Seq, CustomCheckpoint)>,
+    }
+
+    enum CustomLatest {
+        None,
+        Valid(Seq, CustomCheckpoint),
+        Invalid,
+    }
+
+    struct CustomScan {
+        committed: Vec<ProjectedEntry>,
+        latest: CustomLatest,
+        last_seq: Seq,
+    }
+
+    async fn scan_custom_log(
+        reader: &EventReaderHandle,
+        through: Option<Seq>,
+        current_turn: Seq,
+    ) -> Result<CustomScan, ContextError> {
+        let mut stream = reader
+            .stream_from(Seq::ZERO)
+            .await
+            .map_err(ContextError::from)?;
+        let mut committed = Vec::new();
+        let mut open: Option<CustomOpenTurn> = None;
+        let mut latest = CustomLatest::None;
+        let mut last_seq = Seq::ZERO;
+        while let Some(item) = stream.next().await {
+            let stored = item.map_err(ContextError::from)?;
+            if through.is_some_and(|limit| stored.seq > limit) {
+                break;
+            }
+            last_seq = stored.seq;
+            match stored.event {
+                Event::TurnStarted => {
+                    open = Some(CustomOpenTurn {
+                        start: stored.seq,
+                        entries: Vec::new(),
+                        checkpoint_seen: false,
+                        checkpoint: None,
+                    });
+                }
+                Event::UserMessage(message)
+                | Event::AssistantMessage(message)
+                | Event::ToolResult(message) => {
+                    let entry = ProjectedEntry {
+                        source: ProjectedSource::Event(stored.seq),
+                        message,
+                    };
+                    match &mut open {
+                        Some(turn) => turn.entries.push(entry),
+                        None => committed.push(entry),
+                    }
+                }
+                Event::TurnFinished { turn_start } => {
+                    if let Some(turn) = open.take() {
+                        if turn.start == turn_start {
+                            committed.extend(turn.entries);
+                            if turn.checkpoint_seen {
+                                latest = match turn.checkpoint {
+                                    Some((seq, checkpoint)) => CustomLatest::Valid(seq, checkpoint),
+                                    None => CustomLatest::Invalid,
+                                };
+                            }
+                        }
+                    }
+                }
+                Event::TurnAborted { turn_start, .. } => {
+                    if open.as_ref().is_some_and(|turn| turn.start == turn_start) {
+                        open = None;
+                    }
+                }
+                Event::Downstream(downstream) => {
+                    if downstream.kind.as_str() == CUSTOM_CHECKPOINT_KIND {
+                        if let Some(turn) = &mut open {
+                            turn.checkpoint_seen = true;
+                            turn.checkpoint =
+                                parse_custom_checkpoint(&downstream.payload, stored.seq)
+                                    .map(|parsed| (stored.seq, parsed));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(turn) = open {
+            if turn.start == current_turn {
+                committed.extend(turn.entries);
+            }
+        }
+        Ok(CustomScan {
+            committed,
+            latest,
+            last_seq,
+        })
+    }
+
+    fn rebuild_custom_entries(
+        entries: Vec<ProjectedEntry>,
+        checkpoint_seq: Seq,
+        checkpoint: &CustomCheckpoint,
+    ) -> Option<(Vec<ProjectedEntry>, Vec<SeqRange>)> {
+        let mut replacements = checkpoint.replacements.clone();
+        let mut rebuilt = Vec::new();
+        for entry in entries {
+            let ProjectedSource::Event(seq) = entry.source else {
+                rebuilt.push(entry);
+                continue;
+            };
+            if let Some(index) = replacements
+                .iter()
+                .position(|replacement| replacement.replaced_seq == seq)
+            {
+                let replacement = replacements.remove(index);
+                rebuilt.push(ProjectedEntry {
+                    source: ProjectedSource::Downstream(checkpoint_seq),
+                    message: replacement.message,
+                });
+            } else if !checkpoint
+                .superseded
+                .iter()
+                .any(|range| range.start <= seq && seq <= range.end)
+            {
+                rebuilt.push(entry);
+            }
+        }
+        replacements
+            .is_empty()
+            .then_some((rebuilt, checkpoint.superseded.clone()))
+    }
+
+    struct CustomCheckpointPolicy;
+
+    impl HistoryPolicy for CustomCheckpointPolicy {
+        fn rewrites_current_turn(&self) -> bool {
+            true
+        }
+
+        async fn restore(
+            &self,
+            reader: &EventReaderHandle,
+            request: RestoreRequest<'_>,
+        ) -> Result<Projection, ContextError> {
+            let scan = scan_custom_log(reader, request.through, request.turn_start).await?;
+            let materialized_through = request
+                .through
+                .map_or(scan.last_seq, |limit| limit.min(scan.last_seq));
+            let rebuilt = match scan.latest {
+                CustomLatest::None => Some((scan.committed, Vec::new())),
+                CustomLatest::Valid(checkpoint_seq, checkpoint) => {
+                    rebuild_custom_entries(scan.committed, checkpoint_seq, &checkpoint)
+                }
+                CustomLatest::Invalid => None,
+            };
+            let Some((entries, superseded)) = rebuilt else {
+                // Fall back to raw; never to an older checkpoint.
+                return RawHistoryPolicy.restore(reader, request).await;
+            };
+            Ok(Projection {
+                entries,
+                superseded,
+                appended: Vec::new(),
+                summarized_through: None,
+                materialized_through,
+                usage: Usage::default(),
+            })
+        }
+
+        async fn materialize(
+            &self,
+            history: &History,
+            reader: &EventReaderHandle,
+            request: MaterializeRequest<'_>,
+            _capabilities: PolicyCapabilities<'_>,
+        ) -> Result<MaterializeOutcome, ContextError> {
+            if request.trigger != Trigger::BeforeRequest {
+                return Ok(MaterializeOutcome::Unchanged);
+            }
+            let raw_results: Vec<(Seq, Message)> = history
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry.source {
+                    EntrySource::Event(seq)
+                        if seq > request.turn_start && is_tool_result(&entry.message) =>
+                    {
+                        Some((seq, custom_tool_result(&entry.message)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if raw_results.len() != 1 {
+                return Ok(MaterializeOutcome::Unchanged);
+            }
+            let superseded: Vec<SeqRange> =
+                current_turn_tool_result_seqs(reader, request.turn_start)
+                    .await?
+                    .into_iter()
+                    .map(|seq| SeqRange {
+                        start: seq,
+                        end: seq,
+                    })
+                    .collect();
+            let replacements: Vec<CustomReplacement> = raw_results
+                .iter()
+                .map(|(seq, message)| CustomReplacement {
+                    replaced_seq: *seq,
+                    message: message.clone(),
+                })
+                .collect();
+            let checkpoint = CustomCheckpoint {
+                version: 1,
+                superseded: superseded.clone(),
+                replacements,
+            };
+            let payload =
+                serde_json::to_value(&checkpoint).map_err(|error| ContextError::Policy {
+                    message: Text::from(error.to_string()),
+                })?;
+            let entries = history
+                .entries()
+                .iter()
+                .map(|entry| match entry.source {
+                    EntrySource::Event(seq)
+                        if seq > request.turn_start && is_tool_result(&entry.message) =>
+                    {
+                        ProjectedEntry {
+                            source: ProjectedSource::Appended(0),
+                            message: custom_tool_result(&entry.message),
+                        }
+                    }
+                    _ => ProjectedEntry {
+                        source: projected_source(entry.source),
+                        message: entry.message.clone(),
+                    },
+                })
+                .collect();
+            let latest = reader.latest_seq().await?;
+            Ok(MaterializeOutcome::Projection(Projection {
+                entries,
+                superseded,
+                appended: vec![agnes_history::DownstreamEvent {
+                    kind: Text::from(CUSTOM_CHECKPOINT_KIND),
+                    payload,
+                }],
+                summarized_through: history.summarized_through(),
+                materialized_through: latest,
+                usage: Usage::default(),
+            }))
+        }
+    }
+
+    struct CountingCallsProvider {
+        inner: Arc<CompactingProvider>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for CountingCallsProvider {
+        async fn complete(
+            &self,
+            request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.complete(request).await
+        }
+
+        fn model(&self) -> &ModelId {
+            self.inner.model()
+        }
+
+        fn kind(&self) -> ProviderKind {
+            self.inner.kind()
+        }
+    }
+
+    fn custom_payload_parts(superseded: Seq, replaced_seq: Seq, message: Message) -> Value {
+        serde_json::to_value(CustomCheckpoint {
+            version: 1,
+            superseded: vec![SeqRange {
+                start: superseded,
+                end: superseded,
+            }],
+            replacements: vec![CustomReplacement {
+                replaced_seq,
+                message,
+            }],
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn custom_policy_restores_projection_without_provider_calls() {
+        let inner = CompactingProvider::new(vec![
+            tool_use_response("call_1", "Echo", json!({"value": "a"})),
+            text_response("done"),
+        ]);
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let provider = CountingCallsProvider {
+            inner: Arc::clone(&inner),
+            calls: Arc::clone(&provider_calls),
+        };
+        let summarizer_calls = Arc::new(AtomicUsize::new(0));
+        let summarizer = SummarizerHandle::new(Arc::new(FixedSummarizer {
+            calls: Arc::clone(&summarizer_calls),
+            usage: Usage::default(),
+        }));
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let engine = engine(4)
+            .with_history_policy(HistoryPolicyHandle::new(CustomCheckpointPolicy))
+            .with_summarizer(summarizer);
+        engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("prompt").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
+
+        let stored = stored_events(&session).await;
+        let restored_log = InMemoryEventLog::new();
+        for stored in &stored {
+            restored_log.append(stored.event.clone()).await.unwrap();
+        }
+        provider_calls.store(0, Ordering::SeqCst);
+        let restored = TurnSession::resume(
+            EventReaderHandle::new(restored_log.clone()),
+            EventWriterHandle::new(restored_log),
+            HistoryPolicyHandle::new(CustomCheckpointPolicy),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(restored.history(), session.history());
+        assert_eq!(restored.history().summarized_through(), None);
+    }
+
+    async fn resume_custom_texts(events: Vec<Event>) -> Vec<String> {
+        let log = InMemoryEventLog::new();
+        for event in events {
+            log.append(event).await.unwrap();
+        }
+        let restored = TurnSession::resume(
+            EventReaderHandle::new(log.clone()),
+            EventWriterHandle::new(log),
+            HistoryPolicyHandle::new(CustomCheckpointPolicy),
+        )
+        .await
+        .unwrap();
+        restored
+            .history()
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry.message.content.first() {
+                Some(ContentBlock::Text { text }) => Some(text.as_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn custom_policy_restore_ignores_unfinished_and_invalid_checkpoints() {
+        let user = |text: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: Text::from(text),
+            }],
+        };
+        assert_eq!(
+            resume_custom_texts(vec![
+                Event::TurnStarted,
+                Event::UserMessage(user("prior")),
+                Event::TurnFinished {
+                    turn_start: Seq::START,
+                },
+                Event::TurnStarted,
+                Event::UserMessage(user("aborted")),
+                Event::Downstream(agnes_history::DownstreamEvent {
+                    kind: Text::from(CUSTOM_CHECKPOINT_KIND),
+                    payload: custom_payload_parts(
+                        Seq::from(2),
+                        Seq::from(2),
+                        user("should not appear"),
+                    ),
+                }),
+                Event::TurnAborted {
+                    turn_start: Seq::from(4),
+                    category: None,
+                    reason: None,
+                },
+            ])
+            .await,
+            vec!["prior"]
+        );
+        assert_eq!(
+            resume_custom_texts(vec![
+                Event::TurnStarted,
+                Event::UserMessage(user("prior")),
+                Event::TurnFinished {
+                    turn_start: Seq::START,
+                },
+                Event::TurnStarted,
+                Event::UserMessage(user("incomplete")),
+                Event::Downstream(agnes_history::DownstreamEvent {
+                    kind: Text::from(CUSTOM_CHECKPOINT_KIND),
+                    payload: custom_payload_parts(
+                        Seq::from(2),
+                        Seq::from(2),
+                        user("should not appear"),
+                    ),
+                }),
+            ])
+            .await,
+            vec!["prior"]
+        );
+        assert_eq!(
+            resume_custom_texts(vec![
+                Event::TurnStarted,
+                Event::UserMessage(user("question")),
+                Event::Downstream(agnes_history::DownstreamEvent {
+                    kind: Text::from(CUSTOM_CHECKPOINT_KIND),
+                    payload: custom_payload_parts(Seq::from(2), Seq::from(2), user("summary1")),
+                }),
+                Event::TurnFinished {
+                    turn_start: Seq::START,
+                },
+                Event::TurnStarted,
+                Event::UserMessage(user("second")),
+                Event::Downstream(agnes_history::DownstreamEvent {
+                    kind: Text::from(CUSTOM_CHECKPOINT_KIND),
+                    payload: json!({"version": 99}),
+                }),
+                Event::TurnFinished {
+                    turn_start: Seq::from(5),
+                },
+            ])
+            .await,
+            vec!["question", "second"]
+        );
     }
 }

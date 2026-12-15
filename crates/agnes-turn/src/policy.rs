@@ -1,16 +1,12 @@
 //! Context policy contracts and the default replay strategy.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
-use agnes_history::{
-    DownstreamEvent, EntrySource, Event, EventLogError, EventReaderHandle, History, HistoryEntry,
-    Seq,
-};
-use agnes_message::{ContentBlock, Message, Role, Text, ToolId};
+use agnes_history::{DownstreamEvent, Event, EventLogError, EventReaderHandle, History, Seq};
+use agnes_message::{Message, Text};
 use agnes_provider::Usage;
 use agnes_runtime::Cancellation;
 use async_trait::async_trait;
@@ -179,6 +175,8 @@ pub enum Trigger {
     TurnStart,
     /// The engine detected context-budget pressure.
     BudgetPressure,
+    /// Before a subsequent provider request in the same turn.
+    BeforeRequest,
     /// The provider reported an overflow (K2).
     Overflow,
 }
@@ -190,6 +188,9 @@ pub struct MaterializeRequest<'a> {
     pub trigger: Trigger,
     /// Sequence of the current turn's `TurnStarted`.
     pub turn_start: Seq,
+    /// Zero-based index of the provider request that will follow, within
+    /// this turn.
+    pub request_index: u32,
     /// Model that will receive the context.
     pub model: &'a str,
     /// Per-response output token cap.
@@ -232,6 +233,16 @@ pub struct SeqRange {
     pub end: Seq,
 }
 
+/// The result of asking a policy to materialize a read model.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum MaterializeOutcome {
+    /// The policy did not change the read model and produced no usage.
+    Unchanged,
+    /// A candidate read model to validate and apply.
+    Projection(Projection),
+}
+
 /// A candidate read model returned by a policy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projection {
@@ -258,6 +269,12 @@ pub trait HistoryPolicy: Send + Sync {
         request: RestoreRequest<'_>,
     ) -> impl Future<Output = Result<Projection, ContextError>> + Send;
 
+    /// Whether this policy may rewrite or drop non-prompt entries of the
+    /// current turn.
+    fn rewrites_current_turn(&self) -> bool {
+        false
+    }
+
     /// Materializes a read model during a turn.
     fn materialize(
         &self,
@@ -265,7 +282,7 @@ pub trait HistoryPolicy: Send + Sync {
         reader: &EventReaderHandle,
         request: MaterializeRequest<'_>,
         capabilities: PolicyCapabilities<'_>,
-    ) -> impl Future<Output = Result<Projection, ContextError>> + Send;
+    ) -> impl Future<Output = Result<MaterializeOutcome, ContextError>> + Send;
 }
 
 #[async_trait]
@@ -276,13 +293,15 @@ trait DynHistoryPolicy: Send + Sync {
         request: RestoreRequest<'_>,
     ) -> Result<Projection, ContextError>;
 
+    fn rewrites_current_turn(&self) -> bool;
+
     async fn materialize(
         &self,
         history: &History,
         reader: &EventReaderHandle,
         request: MaterializeRequest<'_>,
         capabilities: PolicyCapabilities<'_>,
-    ) -> Result<Projection, ContextError>;
+    ) -> Result<MaterializeOutcome, ContextError>;
 }
 
 #[async_trait]
@@ -298,13 +317,17 @@ where
         HistoryPolicy::restore(self, reader, request).await
     }
 
+    fn rewrites_current_turn(&self) -> bool {
+        HistoryPolicy::rewrites_current_turn(self)
+    }
+
     async fn materialize(
         &self,
         history: &History,
         reader: &EventReaderHandle,
         request: MaterializeRequest<'_>,
         capabilities: PolicyCapabilities<'_>,
-    ) -> Result<Projection, ContextError> {
+    ) -> Result<MaterializeOutcome, ContextError> {
         HistoryPolicy::materialize(self, history, reader, request, capabilities).await
     }
 }
@@ -344,6 +367,13 @@ impl HistoryPolicyHandle {
         self.0.restore(reader, request).await
     }
 
+    /// Whether this policy may rewrite or drop non-prompt entries of the
+    /// current turn.
+    #[must_use]
+    pub fn rewrites_current_turn(&self) -> bool {
+        self.0.rewrites_current_turn()
+    }
+
     /// Materializes a read model during a turn.
     ///
     /// # Errors
@@ -355,7 +385,7 @@ impl HistoryPolicyHandle {
         reader: &EventReaderHandle,
         request: MaterializeRequest<'_>,
         capabilities: PolicyCapabilities<'_>,
-    ) -> Result<Projection, ContextError> {
+    ) -> Result<MaterializeOutcome, ContextError> {
         self.0
             .materialize(history, reader, request, capabilities)
             .await
@@ -414,11 +444,15 @@ impl HistoryPolicy for RawHistoryPolicy {
         reader: &EventReaderHandle,
         request: MaterializeRequest<'_>,
         _capabilities: PolicyCapabilities<'_>,
-    ) -> impl Future<Output = Result<Projection, ContextError>> + Send {
+    ) -> impl Future<Output = Result<MaterializeOutcome, ContextError>> + Send {
         let reader = reader.clone();
         // `MaterializeRequest` has no `through`: materialization always runs
         // to the latest event.
-        async move { replay(&reader, request.turn_start, Seq::ZERO, None).await }
+        async move {
+            replay(&reader, request.turn_start, Seq::ZERO, None)
+                .await
+                .map(MaterializeOutcome::Projection)
+        }
     }
 }
 
@@ -492,253 +526,6 @@ async fn replay(
     })
 }
 
-/// The current turn's in-memory events, used to check rules 4 and 5.
-pub(crate) struct CurrentTurn<'a> {
-    pub turn_start: Seq,
-    pub messages: &'a [(Seq, Message)],
-}
-
-/// Whether a projection may append downstream facts and report usage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectionMode {
-    /// Restoring from the log: read-only, no appended facts.
-    Restore,
-    /// Materializing during a turn: may append checkpoint facts.
-    Materialize,
-}
-
-impl ProjectionMode {
-    const fn may_append(self) -> bool {
-        matches!(self, Self::Materialize)
-    }
-}
-
-/// Validates a projection against the kernel's rules 1–6 and 8.
-pub(crate) fn validate_projection(
-    projection: &Projection,
-    latest_seq: Seq,
-    current: Option<&CurrentTurn<'_>>,
-    mode: ProjectionMode,
-) -> Result<(), ContextError> {
-    let appended_allowed = mode.may_append();
-    let invalid = |message: &'static str| ContextError::InvalidProjection {
-        message: Text::from(message),
-    };
-
-    // Rule 8: restore must not write. Materialization may append downstream
-    // facts and report the usage spent to produce them.
-    if !appended_allowed && !projection.appended.is_empty() {
-        return Err(invalid(
-            "restore projections may not append downstream events",
-        ));
-    }
-    if !appended_allowed && projection.usage != Usage::default() {
-        return Err(invalid("restore projections must not report usage"));
-    }
-    if projection.materialized_through > latest_seq {
-        return Err(invalid("projection is ahead of the event log"));
-    }
-    if latest_seq == Seq::ZERO && projection.materialized_through != Seq::ZERO {
-        return Err(invalid("an empty log materializes through ZERO"));
-    }
-
-    // Rule 3: the supersession ledger is ordered, disjoint, and within bounds.
-    let mut previous_end: Option<Seq> = None;
-    for range in &projection.superseded {
-        if range.start > range.end {
-            return Err(invalid("superseded range starts after it ends"));
-        }
-        if range.end > latest_seq {
-            return Err(invalid("superseded range is beyond the event log"));
-        }
-        if previous_end.is_some_and(|end| range.start <= end) {
-            return Err(invalid("superseded ranges overlap or are unordered"));
-        }
-        previous_end = Some(range.end);
-    }
-    let is_superseded = |seq: Seq| {
-        projection
-            .superseded
-            .iter()
-            .any(|range| range.start <= seq && seq <= range.end)
-    };
-
-    // Rules 1–3: unique sources, ordered event entries, no superseded survivors.
-    let mut seen = HashSet::new();
-    let mut seen_appended = HashSet::new();
-    let mut last_event = Seq::ZERO;
-    for entry in &projection.entries {
-        let seq = match entry.source {
-            ProjectedSource::Event(seq) | ProjectedSource::Downstream(seq) => seq,
-            ProjectedSource::Appended(index) => {
-                if !appended_allowed {
-                    return Err(invalid(
-                        "restore projections may not reference appended events",
-                    ));
-                }
-                if index >= projection.appended.len() {
-                    return Err(invalid("appended entry index is out of range"));
-                }
-                if !seen_appended.insert(index) {
-                    return Err(invalid("duplicate appended entry index"));
-                }
-                continue;
-            }
-        };
-        if seq > projection.materialized_through {
-            return Err(invalid("entry is beyond the materialized watermark"));
-        }
-        if !seen.insert(seq) {
-            return Err(invalid("duplicate projection source"));
-        }
-        if let ProjectedSource::Event(seq) = entry.source {
-            if seq <= last_event {
-                return Err(invalid("event entries are not in sequence order"));
-            }
-            last_event = seq;
-            if is_superseded(seq) {
-                return Err(invalid("retained entry falls in a superseded range"));
-            }
-        }
-    }
-
-    if let Some(current) = current {
-        validate_current_turn(projection, current)?;
-    }
-
-    validate_tool_pairing(&projection.entries)?;
-    if matches!(mode, ProjectionMode::Materialize) {
-        validate_request_shape(&projection.entries)?;
-    }
-    Ok(())
-}
-
-/// Rules 4–5: the current prompt and current-turn entries are verbatim.
-fn validate_current_turn(
-    projection: &Projection,
-    current: &CurrentTurn<'_>,
-) -> Result<(), ContextError> {
-    let invalid = |message: &'static str| ContextError::InvalidProjection {
-        message: Text::from(message),
-    };
-    if let Some((prompt_seq, prompt)) = current.messages.first() {
-        let retained = projection
-            .entries
-            .iter()
-            .find(|entry| entry.source == ProjectedSource::Event(*prompt_seq));
-        match retained {
-            Some(entry) if entry.message == *prompt => {}
-            _ => return Err(invalid("the current prompt was dropped or rewritten")),
-        }
-    }
-    for entry in &projection.entries {
-        if let ProjectedSource::Event(seq) = entry.source {
-            if seq > current.turn_start
-                && !current
-                    .messages
-                    .iter()
-                    .any(|(known, message)| *known == seq && *message == entry.message)
-            {
-                return Err(invalid("a current-turn entry does not match the log"));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Rule 7: a projection used for the next provider request must be a valid
-/// request shape. Restores are not requests and skip this check.
-fn validate_request_shape(entries: &[ProjectedEntry]) -> Result<(), ContextError> {
-    let invalid = |message: &'static str| ContextError::InvalidProjection {
-        message: Text::from(message),
-    };
-    let Some(first) = entries.first() else {
-        return Err(invalid("a materialized context is empty"));
-    };
-    if first.message.role != Role::User {
-        return Err(invalid(
-            "a materialized context must start with a user message",
-        ));
-    }
-    if entries
-        .last()
-        .is_some_and(|last| last.message.role != Role::User)
-    {
-        return Err(invalid(
-            "a materialized context must end with a user message",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_tool_pairing(entries: &[ProjectedEntry]) -> Result<(), ContextError> {
-    let invalid = |message: &'static str| ContextError::InvalidProjection {
-        message: Text::from(message),
-    };
-    let mut index = 0;
-    while index < entries.len() {
-        let message = &entries[index].message;
-        let uses = tool_uses(message);
-        if !tool_results(message).is_empty() && uses.is_empty() {
-            return Err(invalid("orphan tool result in the projection"));
-        }
-        if uses.is_empty() {
-            index += 1;
-            continue;
-        }
-        let Some(next) = entries.get(index + 1) else {
-            return Err(invalid("a tool use has no matching result"));
-        };
-        if !tool_uses(&next.message).is_empty() || tool_results(&next.message) != uses {
-            return Err(invalid("tool use and result ids do not match"));
-        }
-        index += 2;
-    }
-    Ok(())
-}
-
-fn tool_uses(message: &Message) -> HashSet<ToolId> {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn tool_results(message: &Message) -> HashSet<ToolId> {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-pub(crate) fn history_from_projection(projection: Projection) -> History {
-    let materialized_through = projection.materialized_through;
-    let summarized_through = projection.summarized_through;
-    let entries = projection
-        .entries
-        .into_iter()
-        .map(|entry| HistoryEntry {
-            source: match entry.source {
-                ProjectedSource::Event(seq) => EntrySource::Event(seq),
-                ProjectedSource::Downstream(seq) => EntrySource::Downstream(seq),
-                ProjectedSource::Appended(_) => EntrySource::Downstream(materialized_through),
-            },
-            message: entry.message,
-        })
-        .collect();
-    let mut history = History::from_entries(entries, Some(materialized_through));
-    history.set_summarized_through(summarized_through);
-    history
-}
-
 #[cfg(test)]
 mod tests {
     use agnes_history::{Event, EventReaderHandle, EventWriter, History, InMemoryEventLog, Seq};
@@ -746,8 +533,8 @@ mod tests {
     use agnes_runtime::Cancellation;
 
     use super::{
-        HistoryPolicy, MaterializeRequest, PolicyCapabilities, ProjectedSource, ProjectionMode,
-        RawHistoryPolicy, RestoreRequest, Trigger, validate_projection,
+        HistoryPolicy, MaterializeOutcome, MaterializeRequest, PolicyCapabilities, ProjectedSource,
+        RawHistoryPolicy, RestoreRequest, Trigger,
     };
 
     fn capabilities(cancellation: &Cancellation) -> PolicyCapabilities<'_> {
@@ -789,11 +576,27 @@ mod tests {
         MaterializeRequest {
             trigger: Trigger::TurnStart,
             turn_start: Seq::from(turn_start),
+            request_index: 0,
             model: "test-model",
             max_output_tokens: 100,
             context_budget: None,
             last_input_tokens: None,
             context_window: None,
+        }
+    }
+
+    #[test]
+    fn trigger_serializes_stable_names() {
+        for (trigger, name) in [
+            (Trigger::TurnStart, "turn_start"),
+            (Trigger::BudgetPressure, "budget_pressure"),
+            (Trigger::BeforeRequest, "before_request"),
+            (Trigger::Overflow, "overflow"),
+        ] {
+            let encoded = serde_json::to_string(&trigger).unwrap();
+            assert_eq!(encoded, format!("\"{name}\""));
+            let decoded: Trigger = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, trigger);
         }
     }
 
@@ -902,6 +705,9 @@ mod tests {
             )
             .await
             .unwrap();
+        let MaterializeOutcome::Projection(projection) = projection else {
+            panic!("expected a projection");
+        };
 
         assert_eq!(projection.entries.len(), 2);
         assert_eq!(
@@ -924,7 +730,7 @@ mod tests {
 
         let cancellation = Cancellation::new();
 
-        let projection = RawHistoryPolicy
+        let outcome = RawHistoryPolicy
             .materialize(
                 &History::new(),
                 &reader,
@@ -933,6 +739,9 @@ mod tests {
             )
             .await
             .unwrap();
+        let MaterializeOutcome::Projection(projection) = outcome else {
+            panic!("expected a projection");
+        };
 
         assert_eq!(projection.entries.len(), 1);
         assert_eq!(projection.materialized_through, seqs[1]);
@@ -970,238 +779,5 @@ mod tests {
             ProjectedSource::Event(seqs[2])
         );
         assert_eq!(projection.materialized_through, seqs[3]);
-    }
-
-    #[test]
-    fn validate_projection_rejects_overlapping_superseded_ranges() {
-        let projection = super::Projection {
-            entries: Vec::new(),
-            superseded: vec![
-                super::SeqRange {
-                    start: Seq::START,
-                    end: Seq::from(3),
-                },
-                super::SeqRange {
-                    start: Seq::from(3),
-                    end: Seq::from(4),
-                },
-            ],
-            appended: Vec::new(),
-            summarized_through: None,
-            materialized_through: Seq::from(4),
-            usage: agnes_provider::Usage::default(),
-        };
-
-        assert!(
-            validate_projection(&projection, Seq::from(4), None, ProjectionMode::Restore).is_err()
-        );
-    }
-
-    #[test]
-    fn validate_projection_rejects_a_retained_superseded_entry() {
-        let projection = super::Projection {
-            entries: vec![super::ProjectedEntry {
-                source: ProjectedSource::Event(Seq::START),
-                message: message(Role::User, "one"),
-            }],
-            superseded: vec![super::SeqRange {
-                start: Seq::START,
-                end: Seq::START,
-            }],
-            appended: Vec::new(),
-            summarized_through: None,
-            materialized_through: Seq::START,
-            usage: agnes_provider::Usage::default(),
-        };
-
-        assert!(
-            validate_projection(&projection, Seq::START, None, ProjectionMode::Restore).is_err()
-        );
-    }
-
-    #[test]
-    fn validate_projection_rejects_a_duplicate_sequence_across_kinds() {
-        let projection = super::Projection {
-            entries: vec![
-                super::ProjectedEntry {
-                    source: ProjectedSource::Event(Seq::START),
-                    message: message(Role::User, "one"),
-                },
-                super::ProjectedEntry {
-                    source: ProjectedSource::Downstream(Seq::START),
-                    message: message(Role::User, "two"),
-                },
-            ],
-            superseded: Vec::new(),
-            appended: Vec::new(),
-            summarized_through: None,
-            materialized_through: Seq::START,
-            usage: agnes_provider::Usage::default(),
-        };
-
-        assert!(
-            validate_projection(&projection, Seq::START, None, ProjectionMode::Restore).is_err()
-        );
-    }
-
-    #[test]
-    fn validate_projection_rejects_a_rewritten_current_prompt() {
-        let projection = super::Projection {
-            entries: vec![super::ProjectedEntry {
-                source: ProjectedSource::Event(Seq::from(2)),
-                message: message(Role::User, "rewritten"),
-            }],
-            superseded: Vec::new(),
-            appended: Vec::new(),
-            summarized_through: None,
-            materialized_through: Seq::from(2),
-            usage: agnes_provider::Usage::default(),
-        };
-        let known = [(Seq::from(2), message(Role::User, "original"))];
-        let current = super::CurrentTurn {
-            turn_start: Seq::START,
-            messages: &known,
-        };
-
-        assert!(
-            validate_projection(
-                &projection,
-                Seq::from(2),
-                Some(&current),
-                ProjectionMode::Restore,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validate_projection_rejects_a_materialized_request_ending_with_assistant() {
-        let projection = super::Projection {
-            entries: vec![
-                super::ProjectedEntry {
-                    source: ProjectedSource::Event(Seq::START),
-                    message: message(Role::User, "prompt"),
-                },
-                super::ProjectedEntry {
-                    source: ProjectedSource::Downstream(Seq::from(2)),
-                    message: message(Role::Assistant, "answer"),
-                },
-            ],
-            superseded: Vec::new(),
-            appended: Vec::new(),
-            summarized_through: None,
-            materialized_through: Seq::from(2),
-            usage: agnes_provider::Usage::default(),
-        };
-
-        assert!(
-            validate_projection(&projection, Seq::from(2), None, ProjectionMode::Materialize,)
-                .is_err()
-        );
-        assert!(
-            validate_projection(&projection, Seq::from(2), None, ProjectionMode::Restore).is_ok()
-        );
-    }
-
-    #[test]
-    fn validate_projection_rejects_an_orphan_tool_result() {
-        let projection = super::Projection {
-            entries: vec![super::ProjectedEntry {
-                source: ProjectedSource::Event(Seq::START),
-                message: Message {
-                    role: Role::User,
-                    content: vec![agnes_message::ContentBlock::ToolResult {
-                        tool_use_id: agnes_message::ToolId::try_from("call_1").unwrap(),
-                        content: Text::from("orphan"),
-                        is_error: false,
-                    }],
-                },
-            }],
-            superseded: Vec::new(),
-            appended: Vec::new(),
-            summarized_through: None,
-            materialized_through: Seq::START,
-            usage: agnes_provider::Usage::default(),
-        };
-
-        assert!(
-            validate_projection(&projection, Seq::START, None, ProjectionMode::Restore).is_err()
-        );
-    }
-
-    #[test]
-    fn validate_projection_allows_appended_entries_when_materializing() {
-        let projection = super::Projection {
-            entries: vec![super::ProjectedEntry {
-                source: ProjectedSource::Appended(0),
-                message: message(Role::User, "summary"),
-            }],
-            superseded: vec![super::SeqRange {
-                start: Seq::START,
-                end: Seq::START,
-            }],
-            appended: vec![agnes_history::DownstreamEvent {
-                kind: Text::from(crate::COMPACTION_KIND),
-                payload: serde_json::json!({}),
-            }],
-            summarized_through: Some(Seq::START),
-            materialized_through: Seq::START,
-            usage: agnes_provider::Usage {
-                input_tokens: 10,
-                output_tokens: 2,
-            },
-        };
-
-        assert!(
-            validate_projection(&projection, Seq::START, None, ProjectionMode::Materialize).is_ok()
-        );
-        assert!(
-            validate_projection(&projection, Seq::START, None, ProjectionMode::Restore).is_err()
-        );
-    }
-
-    #[test]
-    fn validate_projection_rejects_an_out_of_range_appended_index() {
-        let projection = super::Projection {
-            entries: vec![super::ProjectedEntry {
-                source: ProjectedSource::Appended(1),
-                message: message(Role::User, "summary"),
-            }],
-            superseded: Vec::new(),
-            appended: Vec::new(),
-            summarized_through: None,
-            materialized_through: Seq::START,
-            usage: agnes_provider::Usage::default(),
-        };
-
-        assert!(
-            validate_projection(&projection, Seq::START, None, ProjectionMode::Materialize)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn validate_projection_rejects_out_of_order_entries() {
-        let projection = super::Projection {
-            entries: vec![
-                super::ProjectedEntry {
-                    source: ProjectedSource::Event(Seq::from(2)),
-                    message: message(Role::User, "two"),
-                },
-                super::ProjectedEntry {
-                    source: ProjectedSource::Event(Seq::START),
-                    message: message(Role::User, "one"),
-                },
-            ],
-            superseded: Vec::new(),
-            appended: Vec::new(),
-            summarized_through: None,
-            materialized_through: Seq::from(2),
-            usage: agnes_provider::Usage::default(),
-        };
-
-        assert!(
-            validate_projection(&projection, Seq::from(2), None, ProjectionMode::Restore).is_err()
-        );
     }
 }

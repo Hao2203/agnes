@@ -16,9 +16,9 @@ use serde_json::Value;
 
 use crate::downstream::{COMPACTION_KIND, COMPACTION_VERSION, CompactionCheckpoint};
 use crate::policy::{
-    ContextError, HistoryPolicy, MaterializeRequest, PolicyCapabilities, ProjectedEntry,
-    ProjectedSource, Projection, RestoreRequest, SeqRange, SummarizeError, SummarizeRequest,
-    Trigger,
+    ContextError, HistoryPolicy, MaterializeOutcome, MaterializeRequest, PolicyCapabilities,
+    ProjectedEntry, ProjectedSource, Projection, RestoreRequest, SeqRange, SummarizeError,
+    SummarizeRequest, Trigger,
 };
 
 /// The `policy` marker this policy writes into its checkpoints.
@@ -32,7 +32,14 @@ pub struct SummaryHistoryPolicy;
 struct OpenTurn {
     start: Seq,
     entries: Vec<ProjectedEntry>,
+    checkpoint_seen: bool,
     checkpoint: Option<(Seq, CompactionCheckpoint)>,
+}
+
+enum LatestCheckpoint {
+    None,
+    Valid(Seq, CompactionCheckpoint),
+    Invalid,
 }
 
 impl HistoryPolicy for SummaryHistoryPolicy {
@@ -46,13 +53,15 @@ impl HistoryPolicy for SummaryHistoryPolicy {
             .through
             .map_or(scan.last_seq, |limit| limit.min(scan.last_seq));
         Ok(match scan.latest {
-            Some((checkpoint_seq, checkpoint)) => projection_from_checkpoint(
+            LatestCheckpoint::Valid(checkpoint_seq, checkpoint) => projection_from_checkpoint(
                 checkpoint_seq,
                 checkpoint,
                 scan.committed,
                 materialized_through,
             ),
-            None => raw_projection(scan.committed, materialized_through),
+            LatestCheckpoint::None | LatestCheckpoint::Invalid => {
+                raw_projection(scan.committed, materialized_through)
+            }
         })
     }
 
@@ -62,15 +71,14 @@ impl HistoryPolicy for SummaryHistoryPolicy {
         reader: &EventReaderHandle,
         request: MaterializeRequest<'_>,
         capabilities: PolicyCapabilities<'_>,
-    ) -> Result<Projection, ContextError> {
+    ) -> Result<MaterializeOutcome, ContextError> {
         if !under_pressure(&request) {
-            return current_projection(history, reader).await;
+            return Ok(MaterializeOutcome::Unchanged);
         }
         let Some(last_prior_seq) = prior_last_seq(history, request.turn_start) else {
-            // Nothing precedes the current turn, so there is nothing to
-            // compact. The read model may already be the compact form, so
-            // return it unchanged instead of replaying the raw log.
-            return current_projection(history, reader).await;
+            // Nothing raw precedes the current turn, so there is nothing to
+            // compact. The read model is already the compact form.
+            return Ok(MaterializeOutcome::Unchanged);
         };
         let summarizer = capabilities
             .summarizer
@@ -102,12 +110,13 @@ impl HistoryPolicy for SummaryHistoryPolicy {
             idempotency_key,
         )
         .await
+        .map(MaterializeOutcome::Projection)
     }
 }
 
 struct Scan {
     committed: Vec<ProjectedEntry>,
-    latest: Option<(Seq, CompactionCheckpoint)>,
+    latest: LatestCheckpoint,
     last_seq: Seq,
 }
 
@@ -119,7 +128,7 @@ async fn scan_log(
     let mut stream = reader.stream_from(Seq::ZERO).await?;
     let mut committed = Vec::new();
     let mut open: Option<OpenTurn> = None;
-    let mut latest: Option<(Seq, CompactionCheckpoint)> = None;
+    let mut latest = LatestCheckpoint::None;
     let mut last_seq = Seq::ZERO;
 
     while let Some(item) = stream.next().await {
@@ -133,6 +142,7 @@ async fn scan_log(
                 open = Some(OpenTurn {
                     start: stored.seq,
                     entries: Vec::new(),
+                    checkpoint_seen: false,
                     checkpoint: None,
                 });
             }
@@ -152,8 +162,13 @@ async fn scan_log(
                 if let Some(turn) = open.take() {
                     if turn.start == turn_start {
                         committed.extend(turn.entries);
-                        if let Some(checkpoint) = turn.checkpoint {
-                            latest = Some(checkpoint);
+                        if turn.checkpoint_seen {
+                            latest = match turn.checkpoint {
+                                Some(checkpoint) => {
+                                    LatestCheckpoint::Valid(checkpoint.0, checkpoint.1)
+                                }
+                                None => LatestCheckpoint::Invalid,
+                            };
                         }
                     }
                 }
@@ -166,10 +181,9 @@ async fn scan_log(
             Event::Downstream(downstream) => {
                 if let Some(turn) = &mut open {
                     if downstream.kind.as_str() == COMPACTION_KIND {
-                        if let Some(checkpoint) = parse_checkpoint(&downstream.payload, stored.seq)
-                        {
-                            turn.checkpoint = Some((stored.seq, checkpoint));
-                        }
+                        turn.checkpoint_seen = true;
+                        turn.checkpoint = parse_checkpoint(&downstream.payload, stored.seq)
+                            .map(|checkpoint| (stored.seq, checkpoint));
                     }
                 }
             }
@@ -247,14 +261,6 @@ fn source_seq(source: EntrySource) -> Option<Seq> {
     }
 }
 
-fn projected_source(source: EntrySource) -> ProjectedSource {
-    match source {
-        EntrySource::Event(seq) => ProjectedSource::Event(seq),
-        EntrySource::Downstream(seq) => ProjectedSource::Downstream(seq),
-        EntrySource::Summary { compaction } => ProjectedSource::Downstream(compaction),
-    }
-}
-
 fn prior_messages(history: &History, turn_start: Seq) -> Vec<Message> {
     history
         .entries()
@@ -262,40 +268,6 @@ fn prior_messages(history: &History, turn_start: Seq) -> Vec<Message> {
         .filter(|entry| source_seq(entry.source).is_some_and(|seq| seq < turn_start))
         .map(|entry| entry.message.clone())
         .collect()
-}
-
-async fn current_projection(
-    history: &History,
-    reader: &EventReaderHandle,
-) -> Result<Projection, ContextError> {
-    let materialized_through = reader.latest_seq().await?;
-    Ok(projection_from_history(history, materialized_through))
-}
-
-fn projection_from_history(history: &History, materialized_through: Seq) -> Projection {
-    let summarized_through = history.summarized_through();
-    Projection {
-        entries: history
-            .entries()
-            .iter()
-            .map(|entry| ProjectedEntry {
-                source: projected_source(entry.source),
-                message: entry.message.clone(),
-            })
-            .collect(),
-        superseded: summarized_through
-            .map(|end| {
-                vec![SeqRange {
-                    start: Seq::START,
-                    end,
-                }]
-            })
-            .unwrap_or_default(),
-        appended: Vec::new(),
-        summarized_through,
-        materialized_through,
-        usage: Usage::default(),
-    }
 }
 
 async fn summarize_with_overflow(
@@ -463,6 +435,7 @@ fn trigger_name(trigger: Trigger) -> &'static str {
     match trigger {
         Trigger::TurnStart => "turn_start",
         Trigger::BudgetPressure => "budget_pressure",
+        Trigger::BeforeRequest => "before_request",
         Trigger::Overflow => "overflow",
     }
 }
@@ -510,9 +483,9 @@ mod tests {
 
     use crate::downstream::{COMPACTION_KIND, CompactionCheckpoint};
     use crate::policy::{
-        ContextError, HistoryPolicy, MaterializeRequest, PolicyCapabilities, ProjectedSource,
-        RawHistoryPolicy, RestoreRequest, SeqRange, SummarizeError, SummarizeRequest, Summarizer,
-        SummarizerHandle, Summary, Trigger,
+        ContextError, HistoryPolicy, MaterializeOutcome, MaterializeRequest, PolicyCapabilities,
+        ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange, SummarizeError,
+        SummarizeRequest, Summarizer, SummarizerHandle, Summary, Trigger,
     };
 
     use super::SummaryHistoryPolicy;
@@ -563,10 +536,18 @@ mod tests {
         }
     }
 
+    fn projection(outcome: MaterializeOutcome) -> Projection {
+        match outcome {
+            MaterializeOutcome::Projection(projection) => projection,
+            MaterializeOutcome::Unchanged => panic!("expected a projection"),
+        }
+    }
+
     fn pressure_request(turn_start: u64) -> MaterializeRequest<'static> {
         MaterializeRequest {
             trigger: Trigger::BudgetPressure,
             turn_start: Seq::from(turn_start),
+            request_index: 1,
             model: "test-model",
             max_output_tokens: 100,
             context_budget: Some(10),
@@ -640,6 +621,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trigger_names_cover_before_request() {
+        assert_eq!(super::trigger_name(Trigger::TurnStart), "turn_start");
+        assert_eq!(
+            super::trigger_name(Trigger::BudgetPressure),
+            "budget_pressure"
+        );
+        assert_eq!(
+            super::trigger_name(Trigger::BeforeRequest),
+            "before_request"
+        );
+        assert_eq!(super::trigger_name(Trigger::Overflow), "overflow");
+    }
+
     #[tokio::test]
     async fn compacts_the_entries_before_the_current_turn() {
         let prior = [
@@ -684,6 +679,7 @@ mod tests {
                 },
             )
             .await
+            .map(projection)
             .unwrap();
 
         assert_eq!(summarizer.seen().len(), 1);
@@ -752,7 +748,7 @@ mod tests {
         let mut request = pressure_request(4);
         request.last_input_tokens = Some(3);
 
-        let projection = SummaryHistoryPolicy
+        let outcome = SummaryHistoryPolicy
             .materialize(
                 &history,
                 &reader,
@@ -768,9 +764,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(summarizer.seen().len(), 0);
-        assert_eq!(projection.appended.len(), 0);
-        assert_eq!(projection.superseded.len(), 0);
-        assert_eq!(projection.entries.len(), 2);
+        assert_eq!(outcome, MaterializeOutcome::Unchanged);
     }
 
     #[tokio::test]
@@ -809,13 +803,14 @@ mod tests {
         let summarizer = FakeSummarizer::new(Vec::new());
         let handle = SummarizerHandle::new(Arc::clone(&summarizer));
 
-        let projection = SummaryHistoryPolicy
+        let outcome = SummaryHistoryPolicy
             .materialize(
                 &history,
                 &reader,
                 MaterializeRequest {
                     trigger: Trigger::TurnStart,
                     turn_start: Seq::from(9),
+                    request_index: 0,
                     model: "test-model",
                     max_output_tokens: 100,
                     context_budget: Some(10),
@@ -833,14 +828,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(summarizer.seen().len(), 0);
-        assert_eq!(projection.entries.len(), 2);
-        assert_eq!(
-            projection.entries[0].source,
-            ProjectedSource::Downstream(Seq::from(7))
-        );
-        assert_eq!(projection.entries[0].message, summary_message("S1"));
-        assert_eq!(projection.summarized_through, Some(Seq::from(3)));
-        assert_eq!(projection.materialized_through, Seq::from(10));
+        assert_eq!(outcome, MaterializeOutcome::Unchanged);
     }
 
     #[tokio::test]
@@ -888,6 +876,7 @@ mod tests {
                 MaterializeRequest {
                     trigger: Trigger::TurnStart,
                     turn_start: Seq::from(10),
+                    request_index: 0,
                     model: "test-model",
                     max_output_tokens: 100,
                     context_budget: Some(10),
@@ -902,6 +891,7 @@ mod tests {
                 },
             )
             .await
+            .map(projection)
             .unwrap();
 
         assert_eq!(
@@ -1019,6 +1009,7 @@ mod tests {
                 },
             )
             .await
+            .map(projection)
             .unwrap();
 
         assert_eq!(summarizer.seen().len(), 2);

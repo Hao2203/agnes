@@ -50,7 +50,8 @@ pub struct CompactionCheckpoint {
     pub model: Text,
     /// Usage spent on the summary.
     pub usage: Usage,
-    /// Why compaction ran: `turn_start` or `budget_pressure`.
+    /// Why compaction ran: `turn_start`, `budget_pressure`,
+    /// `before_request`, or `overflow`.
     pub trigger: Text,
     /// Stable key hosts may use to cache the summary.
     pub idempotency_key: Text,

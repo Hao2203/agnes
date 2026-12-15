@@ -513,8 +513,8 @@ mod tests {
 
         assert_eq!(session.history().len(), 3);
         assert_eq!(
-            session.reader().latest_seq().await.unwrap(),
-            agnes_history::Seq::from(8)
+            session.history().materialized_through(),
+            Some(agnes_history::Seq::from(8))
         );
     }
 
