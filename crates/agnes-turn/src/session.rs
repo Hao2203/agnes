@@ -1,6 +1,8 @@
 //! The per-session bundle of event log, read model, and policy.
 
+use std::cell::Cell;
 use std::fmt;
+use std::marker::PhantomData;
 use std::time::Instant;
 
 use agnes_history::{
@@ -15,7 +17,7 @@ use futures_util::StreamExt;
 use crate::downstream::{USAGE_KIND, UsagePayload};
 use crate::policy::{
     ContextError, CurrentTurn, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
-    ProjectedSource, ProjectionMode, RawHistoryPolicy, RestoreRequest, SeqRange, SummarizerHandle,
+    ProjectedSource, ProjectionMode, RestoreRequest, SeqRange, SummarizerHandle,
     history_from_projection, validate_projection,
 };
 
@@ -31,19 +33,19 @@ pub(crate) struct Materialized {
     pub appended: usize,
 }
 
-/// A session's event store, materialized history, and context policy.
+/// A session's event store and materialized history.
 ///
-/// A session expects one active writer. Hosts that share an event log across
-/// tasks must serialize turns (a process lock or a distributed lease); the
-/// kernel does not provide one.
+/// A session is data only: the context policy and summarizer belong to the
+/// turn service. It expects one active writer. Hosts that share an event log
+/// across tasks must serialize turns (a process lock or a distributed lease);
+/// the kernel does not provide one.
 #[derive(Clone)]
 pub struct TurnSession {
     history: History,
     reader: EventReaderHandle,
     writer: EventWriterHandle,
-    policy: HistoryPolicyHandle,
-    summarizer: Option<SummarizerHandle>,
     last_input_tokens: Option<u64>,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl fmt::Debug for TurnSession {
@@ -53,8 +55,6 @@ impl fmt::Debug for TurnSession {
             .field("history", &self.history)
             .field("reader", &self.reader)
             .field("writer", &self.writer)
-            .field("policy", &self.policy)
-            .field("summarizer", &self.summarizer)
             .field("last_input_tokens", &self.last_input_tokens)
             .finish()
     }
@@ -67,35 +67,23 @@ impl TurnSession {
     /// [`TurnSession::resume`], which is asynchronous because it rebuilds the
     /// read model.
     #[must_use]
-    pub fn new(
-        reader: EventReaderHandle,
-        writer: EventWriterHandle,
-        policy: HistoryPolicyHandle,
-    ) -> Self {
+    pub fn new(reader: EventReaderHandle, writer: EventWriterHandle) -> Self {
         Self {
             history: History::from_entries(Vec::new(), Some(Seq::ZERO)),
             reader,
             writer,
-            policy,
-            summarizer: None,
             last_input_tokens: None,
+            _not_sync: PhantomData,
         }
     }
 
-    /// Creates a session backed by a fresh in-memory log and the raw policy.
+    /// Creates a session backed by a fresh in-memory log.
     #[must_use]
     pub fn in_memory() -> Self {
-        Self::in_memory_with_policy(HistoryPolicyHandle::new(RawHistoryPolicy))
-    }
-
-    /// Creates an in-memory session with `policy`.
-    #[must_use]
-    pub fn in_memory_with_policy(policy: HistoryPolicyHandle) -> Self {
         let log = InMemoryEventLog::new();
         Self::new(
             EventReaderHandle::new(log.clone()),
             EventWriterHandle::new(log),
-            policy,
         )
     }
 
@@ -127,9 +115,8 @@ impl TurnSession {
             history: history_from_projection(projection),
             reader,
             writer,
-            policy,
-            summarizer: None,
             last_input_tokens,
+            _not_sync: PhantomData,
         })
     }
 
@@ -139,10 +126,9 @@ impl TurnSession {
     ///
     /// Returns [`ContextError`] when the log cannot be read or the policy
     /// returns an invalid projection.
-    pub async fn reload(&mut self) -> Result<(), ContextError> {
+    pub async fn reload(&mut self, policy: &HistoryPolicyHandle) -> Result<(), ContextError> {
         let latest = self.reader.latest_seq().await.map_err(ContextError::from)?;
-        let projection = self
-            .policy
+        let projection = policy
             .restore(
                 &self.reader,
                 RestoreRequest {
@@ -176,17 +162,6 @@ impl TurnSession {
         &self.writer
     }
 
-    /// Returns this session with `summarizer` available to its context
-    /// policy.
-    ///
-    /// The policy receives it through [`PolicyCapabilities`] and never sees
-    /// the provider itself.
-    #[must_use]
-    pub fn with_summarizer(mut self, summarizer: SummarizerHandle) -> Self {
-        self.summarizer = Some(summarizer);
-        self
-    }
-
     /// Consumes the session and returns its read model.
     #[must_use]
     pub fn into_history(self) -> History {
@@ -199,19 +174,20 @@ impl TurnSession {
 
     pub(crate) async fn materialize(
         &mut self,
+        policy: &HistoryPolicyHandle,
+        summarizer: Option<&SummarizerHandle>,
         request: MaterializeRequest<'_>,
         context: &RequestContext,
         deadline: Option<Instant>,
     ) -> Result<Materialized, ContextError> {
         let latest = self.reader.latest_seq().await.map_err(ContextError::from)?;
-        let projection = self
-            .policy
+        let projection = policy
             .materialize(
                 &self.history,
                 &self.reader,
                 request,
                 PolicyCapabilities {
-                    summarizer: self.summarizer.as_ref(),
+                    summarizer,
                     trace_id: context.trace_id().map_or("", Text::as_str),
                     cancellation: context.cancellation(),
                     deadline,
@@ -283,6 +259,11 @@ impl TurnSession {
     /// Records the input tokens reported by the latest provider response.
     pub(crate) fn record_usage(&mut self, usage: Usage) {
         self.last_input_tokens = Some(u64::from(usage.input_tokens));
+    }
+
+    /// Restores the last input-token count saved by a turn rollback guard.
+    pub(crate) fn restore_last_input_tokens(&mut self, value: Option<u64>) {
+        self.last_input_tokens = value;
     }
 
     /// Input tokens reported by the most recent provider response.
@@ -513,16 +494,17 @@ mod tests {
         .await
         .unwrap();
 
+        let policy = HistoryPolicyHandle::new(SecondCallFails::new());
         let mut session = TurnSession::resume(
             agnes_history::EventReaderHandle::new(log.clone()),
             agnes_history::EventWriterHandle::new(log),
-            HistoryPolicyHandle::new(SecondCallFails::new()),
+            policy.clone(),
         )
         .await
         .unwrap();
         let before = session.history().clone();
 
-        assert!(session.reload().await.is_err());
+        assert!(session.reload(&policy).await.is_err());
         assert_eq!(session.history(), &before);
     }
 
@@ -581,8 +563,8 @@ mod tests {
         let log = InMemoryEventLog::new();
         let reader = agnes_history::EventReaderHandle::new(log.clone());
         let writer = agnes_history::EventWriterHandle::new(log);
-        let mut session =
-            TurnSession::new(reader, writer, HistoryPolicyHandle::new(AppendingPolicy));
+        let mut session = TurnSession::new(reader, writer);
+        let policy = HistoryPolicyHandle::new(AppendingPolicy);
         session.append(Event::TurnStarted).await.unwrap();
         session
             .append(Event::UserMessage(user("hello")))
@@ -591,6 +573,8 @@ mod tests {
 
         let materialized = session
             .materialize(
+                &policy,
+                None,
                 MaterializeRequest {
                     trigger: crate::policy::Trigger::TurnStart,
                     turn_start: agnes_history::Seq::START,
@@ -671,7 +655,8 @@ mod tests {
         let log = InMemoryEventLog::new();
         let reader = agnes_history::EventReaderHandle::new(log.clone());
         let writer = agnes_history::EventWriterHandle::new(log.clone());
-        let mut session = TurnSession::new(reader, writer, HistoryPolicyHandle::new(InvalidPolicy));
+        let mut session = TurnSession::new(reader, writer);
+        let policy = HistoryPolicyHandle::new(InvalidPolicy);
         session.append(Event::TurnStarted).await.unwrap();
         session
             .append(Event::UserMessage(user("hello")))
@@ -681,6 +666,8 @@ mod tests {
         assert!(
             session
                 .materialize(
+                    &policy,
+                    None,
                     MaterializeRequest {
                         trigger: crate::policy::Trigger::TurnStart,
                         turn_start: agnes_history::Seq::START,
@@ -736,8 +723,7 @@ mod tests {
         let log = InMemoryEventLog::new();
         let reader = agnes_history::EventReaderHandle::new(log.clone());
         let writer = agnes_history::EventWriterHandle::new(log.clone());
-        let mut session =
-            TurnSession::new(reader, writer, HistoryPolicyHandle::new(RawHistoryPolicy));
+        let mut session = TurnSession::new(reader, writer);
 
         // Another writer finishes a whole turn behind the session's back.
         log.append(Event::TurnStarted).await.unwrap();
@@ -758,7 +744,10 @@ mod tests {
         );
         assert!(session.history().is_empty());
 
-        session.reload().await.unwrap();
+        session
+            .reload(&HistoryPolicyHandle::new(RawHistoryPolicy))
+            .await
+            .unwrap();
         assert_eq!(session.history().materialized_through(), Some(seq));
         assert_eq!(session.history().len(), 1);
     }

@@ -13,11 +13,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agnes_agent::{
-    Agent, AgentEvent, Cancellation, Prompt, RequestContext, ToolAccess, TurnObserver,
+    Agent, AgentEvent, Cancellation, Prompt, RequestContext, ToolAccess, TurnCall, TurnError,
+    TurnResult, TurnSession, TurnStream, TurnStreamEvent, Usage,
 };
-use agnes_provider::Provider;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, Show};
@@ -61,6 +62,10 @@ pub(crate) enum UiCommand {
 pub(crate) enum UiEvent {
     /// One observation from the running turn.
     Agent(AgentEvent),
+    /// The running turn completed with this result.
+    Finished(TurnResult),
+    /// The running turn failed with this message.
+    Failed(String),
     /// A line for the transcript.
     Notice(String),
     /// A tool is waiting for the user's answer.
@@ -102,14 +107,20 @@ impl UiObserver {
         Self { events }
     }
 
+    pub(crate) fn event(&self, event: AgentEvent) {
+        let _ = self.events.send(UiEvent::Agent(event));
+    }
+
+    pub(crate) fn finished(&self, result: TurnResult) {
+        let _ = self.events.send(UiEvent::Finished(result));
+    }
+
+    pub(crate) fn failed(&self, error: &TurnError) {
+        let _ = self.events.send(UiEvent::Failed(error.to_string()));
+    }
+
     pub(crate) fn notice(&self, message: impl Into<String>) {
         let _ = self.events.send(UiEvent::Notice(message.into()));
-    }
-}
-
-impl TurnObserver for UiObserver {
-    fn on_event(&self, _context: &RequestContext, event: &AgentEvent) {
-        let _ = self.events.send(UiEvent::Agent(event.clone()));
     }
 }
 
@@ -145,7 +156,8 @@ impl Prompter for UiPrompter {
 /// The terminal is switched to raw mode and the alternate screen here, then
 /// handed to its own thread; the async side drives turns.
 pub(crate) async fn run(
-    mut agent: Agent<Arc<dyn Provider>>,
+    agent: Agent,
+    mut session: TurnSession,
     model: String,
     ui: UiChannels,
     events: UnboundedReceiver<UiEvent>,
@@ -169,7 +181,9 @@ pub(crate) async fn run(
         };
         match command {
             UiCommand::Submit(text) => {
-                if run_turn(&mut agent, text, &ui.events, &mut commands).await == TurnFlow::Exit {
+                if run_turn(&agent, &mut session, text, &ui.events, &mut commands).await
+                    == TurnFlow::Exit
+                {
                     break;
                 }
                 let _ = ui.events.send(UiEvent::TurnEnded);
@@ -199,7 +213,8 @@ enum TurnFlow {
 /// Runs one turn, cancelling it when the terminal asks, and reports whether
 /// the program should keep going.
 async fn run_turn(
-    agent: &mut Agent<Arc<dyn Provider>>,
+    agent: &Agent,
+    session: &mut TurnSession,
     text: String,
     events: &UnboundedSender<UiEvent>,
     commands: &mut UnboundedReceiver<UiCommand>,
@@ -213,30 +228,72 @@ async fn run_turn(
     };
     let cancellation = Cancellation::new();
     let context = RequestContext::new().with_cancellation(cancellation.clone());
-    let turn = agent.run_turn_with_context(&context, prompt);
-    tokio::pin!(turn);
+    let mut stream = match agent
+        .run_turn(TurnCall {
+            session,
+            context: &context,
+            prompt,
+            output_schema: None,
+        })
+        .await
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = events.send(UiEvent::Failed(error.to_string()));
+            return TurnFlow::Continue;
+        }
+    };
     loop {
         tokio::select! {
-            // Failures are already in the event stream; a cancelled turn is
-            // reported by the interrupt arm below.
-            _ = &mut turn => return TurnFlow::Continue,
+            item = stream.next() => match item {
+                Some(Ok(TurnStreamEvent::Event(event))) => {
+                    let _ = events.send(UiEvent::Agent(event));
+                }
+                Some(Ok(TurnStreamEvent::Finished(result))) => {
+                    let _ = events.send(UiEvent::Finished(result));
+                    return TurnFlow::Continue;
+                }
+                Some(Err(error)) => {
+                    let _ = events.send(UiEvent::Failed(error.to_string()));
+                    return TurnFlow::Continue;
+                }
+                None => {
+                    let _ = events.send(UiEvent::Failed(
+                        TurnError::Incomplete { usage: Usage::default() }.to_string(),
+                    ));
+                    return TurnFlow::Continue;
+                }
+            },
             command = commands.recv() => match command {
                 Some(UiCommand::Interrupt) => {
                     cancellation.cancel();
                     // Drive the turn to its rollback before accepting another
                     // prompt.
-                    let _ = (&mut turn).await;
+                    drain_turn(&mut stream, events).await;
                     let _ = events.send(UiEvent::Notice("turn cancelled".to_owned()));
                     return TurnFlow::Continue;
                 }
                 Some(UiCommand::Exit) | None => {
                     cancellation.cancel();
-                    let _ = (&mut turn).await;
+                    drain_turn(&mut stream, events).await;
                     return TurnFlow::Exit;
                 }
                 // The terminal refuses a second prompt while a turn runs.
                 Some(UiCommand::Submit(_)) => {}
             },
+        }
+    }
+}
+
+/// Consumes a cancelled turn's stream to its terminal item so the session is
+/// rolled back before another turn starts.
+async fn drain_turn(stream: &mut TurnStream<'_>, events: &UnboundedSender<UiEvent>) {
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(TurnStreamEvent::Event(event)) => {
+                let _ = events.send(UiEvent::Agent(event));
+            }
+            Ok(TurnStreamEvent::Finished(_)) | Err(_) => break,
         }
     }
 }
@@ -489,21 +546,21 @@ impl App {
                 self.streaming = None;
                 self.entries.push(Entry::Tool(format!("✗ {name} failed")));
             }
-            UiEvent::Agent(AgentEvent::Error { message, .. }) => {
-                self.streaming = None;
-                self.entries.push(Entry::Error(format!("error: {message}")));
-            }
-            UiEvent::Agent(AgentEvent::Result { text }) => {
-                if !self.streamed {
-                    self.entries
-                        .push(Entry::Assistant(text.as_str().to_owned()));
-                }
-                self.streaming = None;
-            }
             UiEvent::Agent(AgentEvent::Usage { usage }) => {
                 self.input_tokens = usage.input_tokens;
             }
             UiEvent::Agent(_) => {}
+            UiEvent::Finished(result) => {
+                if !self.streamed {
+                    self.entries
+                        .push(Entry::Assistant(result.final_text.as_str().to_owned()));
+                }
+                self.streaming = None;
+            }
+            UiEvent::Failed(message) => {
+                self.streaming = None;
+                self.entries.push(Entry::Error(format!("error: {message}")));
+            }
             UiEvent::Notice(message) => self.entries.push(Entry::Notice(message)),
             UiEvent::Approval { view, responder } => {
                 if self.exit == ExitState::Leaving {
@@ -826,12 +883,21 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use agnes_agent::{AgentEvent, Text, ToolAccess};
+    use agnes_agent::{AgentEvent, StopReason, Text, ToolAccess, TurnResult, Usage};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::oneshot;
 
     use super::{App, Decision, Entry, UiCommand, UiEvent};
     use crate::policy::ApprovalView;
+
+    fn finished(text: &str) -> UiEvent {
+        UiEvent::Finished(TurnResult {
+            final_text: Text::from(text),
+            tool_calls: Vec::new(),
+            stop_reason: StopReason::EndTurn,
+            usage: Usage::default(),
+        })
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -946,9 +1012,7 @@ mod tests {
         app.apply(UiEvent::Agent(AgentEvent::AssistantDelta {
             text: Text::from("lo"),
         }));
-        app.apply(UiEvent::Agent(AgentEvent::Result {
-            text: Text::from("hello"),
-        }));
+        app.apply(finished("hello"));
         assert_eq!(app.entries.len(), 1);
         assert!(matches!(app.entries[0], Entry::Assistant(ref text) if text == "hello"));
     }
@@ -956,9 +1020,16 @@ mod tests {
     #[test]
     fn a_result_without_deltas_is_shown() {
         let mut app = App::new("mock".to_owned());
-        app.apply(UiEvent::Agent(AgentEvent::Result {
-            text: Text::from("hello"),
-        }));
+        app.apply(finished("hello"));
         assert!(matches!(app.entries[0], Entry::Assistant(ref text) if text == "hello"));
+    }
+
+    #[test]
+    fn a_terminal_failure_is_shown_as_an_error() {
+        let mut app = App::new("mock".to_owned());
+        app.apply(UiEvent::Failed("provider error".to_owned()));
+        assert!(
+            matches!(app.entries[0], Entry::Error(ref text) if text == "error: provider error")
+        );
     }
 }

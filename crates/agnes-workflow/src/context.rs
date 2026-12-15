@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agnes_agent::{
-    AgentError, AgentEvent, AgentSpec, Cancellation, Prompt, RequestContext, ToolAccess,
-    ToolRegistry, TurnError, TurnObserver,
+    Agent, AgentConfig, AgentError, AgentEvent, AgentFactory, Cancellation, KernelAgentFactory,
+    Prompt, RequestContext, StructuredOutputError, SubagentConfig, SystemOverride, TurnCall,
+    TurnError, TurnResult, TurnSession, TurnStreamEvent, repair_prompt, schema_for,
 };
 use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 use futures_util::stream::{self, StreamExt};
@@ -15,7 +16,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
-use crate::runner::{AgentSpecRunner, SubagentRequest, SubagentRunner};
 use crate::{AgentCallError, AgentStatus, RunLog, WorkflowError, WorkflowEvent, WorkflowLimits};
 
 /// Per-call options for [`WorkflowContext::agent`] and
@@ -25,13 +25,6 @@ pub struct AgentOpts {
     label: Option<String>,
     model: Option<ModelId>,
     system: SystemOverride,
-}
-
-#[derive(Debug, Clone, Default)]
-enum SystemOverride {
-    #[default]
-    Inherit,
-    Set(Option<Prompt>),
 }
 
 impl AgentOpts {
@@ -58,17 +51,17 @@ impl AgentOpts {
         self
     }
 
-    /// Replaces the spec's system prompt for this call only.
+    /// Replaces the base system prompt for this call only.
     #[must_use]
     pub fn with_system_prompt(mut self, prompt: Prompt) -> Self {
-        self.system = SystemOverride::Set(Some(prompt));
+        self.system = SystemOverride::Set(prompt);
         self
     }
 
-    /// Removes the spec's system prompt for this call only.
+    /// Removes the base system prompt for this call only.
     #[must_use]
     pub fn without_system_prompt(mut self) -> Self {
-        self.system = SystemOverride::Set(None);
+        self.system = SystemOverride::Clear;
         self
     }
 }
@@ -120,7 +113,7 @@ pub struct WorkflowContext {
 
 struct Inner {
     providers: Arc<dyn ProviderFactory>,
-    spec: AgentSpec,
+    agents: Arc<dyn AgentFactory>,
     limits: WorkflowLimits,
     semaphore: Arc<Semaphore>,
     cancellation: Cancellation,
@@ -139,9 +132,7 @@ struct Started {
 
 struct Applied {
     started: Started,
-    spec: AgentSpec,
-    provider: Arc<dyn Provider>,
-    tracker: Arc<EffectTracker>,
+    agent: Agent,
 }
 
 /// Builds the request context for one subagent attempt.
@@ -165,65 +156,27 @@ impl CallContext {
     }
 }
 
-/// Forwards turn events to the spec's observer while watching whether a tool
-/// with possible side effects has started.
-///
-/// A workflow retries a failed attempt only when no such tool ran: rerunning a
-/// turn after a write would repeat the side effect. The check is conservative:
-/// a non-read-only tool that starts but is then denied still disables retries.
-struct EffectTracker {
-    inner: Option<Arc<dyn TurnObserver>>,
-    tools: ToolRegistry,
-    saw_effect: AtomicBool,
-}
-
-impl EffectTracker {
-    fn new(inner: Option<Arc<dyn TurnObserver>>, tools: ToolRegistry) -> Self {
-        Self {
-            inner,
-            tools,
-            saw_effect: AtomicBool::new(false),
-        }
-    }
-
-    fn reset(&self) {
-        self.saw_effect.store(false, Ordering::SeqCst);
-    }
-
-    fn saw_effect(&self) -> bool {
-        self.saw_effect.load(Ordering::SeqCst)
-    }
-}
-
-impl TurnObserver for EffectTracker {
-    fn on_event(&self, context: &RequestContext, event: &AgentEvent) {
-        if let AgentEvent::ToolStarted { name, .. } = event {
-            if self.tools.access(name) != Some(ToolAccess::ReadOnly) {
-                self.saw_effect.store(true, Ordering::SeqCst);
-            }
-        }
-        if let Some(inner) = &self.inner {
-            inner.on_event(context, event);
-        }
-    }
-}
-
 impl WorkflowContext {
-    /// Creates a run that shares one provider and one agent spec.
+    /// Creates a run that shares one provider and one agent configuration.
     ///
     /// The fixed provider ignores [`AgentOpts::with_model`].
     #[must_use]
-    pub fn new(provider: Arc<dyn Provider>, spec: AgentSpec, limits: WorkflowLimits) -> Self {
-        Self::with_factory(Arc::new(provider), spec, limits)
+    pub fn new(provider: Arc<dyn Provider>, config: AgentConfig, limits: WorkflowLimits) -> Self {
+        Self::with_factory(
+            Arc::new(provider),
+            Arc::new(KernelAgentFactory::new(config)),
+            limits,
+        )
     }
 
-    /// Creates a run whose provider is chosen per call.
+    /// Creates a run whose providers and subagents are chosen per call.
     ///
-    /// [`AgentOpts::with_model`] passes the requested model to `factory`.
+    /// [`AgentOpts::with_model`] passes the requested model to `providers`,
+    /// and each call builds its subagent through `agents`.
     #[must_use]
     pub fn with_factory(
-        factory: Arc<dyn ProviderFactory>,
-        spec: AgentSpec,
+        providers: Arc<dyn ProviderFactory>,
+        agents: Arc<dyn AgentFactory>,
         limits: WorkflowLimits,
     ) -> Self {
         let (events, _receiver) = broadcast::channel(256);
@@ -232,8 +185,8 @@ impl WorkflowContext {
             .clamp(1, Semaphore::MAX_PERMITS);
         Self {
             inner: Arc::new(Inner {
-                providers: factory,
-                spec,
+                providers,
+                agents,
                 limits,
                 semaphore: Arc::new(Semaphore::new(permits)),
                 cancellation: Cancellation::new(),
@@ -341,26 +294,22 @@ impl WorkflowContext {
     /// reruns the whole turn from a fresh history, so tools may run more than
     /// once.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
-        let Applied {
-            started,
-            spec,
-            provider,
-            tracker,
-        } = self.begin(opts).await?;
-        let runner = Arc::new(AgentSpecRunner::with_provider(spec, provider));
+        let Applied { started, agent } = self.begin(opts).await?;
         let call = self.call_context();
-        let turn = move || {
-            let runner = Arc::clone(&runner);
+        let turn = move |saw_tool: Arc<AtomicBool>| {
+            let agent = agent.clone();
             let prompt = prompt.clone();
             let context = call.context();
             async move {
-                runner
-                    .run(&context, SubagentRequest::new(prompt))
-                    .await
-                    .map(|output| (output.text, output.usage))
+                let mut session = TurnSession::in_memory();
+                let result =
+                    run_stream_capture(&agent, &mut session, &context, prompt, None, saw_tool)
+                        .await
+                        .map_err(AgentCallError::from)?;
+                Ok((result.final_text.to_string(), result.usage))
             }
         };
-        self.run_turn(&started, &tracker, turn).await
+        self.run_turn(&started, turn).await
     }
 
     /// Runs one structured agent against a fresh history.
@@ -377,26 +326,54 @@ impl WorkflowContext {
     where
         T: DeserializeOwned + JsonSchema,
     {
-        let Applied {
-            started,
-            spec,
-            provider,
-            tracker,
-        } = self.begin(opts).await?;
+        let Applied { started, agent } = self.begin(opts).await?;
         let call = self.call_context();
-        let turn = move || {
-            let spec = spec.clone();
-            let provider = Arc::clone(&provider);
+        let turn = move |saw_tool: Arc<AtomicBool>| {
+            let agent = agent.clone();
             let prompt = prompt.clone();
             let context = call.context();
             async move {
-                spec.run_once_as_with_context::<T, _>(provider.as_ref(), &context, prompt)
-                    .await
-                    .map(|run| (run.value, run.result.usage))
-                    .map_err(AgentCallError::from)
+                let schema = schema_for::<T>()?;
+                let mut session = TurnSession::in_memory();
+                let first = run_stream_capture(
+                    &agent,
+                    &mut session,
+                    &context,
+                    prompt,
+                    Some(&schema),
+                    Arc::clone(&saw_tool),
+                )
+                .await
+                .map_err(AgentCallError::from)?;
+                let first_usage = first.usage;
+                match first.parse::<T>() {
+                    Ok(value) => Ok((value, first_usage)),
+                    Err(StructuredOutputError::InvalidJson { message }) => {
+                        let repair =
+                            repair_prompt(message.as_str()).map_err(AgentCallError::from)?;
+                        let mut second = run_stream_capture(
+                            &agent,
+                            &mut session,
+                            &context,
+                            repair,
+                            Some(&schema),
+                            saw_tool,
+                        )
+                        .await
+                        .map_err(|error| {
+                            AgentCallError::from(error.with_added_usage(first_usage))
+                        })?;
+                        second.usage += first_usage;
+                        let value = second
+                            .parse::<T>()
+                            .map_err(|error| AgentCallError::from(AgentError::from(error)))?;
+                        Ok((value, second.usage))
+                    }
+                    Err(error) => Err(AgentCallError::from(AgentError::from(error))),
+                }
             }
         };
-        self.run_turn(&started, &tracker, turn).await
+        self.run_turn(&started, turn).await
     }
 
     /// Fans `items` out through `run`, returning results in input order.
@@ -460,13 +437,6 @@ impl WorkflowContext {
         }
     }
 
-    fn apply_system(&self, system: SystemOverride) -> Result<AgentSpec, agnes_agent::BuildError> {
-        match system {
-            SystemOverride::Inherit => Ok(self.inner.spec.clone()),
-            SystemOverride::Set(prompt) => self.inner.spec.with_system_prompt(prompt.as_ref()),
-        }
-    }
-
     async fn begin(&self, opts: AgentOpts) -> Result<Applied, AgentCallError> {
         let AgentOpts {
             label,
@@ -474,8 +444,16 @@ impl WorkflowContext {
             system,
         } = opts;
         let started = self.start(label).await?;
-        let spec = match self.apply_system(system) {
-            Ok(spec) => spec,
+        let provider = self.inner.providers.for_model(model.as_ref());
+        let mut config =
+            SubagentConfig::new(provider).with_stall_timeout(self.inner.limits.stall_timeout);
+        config = match system {
+            SystemOverride::Inherit => config,
+            SystemOverride::Clear => config.without_system_prompt(),
+            SystemOverride::Set(prompt) => config.with_system_prompt(prompt),
+        };
+        let agent = match self.inner.agents.build(config) {
+            Ok(agent) => agent,
             Err(error) => {
                 let error = AgentCallError::from(error);
                 self.finish(
@@ -487,39 +465,26 @@ impl WorkflowContext {
                 return Err(error);
             }
         };
-        let spec = spec.with_stall_timeout(self.inner.limits.stall_timeout);
-        let tracker = Arc::new(EffectTracker::new(
-            spec.observer().cloned(),
-            spec.tools().clone(),
-        ));
-        let spec = spec.with_observer(Arc::clone(&tracker) as Arc<dyn TurnObserver>);
-        let provider = self.inner.providers.for_model(model.as_ref());
-        Ok(Applied {
-            started,
-            spec,
-            provider,
-            tracker,
-        })
+        Ok(Applied { started, agent })
     }
 
     async fn run_turn<T, F, Fut>(
         &self,
         started: &Started,
-        tracker: &EffectTracker,
         mut make_turn: F,
     ) -> Result<T, AgentCallError>
     where
-        F: FnMut() -> Fut,
+        F: FnMut(Arc<AtomicBool>) -> Fut,
         Fut: Future<Output = Result<(T, Usage), AgentCallError>>,
     {
         let max_attempts = self.inner.limits.max_attempts.max(1);
         let mut attempt = 1;
         let mut failed_usage = Usage::default();
         loop {
-            tracker.reset();
+            let saw_tool = Arc::new(AtomicBool::new(false));
             let outcome = tokio::select! {
                 biased;
-                result = self.with_timeout(make_turn()) => result,
+                result = self.with_timeout(make_turn(Arc::clone(&saw_tool))) => result,
                 () = self.inner.cancellation.cancelled() => Err(AgentCallError::Cancelled),
             };
             // The turn shares this attempt's deadline, so it may report the
@@ -537,7 +502,9 @@ impl WorkflowContext {
             match outcome {
                 Ok(value) => return self.settle(started, Ok(value), failed_usage),
                 Err(error)
-                    if attempt < max_attempts && is_retryable(&error) && !tracker.saw_effect() =>
+                    if attempt < max_attempts
+                        && is_retryable(&error)
+                        && !saw_tool.load(Ordering::SeqCst) =>
                 {
                     // Count what the failed attempt consumed before retrying,
                     // so the call's usage covers every attempt.
@@ -777,6 +744,37 @@ impl WorkflowContext {
     }
 }
 
+async fn run_stream_capture<'a>(
+    agent: &'a Agent,
+    session: &'a mut TurnSession,
+    context: &'a RequestContext,
+    prompt: Prompt,
+    schema: Option<&'a serde_json::Value>,
+    saw_tool: Arc<AtomicBool>,
+) -> Result<TurnResult, TurnError> {
+    let mut stream = agent
+        .run_turn(TurnCall {
+            session,
+            context,
+            prompt,
+            output_schema: schema,
+        })
+        .await?;
+    while let Some(item) = stream.next().await {
+        match item? {
+            TurnStreamEvent::Event(event) => {
+                if matches!(event, AgentEvent::ToolStarted { .. }) {
+                    saw_tool.store(true, Ordering::SeqCst);
+                }
+            }
+            TurnStreamEvent::Finished(result) => return Ok(result),
+        }
+    }
+    Err(TurnError::Incomplete {
+        usage: Usage::default(),
+    })
+}
+
 fn error_usage(error: &AgentCallError) -> Usage {
     match error {
         AgentCallError::Turn(error) | AgentCallError::Agent(AgentError::Turn(error)) => {
@@ -834,8 +832,8 @@ mod tests {
     use std::time::Duration;
 
     use agnes_agent::{
-        AgentSpec, ContentBlock, Prompt, RequestContext, Text, Tool, ToolAccess, ToolError, ToolId,
-        ToolName,
+        AgentConfig, ContentBlock, Prompt, RequestContext, Text, Tool, ToolAccess, ToolError,
+        ToolId, ToolName,
     };
     use agnes_provider::{
         CompletionRequest, CompletionResponse, MockProvider, ModelId, Provider, ProviderError,
@@ -966,7 +964,7 @@ mod tests {
             value: String::new(),
         }
         .value;
-        let spec = AgentSpec::builder().build().expect("the spec builds");
+        let spec = AgentConfig::builder().build().expect("the spec builds");
         let provider = Arc::new(SlowProvider {
             model: ModelId::try_from("slow").expect("the test model id is valid"),
         });
@@ -995,7 +993,7 @@ mod tests {
     async fn a_cancelled_run_passes_cancellation_to_subagents() {
         // The tool cancels the context it was handed. Only a run whose
         // subagents share the run's cancellation signal observes that cancel.
-        let spec = AgentSpec::builder()
+        let spec = AgentConfig::builder()
             .with_tools([CancelTool])
             .build()
             .expect("the spec builds");

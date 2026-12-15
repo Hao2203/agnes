@@ -16,10 +16,11 @@ agnes-skill = { path = "../agnes-skill" }
 agnes-tool = { path = "../agnes-tool" }
 agnes-turn = { path = "../agnes-turn" }
 async-trait = { workspace = true }
+futures-util = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

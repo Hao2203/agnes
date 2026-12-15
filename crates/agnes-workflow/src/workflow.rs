@@ -333,7 +333,7 @@ mod tests {
     fn context() -> WorkflowContext {
         WorkflowContext::new(
             std::sync::Arc::new(agnes_provider::MockProvider::new()),
-            agnes_agent::AgentSpec::builder().build().unwrap(),
+            agnes_agent::AgentConfig::builder().build().unwrap(),
             WorkflowLimits::default(),
         )
     }

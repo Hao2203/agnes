@@ -1,21 +1,21 @@
 //! Orchestrates many isolated subagents from Rust code.
 //!
 //! A [`WorkflowContext`] pairs a provider (or a provider factory) with an
-//! [`AgentSpec`] and runs each [`WorkflowContext::agent`] call against a fresh
-//! history. Fan-out goes
+//! [`AgentFactory`] and runs each [`WorkflowContext::agent`] call against a
+//! fresh in-memory session. Fan-out goes
 //! through [`WorkflowContext::pipeline`], which preserves input order while
 //! running a bounded number of calls at once.
 //!
 //! ```
 //! # use std::sync::Arc;
-//! # use agnes_agent::{AgentSpec, Prompt};
+//! # use agnes_agent::{AgentConfig, Prompt};
 //! # use agnes_provider::MockProvider;
 //! # use agnes_workflow::{AgentOpts, WorkflowContext, WorkflowLimits};
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let context = WorkflowContext::new(
 //!     Arc::new(MockProvider::new()),
-//!     AgentSpec::builder().build()?,
+//!     AgentConfig::builder().build()?,
 //!     WorkflowLimits::default(),
 //! );
 //!
@@ -46,12 +46,11 @@ mod error;
 mod event;
 mod limits;
 mod run_log;
-mod runner;
 mod workflow;
 
 pub use agnes_agent::{
-    AgentError, AgentRun, AgentSpec, BuildError, Prompt, PromptError, StructuredAgentRun,
-    TurnError, TurnResult,
+    AgentConfig, AgentError, AgentFactory, BuildError, KernelAgentFactory, Prompt, PromptError,
+    SubagentConfig, SystemOverride, TurnError, TurnResult,
 };
 pub use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 pub use context::{AgentOpts, RunStats, WorkflowContext};
@@ -59,5 +58,4 @@ pub use error::{AgentCallError, NameProblem, WorkflowError};
 pub use event::{AgentStatus, WorkflowEvent};
 pub use limits::WorkflowLimits;
 pub use run_log::{RunLog, RunMetadata, RunStatus};
-pub use runner::{AgentSpecRunner, SubagentOutput, SubagentRequest, SubagentRunner};
 pub use workflow::{ErasedWorkflow, Workflow, WorkflowMeta, WorkflowRegistry};

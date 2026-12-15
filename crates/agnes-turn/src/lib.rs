@@ -5,9 +5,9 @@ use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use agnes_history::{AbortCategory, DownstreamEvent, Event, EventLogError, Seq};
+use agnes_history::{AbortCategory, DownstreamEvent, Event, EventLogError, History, Seq};
 use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName};
 use agnes_provider::{
     CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, StopReason,
@@ -19,18 +19,21 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use thiserror::Error;
+use tokio::sync::mpsc;
 
+mod clock;
 mod downstream;
 mod observer;
 mod policy;
 mod session;
+mod stream;
 mod summarizer;
 mod summary;
 
 pub use downstream::{
     COMPACTION_KIND, COMPACTION_VERSION, CompactionCheckpoint, USAGE_KIND, UsagePayload,
 };
-pub use observer::{AgentEvent, TurnObserver};
+pub use observer::AgentEvent;
 pub use policy::{
     ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
     ProjectedEntry, ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange,
@@ -38,6 +41,7 @@ pub use policy::{
 };
 pub(crate) use session::Materialized;
 pub use session::TurnSession;
+pub use stream::{Layer, TurnCall, TurnService, TurnStream, TurnStreamEvent};
 pub use summarizer::ProviderSummarizer;
 pub use summary::SummaryHistoryPolicy;
 
@@ -151,11 +155,104 @@ impl TurnResult {
 
 /// Inputs shared by the outer and inner turn methods.
 struct TurnInput<'a> {
-    context: &'a RequestContext,
-    deadline: Option<std::time::Instant>,
+    rt: &'a TurnRuntime<'a>,
     system: Option<&'a Prompt>,
     prompt: &'a Prompt,
     output_schema: Option<&'a Value>,
+}
+
+/// Per-turn runtime state shared by the engine methods.
+struct TurnRuntime<'a> {
+    context: &'a RequestContext,
+    clock: crate::clock::ActiveClock,
+    deadline: Option<Duration>,
+    sink: &'a EventSink,
+}
+
+impl TurnRuntime<'_> {
+    async fn emit(&self, event: AgentEvent) {
+        self.sink.send(event).await;
+    }
+
+    /// One deadline expressed in wall clock for the policy capabilities.
+    fn policy_deadline(&self) -> Option<Instant> {
+        self.deadline.map(|deadline| {
+            let remaining = deadline.saturating_sub(self.clock.active_elapsed());
+            Instant::now() + remaining
+        })
+    }
+
+    async fn guard<T>(&self, future: impl Future<Output = T>) -> Result<T, Interrupt> {
+        tokio::select! {
+            biased;
+            () = self.context.cancellation().cancelled() => Err(Interrupt::Cancelled),
+            result = async {
+                match self.deadline {
+                    Some(deadline) => match crate::clock::active_timeout_at(
+                        &self.clock,
+                        deadline,
+                        future,
+                    )
+                    .await
+                    {
+                        Ok(value) => Ok(value),
+                        Err(_) => Err(Interrupt::Deadline),
+                    },
+                    None => Ok(future.await),
+                }
+            } => result,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct EventSink {
+    sender: Option<mpsc::Sender<AgentEvent>>,
+}
+
+impl EventSink {
+    fn none() -> Self {
+        Self { sender: None }
+    }
+
+    async fn send(&self, event: AgentEvent) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(event).await;
+        }
+    }
+}
+
+/// Restores the read model when a turn future is dropped before completion.
+struct TurnTxn<'a> {
+    session: &'a mut TurnSession,
+    snapshot: Option<(History, Option<u64>)>,
+}
+
+impl<'a> TurnTxn<'a> {
+    fn begin(session: &'a mut TurnSession) -> Self {
+        let snapshot = (session.history().clone(), session.last_input_tokens());
+        Self {
+            session,
+            snapshot: Some(snapshot),
+        }
+    }
+
+    fn session(&mut self) -> &mut TurnSession {
+        self.session
+    }
+
+    fn commit(&mut self) {
+        self.snapshot = None;
+    }
+}
+
+impl Drop for TurnTxn<'_> {
+    fn drop(&mut self) {
+        if let Some((history, last_input_tokens)) = self.snapshot.take() {
+            self.session.replace_history(history);
+            self.session.restore_last_input_tokens(last_input_tokens);
+        }
+    }
 }
 
 /// The successful outcome of one turn, before it is recorded.
@@ -171,7 +268,7 @@ struct MaterializeScope<'a> {
     trigger: Trigger,
     turn_start: Seq,
     model: &'a str,
-    context: &'a RequestContext,
+    rt: &'a TurnRuntime<'a>,
 }
 
 /// Why a guarded wait ended early.
@@ -181,33 +278,7 @@ enum Interrupt {
     Deadline,
 }
 
-/// Waits for `future`, aborting when the request is cancelled or its effective
-/// deadline passes.
-///
-/// Cancellation wins over the deadline: an already-cancelled context never
-/// runs the guarded future.
-async fn guard<T>(
-    context: &RequestContext,
-    deadline: Option<std::time::Instant>,
-    future: impl Future<Output = T>,
-) -> Result<T, Interrupt> {
-    tokio::select! {
-        biased;
-        () = context.cancellation().cancelled() => Err(Interrupt::Cancelled),
-        result = async {
-            match deadline {
-                Some(deadline) => tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    future,
-                )
-                .await
-                .map_err(|_| Interrupt::Deadline),
-                None => Ok(future.await),
-            }
-        } => result,
-    }
-}
-
+/// Converts an interrupted wait into the matching turn error.
 fn interrupt_error(interrupt: Interrupt, usage: Usage) -> TurnError {
     match interrupt {
         Interrupt::Cancelled => TurnError::Cancelled { usage },
@@ -250,7 +321,8 @@ pub struct TurnEngine {
     max_tool_result_bytes: usize,
     turn_budget: TurnBudget,
     model: Option<ModelId>,
-    observer: Option<Arc<dyn TurnObserver>>,
+    history_policy: HistoryPolicyHandle,
+    summarizer: Option<SummarizerHandle>,
     context_budget: Option<u64>,
     context_window: Option<u64>,
 }
@@ -267,7 +339,8 @@ impl fmt::Debug for TurnEngine {
             .field("max_tool_result_bytes", &self.max_tool_result_bytes)
             .field("turn_budget", &self.turn_budget)
             .field("model", &self.model)
-            .field("has_observer", &self.observer.is_some())
+            .field("history_policy", &self.history_policy)
+            .field("has_summarizer", &self.summarizer.is_some())
             .field("context_budget", &self.context_budget)
             .field("context_window", &self.context_window)
             .finish()
@@ -287,7 +360,8 @@ impl TurnEngine {
             max_tool_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
             turn_budget: TurnBudget::default(),
             model: None,
-            observer: None,
+            history_policy: HistoryPolicyHandle::new(RawHistoryPolicy),
+            summarizer: None,
             context_budget: None,
             context_window: None,
         }
@@ -316,19 +390,18 @@ impl TurnEngine {
         self
     }
 
-    /// Sends [`AgentEvent`]s produced by this engine to `observer`.
-    ///
-    /// A later call replaces the observer.
+    /// Uses `policy` to restore and materialize the read model.
     #[must_use]
-    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
-        self.observer = Some(observer);
+    pub fn with_history_policy(mut self, policy: HistoryPolicyHandle) -> Self {
+        self.history_policy = policy;
         self
     }
 
-    fn emit(&self, context: &RequestContext, event: &AgentEvent) {
-        if let Some(observer) = &self.observer {
-            observer.on_event(context, event);
-        }
+    /// Offers `summarizer` to the context policy.
+    #[must_use]
+    pub fn with_summarizer(mut self, summarizer: SummarizerHandle) -> Self {
+        self.summarizer = Some(summarizer);
+        self
     }
 
     /// Aborts a provider response that makes no progress within `timeout`.
@@ -539,36 +612,127 @@ impl TurnEngine {
     where
         P: Provider + ?Sized,
     {
-        self.recover_if_needed(session)
-            .await
-            .inspect_err(|error| self.emit_error(context, error))?;
-        let deadline = self.effective_deadline(context);
-        let snapshot = session.history().clone();
-        let turn_start = session
-            .append(Event::TurnStarted)
-            .await
-            .map_err(|source| TurnError::Store {
-                source,
-                usage: Usage::default(),
-            })
-            .inspect_err(|error| self.emit_error(context, error))?;
-
-        let input = TurnInput {
+        let clock = crate::clock::ActiveClock::new();
+        let deadline = self.effective_active_deadline(context, &clock);
+        let sink = EventSink::none();
+        let rt = TurnRuntime {
             context,
+            clock,
             deadline,
+            sink: &sink,
+        };
+        let input = TurnInput {
+            rt: &rt,
             system,
             prompt,
             output_schema,
         };
+        let mut txn = TurnTxn::begin(session);
+        let result = self
+            .run_observed(provider, tools, txn.session(), &input)
+            .await;
+        if result.is_ok() {
+            txn.commit();
+        }
+        result
+    }
+
+    /// Runs one turn and returns its event stream.
+    ///
+    /// The returned stream borrows only the session and context, never the
+    /// engine or provider, so callers may drop the service handle while the
+    /// stream is alive.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the stream entry point takes owned components plus the borrowed call"
+    )]
+    pub fn run_stream<'a>(
+        self,
+        provider: Arc<dyn Provider>,
+        tools: ToolRegistry,
+        session: &'a mut TurnSession,
+        context: &'a RequestContext,
+        system: Option<Prompt>,
+        prompt: Prompt,
+        output_schema: Option<Value>,
+    ) -> TurnStream<'a> {
+        let clock = crate::clock::ActiveClock::new();
+        let clock_engine = clock.clone();
+        let (sender, rx) = mpsc::channel(32);
+        let future = async move {
+            let sink = EventSink {
+                sender: Some(sender),
+            };
+            let deadline = self.effective_active_deadline(context, &clock_engine);
+            let rt = TurnRuntime {
+                context,
+                clock: clock_engine,
+                deadline,
+                sink: &sink,
+            };
+            let input = TurnInput {
+                rt: &rt,
+                system: system.as_ref(),
+                prompt: &prompt,
+                output_schema: output_schema.as_ref(),
+            };
+            let mut txn = TurnTxn::begin(session);
+            let result = self
+                .run_observed(provider.as_ref(), &tools, txn.session(), &input)
+                .await;
+            if result.is_ok() {
+                txn.commit();
+            }
+            result
+        };
+        crate::stream::boxed_stream(future, rx, clock)
+    }
+
+    fn effective_active_deadline(
+        &self,
+        context: &RequestContext,
+        clock: &crate::clock::ActiveClock,
+    ) -> Option<Duration> {
+        let context_remaining = context
+            .deadline()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let turn_remaining = self.turn_timeout;
+        let budget = match (context_remaining, turn_remaining) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        budget.map(|budget| clock.deadline_after(budget))
+    }
+
+    async fn run_observed<P>(
+        &self,
+        provider: &P,
+        tools: &ToolRegistry,
+        session: &mut TurnSession,
+        input: &TurnInput<'_>,
+    ) -> Result<TurnResult, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
+        self.recover_if_needed(session).await?;
+        let turn_start =
+            session
+                .append(Event::TurnStarted)
+                .await
+                .map_err(|source| TurnError::Store {
+                    source,
+                    usage: Usage::default(),
+                })?;
         let mut finished = false;
         match self
-            .run_inner(provider, tools, session, &input, turn_start, &mut finished)
+            .run_inner(provider, tools, session, input, turn_start, &mut finished)
             .await
         {
             Ok(result) => Ok(result),
             Err(error) => {
                 // A failed turn must not leave a partial conversation behind.
-                // The read model rolls back to the snapshot; tool side effects
+                // The read model is restored by `TurnTxn`; tool side effects
                 // are not undone. If `TurnFinished` was already written, the
                 // turn is in the log and an abort fact would be ignored by
                 // replay, so leave the log alone and let `resume`/`reload`
@@ -583,26 +747,9 @@ impl TurnEngine {
                         .await;
                     let _ = session.writer().flush().await;
                 }
-                session.replace_history(snapshot);
-                self.emit_error(context, &error);
                 Err(error)
             }
         }
-    }
-
-    fn emit_error(&self, context: &RequestContext, error: &TurnError) {
-        // Cancellation is requested by the caller, which already knows why the
-        // turn stopped. Reporting it here would repeat the host's own notice.
-        if matches!(error, TurnError::Cancelled { .. }) {
-            return;
-        }
-        self.emit(
-            context,
-            &AgentEvent::Error {
-                message: Text::from(error.to_string()),
-                usage: error.usage(),
-            },
-        );
     }
 
     async fn recover_if_needed(&self, session: &mut TurnSession) -> Result<(), TurnError> {
@@ -618,7 +765,7 @@ impl TurnEngine {
         let behind = materialized.is_none_or(|through| latest > through);
         if behind {
             session
-                .reload()
+                .reload(&self.history_policy)
                 .await
                 .map_err(|source| TurnError::Context {
                     source,
@@ -628,10 +775,6 @@ impl TurnEngine {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the turn loop reads as one sequence; splitting it hides the control flow"
-    )]
     async fn run_inner<P>(
         &self,
         provider: &P,
@@ -651,15 +794,8 @@ impl TurnEngine {
         let mut records = Vec::new();
         let mut usage = Usage::default();
         let mut tool_calls = 0_usize;
-        self.start_turn(
-            session,
-            input,
-            turn_start,
-            model,
-            &mut usage,
-            input.deadline,
-        )
-        .await?;
+        self.start_turn(session, input, turn_start, model, &mut usage)
+            .await?;
 
         let mut round = 0_usize;
         loop {
@@ -670,17 +806,17 @@ impl TurnEngine {
             }
             round += 1;
             let response = self
-                .complete_round(provider, tools, session, input, usage, input.deadline)
+                .complete_round(provider, tools, session, input, usage)
                 .await?;
             usage += response.usage;
             self.check_token_budget(usage)?;
             let response_usage = response.usage;
-            self.emit(
-                input.context,
-                &AgentEvent::Usage {
+            input
+                .rt
+                .emit(AgentEvent::Usage {
                     usage: response_usage,
-                },
-            );
+                })
+                .await;
             let final_text = text_of(&response.content);
             let calls: Vec<ToolCall> = response
                 .content
@@ -718,7 +854,7 @@ impl TurnEngine {
                         session,
                         turn_start,
                         finished,
-                        input.context,
+                        input.rt,
                         FinishedTurn {
                             final_text,
                             records,
@@ -730,14 +866,7 @@ impl TurnEngine {
             }
 
             let (result_blocks, call_records) = self
-                .execute_calls(
-                    tools,
-                    calls,
-                    input.context,
-                    input.deadline,
-                    usage,
-                    &mut tool_calls,
-                )
+                .execute_calls(tools, calls, input.rt, usage, &mut tool_calls)
                 .await?;
             records.extend(call_records);
             session
@@ -763,15 +892,8 @@ impl TurnEngine {
         usage: &mut Usage,
         input: &TurnInput<'_>,
     ) -> Result<(), TurnError> {
-        self.materialize_on_pressure(
-            session,
-            turn_start,
-            model,
-            usage,
-            input.context,
-            input.deadline,
-        )
-        .await?;
+        self.materialize_on_pressure(session, turn_start, model, usage, input.rt)
+            .await?;
         self.check_token_budget(*usage)
     }
 
@@ -782,7 +904,6 @@ impl TurnEngine {
         turn_start: Seq,
         model: &str,
         usage: &mut Usage,
-        deadline: Option<std::time::Instant>,
     ) -> Result<(), TurnError> {
         session
             .append(Event::UserMessage(Message {
@@ -798,6 +919,8 @@ impl TurnEngine {
             })?;
         let materialized = session
             .materialize(
+                &self.history_policy,
+                self.summarizer.as_ref(),
                 MaterializeRequest {
                     trigger: Trigger::TurnStart,
                     turn_start,
@@ -807,8 +930,8 @@ impl TurnEngine {
                     last_input_tokens: session.last_input_tokens(),
                     context_window: self.context_window,
                 },
-                input.context,
-                deadline,
+                input.rt.context,
+                input.rt.policy_deadline(),
             )
             .await
             .map_err(|source| TurnError::Context {
@@ -823,7 +946,7 @@ impl TurnEngine {
                 trigger: Trigger::TurnStart,
                 turn_start,
                 model,
-                context: input.context,
+                rt: input.rt,
             },
         )
         .await
@@ -835,11 +958,12 @@ impl TurnEngine {
         turn_start: Seq,
         model: &str,
         usage: &mut Usage,
-        context: &RequestContext,
-        deadline: Option<std::time::Instant>,
+        rt: &TurnRuntime<'_>,
     ) -> Result<(), TurnError> {
         let materialized = session
             .materialize(
+                &self.history_policy,
+                self.summarizer.as_ref(),
                 MaterializeRequest {
                     trigger: Trigger::BudgetPressure,
                     turn_start,
@@ -849,8 +973,8 @@ impl TurnEngine {
                     last_input_tokens: session.last_input_tokens(),
                     context_window: self.context_window,
                 },
-                context,
-                deadline,
+                rt.context,
+                rt.policy_deadline(),
             )
             .await
             .map_err(|source| TurnError::Context {
@@ -865,7 +989,7 @@ impl TurnEngine {
                 trigger: Trigger::BudgetPressure,
                 turn_start,
                 model,
-                context,
+                rt,
             },
         )
         .await
@@ -906,31 +1030,31 @@ impl TurnEngine {
         *usage += materialized.usage;
         self.check_token_budget(*usage)?;
         if materialized.usage != Usage::default() {
-            self.emit(
-                scope.context,
-                &AgentEvent::Usage {
+            scope
+                .rt
+                .emit(AgentEvent::Usage {
                     usage: materialized.usage,
-                },
-            );
+                })
+                .await;
             self.append_usage(session, scope.model, materialized.usage, *usage)
                 .await?;
         }
         if materialized.appended > 0 || !materialized.superseded.is_empty() {
-            self.emit(
-                scope.context,
-                &AgentEvent::CompactionStarted {
+            scope
+                .rt
+                .emit(AgentEvent::CompactionStarted {
                     trigger: scope.trigger,
                     turn_start: scope.turn_start,
-                },
-            );
-            self.emit(
-                scope.context,
-                &AgentEvent::CompactionFinished {
+                })
+                .await;
+            scope
+                .rt
+                .emit(AgentEvent::CompactionFinished {
                     superseded: materialized.superseded,
                     summarized_through: materialized.summarized_through,
                     usage: materialized.usage,
-                },
-            );
+                })
+                .await;
         }
         Ok(())
     }
@@ -939,10 +1063,9 @@ impl TurnEngine {
         &self,
         provider: &P,
         tools: &ToolRegistry,
-        session: &TurnSession,
+        session: &mut TurnSession,
         input: &TurnInput<'_>,
         usage: Usage,
-        deadline: Option<std::time::Instant>,
     ) -> Result<CompletionResponse, TurnError>
     where
         P: Provider + ?Sized,
@@ -967,8 +1090,7 @@ impl TurnEngine {
             max_tokens: self.max_tokens.get(),
             output_schema: input.output_schema,
         };
-        self.complete(provider, request, usage, input.context, deadline)
-            .await
+        self.complete(provider, request, usage, input.rt).await
     }
 
     async fn finish_turn(
@@ -976,7 +1098,7 @@ impl TurnEngine {
         session: &mut TurnSession,
         turn_start: Seq,
         finished: &mut bool,
-        context: &RequestContext,
+        rt: &TurnRuntime<'_>,
         turn: FinishedTurn,
     ) -> Result<TurnResult, TurnError> {
         let FinishedTurn {
@@ -997,18 +1119,10 @@ impl TurnEngine {
             .flush()
             .await
             .map_err(|source| TurnError::Store { source, usage })?;
-        self.emit(
-            context,
-            &AgentEvent::TurnFinished {
-                stop_reason: stop_reason.clone(),
-            },
-        );
-        self.emit(
-            context,
-            &AgentEvent::Result {
-                text: final_text.clone(),
-            },
-        );
+        rt.emit(AgentEvent::TurnFinished {
+            stop_reason: stop_reason.clone(),
+        })
+        .await;
         Ok(TurnResult {
             final_text,
             tool_calls: records,
@@ -1025,8 +1139,7 @@ impl TurnEngine {
         &self,
         tools: &ToolRegistry,
         calls: Vec<ToolCall>,
-        context: &RequestContext,
-        deadline: Option<std::time::Instant>,
+        rt: &TurnRuntime<'_>,
         usage: Usage,
         tool_calls: &mut usize,
     ) -> Result<(Vec<ContentBlock>, Vec<ToolCallRecord>), TurnError> {
@@ -1034,17 +1147,14 @@ impl TurnEngine {
         let mut records = Vec::with_capacity(calls.len());
         for call in calls {
             let ToolCall { id, name, input } = call;
-            self.emit(
-                context,
-                &AgentEvent::ToolStarted {
-                    id: id.clone(),
-                    name: name.clone(),
-                    input: input.clone(),
-                },
-            );
-            let (raw_output, is_error) = self
-                .execute(tools, &name, input.clone(), context, deadline, usage)
-                .await?;
+            rt.emit(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+            })
+            .await;
+            let (raw_output, is_error) =
+                self.execute(tools, &name, input.clone(), rt, usage).await?;
             let (output, truncated) =
                 truncate_tool_output(raw_output.as_str(), self.max_tool_result_bytes);
             *tool_calls += 1;
@@ -1056,15 +1166,13 @@ impl TurnEngine {
                     });
                 }
             }
-            self.emit(
-                context,
-                &AgentEvent::ToolFinished {
-                    id: id.clone(),
-                    name: name.clone(),
-                    output: output.clone(),
-                    is_error,
-                },
-            );
+            rt.emit(AgentEvent::ToolFinished {
+                id: id.clone(),
+                name: name.clone(),
+                output: output.clone(),
+                is_error,
+            })
+            .await;
             records.push(ToolCallRecord {
                 name,
                 input,
@@ -1086,38 +1194,40 @@ impl TurnEngine {
         tools: &ToolRegistry,
         name: &ToolName,
         input: Value,
-        context: &RequestContext,
-        deadline: Option<std::time::Instant>,
+        rt: &TurnRuntime<'_>,
         usage: Usage,
     ) -> Result<(Text, bool), TurnError> {
-        let authorized =
-            match guard(context, deadline, tools.authorize(name, &input, context)).await {
-                Ok(Ok(call)) => call,
-                Ok(Err(AuthorizeError::UnknownTool { .. })) => {
-                    return Ok((Text::from(format!("unknown tool `{name}`")), true));
-                }
-                Ok(Err(AuthorizeError::Denied { reason })) => {
-                    return Ok((Text::from(format!("permission denied: {reason}")), true));
-                }
-                Ok(Err(error)) => {
-                    return Ok((Text::from(format!("permission denied: {error}")), true));
-                }
-                Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
-            };
+        let authorized = match rt.guard(tools.authorize(name, &input, rt.context)).await {
+            Ok(Ok(call)) => call,
+            Ok(Err(AuthorizeError::UnknownTool { .. })) => {
+                return Ok((Text::from(format!("unknown tool `{name}`")), true));
+            }
+            Ok(Err(AuthorizeError::Denied { reason })) => {
+                return Ok((Text::from(format!("permission denied: {reason}")), true));
+            }
+            Ok(Err(error)) => {
+                return Ok((Text::from(format!("permission denied: {error}")), true));
+            }
+            Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
+        };
         let execution = async {
             match self.tool_timeout {
-                Some(timeout) => {
-                    match tokio::time::timeout(timeout, authorized.call(context)).await {
-                        Ok(result) => result,
-                        Err(_) => Err(agnes_tool::ToolError::Timeout {
-                            after_ms: duration_millis(timeout),
-                        }),
-                    }
-                }
-                None => authorized.call(context).await,
+                Some(timeout) => match crate::clock::active_timeout(
+                    &rt.clock,
+                    timeout,
+                    authorized.call(rt.context),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(agnes_tool::ToolError::Timeout {
+                        after_ms: duration_millis(timeout),
+                    }),
+                },
+                None => authorized.call(rt.context).await,
             }
         };
-        match guard(context, deadline, execution).await {
+        match rt.guard(execution).await {
             Ok(Ok(output)) => Ok((output, false)),
             Ok(Err(error)) => Ok((Text::from(error.to_string()), true)),
             Err(interrupt) => Err(interrupt_error(interrupt, usage)),
@@ -1129,8 +1239,7 @@ impl TurnEngine {
         provider: &P,
         request: CompletionRequest<'_>,
         usage: Usage,
-        context: &RequestContext,
-        deadline: Option<std::time::Instant>,
+        rt: &TurnRuntime<'_>,
     ) -> Result<CompletionResponse, TurnError>
     where
         P: Provider + ?Sized,
@@ -1141,23 +1250,29 @@ impl TurnEngine {
         // response inside `complete_stream` would otherwise stall unobserved.
         let open = async {
             let opened = match self.stall_timeout {
-                Some(timeout) => tokio::time::timeout(timeout, provider.complete_stream(request))
-                    .await
-                    .map_err(|_| Self::stalled_after(timeout, usage))?,
+                Some(timeout) => crate::clock::active_timeout(
+                    &rt.clock,
+                    timeout,
+                    provider.complete_stream(request),
+                )
+                .await
+                .map_err(|_| Self::stalled_after(timeout, usage))?,
                 None => provider.complete_stream(request).await,
             };
             opened.map_err(|source| TurnError::Provider { source, usage })
         };
-        let mut events = match guard(context, deadline, open).await {
+        let mut events = match rt.guard(open).await {
             Ok(opened) => opened?,
             Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
         };
         loop {
             let next = async {
                 let item = match self.stall_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, events.next())
-                        .await
-                        .map_err(|_| Self::stalled_after(timeout, usage))?,
+                    Some(timeout) => {
+                        crate::clock::active_timeout(&rt.clock, timeout, events.next())
+                            .await
+                            .map_err(|_| Self::stalled_after(timeout, usage))?
+                    }
                     None => events.next().await,
                 };
                 match item {
@@ -1166,7 +1281,7 @@ impl TurnEngine {
                     None => Ok(None),
                 }
             };
-            let next = match guard(context, deadline, next).await {
+            let next = match rt.guard(next).await {
                 Ok(next) => next?,
                 Err(interrupt) => return Err(interrupt_error(interrupt, usage)),
             };
@@ -1180,7 +1295,7 @@ impl TurnEngine {
             };
             match event {
                 StreamEvent::Delta(text) => {
-                    self.emit(context, &AgentEvent::AssistantDelta { text });
+                    rt.emit(AgentEvent::AssistantDelta { text }).await;
                 }
                 StreamEvent::Finished(response) => return Ok(response),
                 // `Progress` and any future variant mean the stream is alive,
@@ -1303,6 +1418,12 @@ pub enum TurnError {
         /// Tokens consumed before the failure.
         usage: Usage,
     },
+    /// A turn stream ended without a terminal result or error.
+    #[error("turn stream ended without a result")]
+    Incomplete {
+        /// Tokens consumed before the stream ended.
+        usage: Usage,
+    },
 }
 
 impl TurnError {
@@ -1318,7 +1439,8 @@ impl TurnError {
             | Self::Cancelled { usage }
             | Self::BudgetExceeded { usage, .. }
             | Self::Store { usage, .. }
-            | Self::Context { usage, .. } => *usage,
+            | Self::Context { usage, .. }
+            | Self::Incomplete { usage } => *usage,
         }
     }
 
@@ -1337,7 +1459,8 @@ impl TurnError {
             | Self::Cancelled { usage }
             | Self::BudgetExceeded { usage, .. }
             | Self::Store { usage, .. }
-            | Self::Context { usage, .. } => *usage += extra,
+            | Self::Context { usage, .. }
+            | Self::Incomplete { usage } => *usage += extra,
         }
         self
     }
@@ -1354,7 +1477,9 @@ fn abort_category(error: &TurnError) -> AbortCategory {
             AbortCategory::BudgetExceeded
         }
         TurnError::Cancelled { .. } => AbortCategory::Cancelled,
-        TurnError::Store { .. } | TurnError::Context { .. } => AbortCategory::Internal,
+        TurnError::Store { .. } | TurnError::Context { .. } | TurnError::Incomplete { .. } => {
+            AbortCategory::Internal
+        }
     }
 }
 
@@ -1387,42 +1512,27 @@ mod tests {
 
     use super::{
         AgentEvent, BudgetLimit, HistoryPolicyHandle, RawHistoryPolicy, SummaryHistoryPolicy,
-        ToolRegistry, TurnBudget, TurnEngine, TurnError, TurnObserver, TurnSession,
+        ToolRegistry, TurnBudget, TurnEngine, TurnError, TurnResult, TurnSession, TurnStreamEvent,
     };
 
-    #[derive(Clone, Default)]
-    struct RecordingObserver {
-        events: Arc<Mutex<Vec<AgentEvent>>>,
-        traces: Arc<Mutex<Vec<Option<String>>>>,
-    }
-
-    impl RecordingObserver {
-        fn events(&self) -> Vec<AgentEvent> {
-            self.events
-                .lock()
-                .expect("the observer is not poisoned")
-                .clone()
+    async fn collect_stream(
+        engine: TurnEngine,
+        provider: Arc<dyn Provider>,
+        tools: ToolRegistry,
+        session: &mut TurnSession,
+        context: &RequestContext,
+        prompt: Prompt,
+    ) -> (Vec<AgentEvent>, Result<TurnResult, TurnError>) {
+        let mut stream = engine.run_stream(provider, tools, session, context, None, prompt, None);
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(TurnStreamEvent::Event(event)) => events.push(event),
+                Ok(TurnStreamEvent::Finished(result)) => return (events, Ok(result)),
+                Err(error) => return (events, Err(error)),
+            }
         }
-
-        fn traces(&self) -> Vec<Option<String>> {
-            self.traces
-                .lock()
-                .expect("the observer is not poisoned")
-                .clone()
-        }
-    }
-
-    impl TurnObserver for RecordingObserver {
-        fn on_event(&self, context: &RequestContext, event: &AgentEvent) {
-            self.events
-                .lock()
-                .expect("the observer is not poisoned")
-                .push(event.clone());
-            self.traces
-                .lock()
-                .expect("the observer is not poisoned")
-                .push(context.trace_id().map(ToString::to_string));
-        }
+        panic!("turn stream ended without a terminal item");
     }
 
     struct Echo;
@@ -1997,21 +2107,20 @@ mod tests {
         let provider = StreamingProvider::new();
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
         let mut session = TurnSession::in_memory();
-        let observer = RecordingObserver::default();
-        let engine = engine(16).with_observer(Arc::new(observer.clone()));
+        let engine = engine(16);
         let prompt = Prompt::try_from("say hello").unwrap();
+        let context = RequestContext::new();
 
-        let result = engine
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &RequestContext::new(),
-                None,
-                &prompt,
-            )
-            .await
-            .unwrap();
+        let (events, outcome) = collect_stream(
+            engine,
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            prompt,
+        )
+        .await;
+        let result = outcome.unwrap();
 
         assert_eq!(result.final_text.as_str(), "hello");
         assert_eq!(
@@ -2021,7 +2130,6 @@ mod tests {
                 output_tokens: 2,
             }
         );
-        let events = observer.events();
         let deltas: Vec<&str> = events
             .iter()
             .filter_map(|event| match event {
@@ -2035,14 +2143,9 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::Usage { .. }))
         );
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, AgentEvent::TurnFinished { .. }))
-        );
         assert!(matches!(
             events.last(),
-            Some(AgentEvent::Result { text }) if text.as_str() == "hello"
+            Some(AgentEvent::TurnFinished { .. })
         ));
     }
 
@@ -2060,21 +2163,20 @@ mod tests {
         }]);
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
         let mut session = TurnSession::in_memory();
-        let observer = RecordingObserver::default();
-        let engine = engine(4).with_observer(Arc::new(observer.clone()));
+        let engine = engine(4);
         let prompt = Prompt::try_from("write a lot").unwrap();
+        let context = RequestContext::new();
 
-        let error = engine
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &RequestContext::new(),
-                None,
-                &prompt,
-            )
-            .await
-            .expect_err("a truncated plain answer is not a result");
+        let (events, outcome) = collect_stream(
+            engine,
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            prompt,
+        )
+        .await;
+        let error = outcome.expect_err("a truncated plain answer is not a result");
         match error {
             TurnError::Truncated { usage } => {
                 assert_eq!(
@@ -2088,16 +2190,10 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
         assert_eq!(session.history().len(), 0);
-        let events = observer.events();
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, AgentEvent::Error { .. }))
-        );
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::Result { .. }))
+                .any(|event| matches!(event, AgentEvent::TurnFinished { .. }))
         );
     }
 
@@ -2133,21 +2229,20 @@ mod tests {
         let provider = FailAfterToolProvider::new();
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let observer = RecordingObserver::default();
-        let engine = engine(16).with_observer(Arc::new(observer.clone()));
+        let engine = engine(16);
         let prompt = Prompt::try_from("please echo").unwrap();
+        let context = RequestContext::new();
 
-        let error = engine
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &RequestContext::new(),
-                None,
-                &prompt,
-            )
-            .await
-            .expect_err("the second round trip fails");
+        let (events, outcome) = collect_stream(
+            engine,
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            prompt,
+        )
+        .await;
+        let error = outcome.expect_err("the second round trip fails");
 
         assert!(matches!(
             error,
@@ -2170,7 +2265,6 @@ mod tests {
                 ..
             }
         ));
-        let events = observer.events();
         assert!(
             events
                 .iter()
@@ -2181,16 +2275,11 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::ToolFinished { .. }))
         );
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AgentEvent::Error {
-                usage: Usage {
-                    input_tokens: 10,
-                    output_tokens: 2,
-                },
-                ..
-            }
-        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnFinished { .. }))
+        );
     }
 
     #[test]
@@ -2430,13 +2519,11 @@ mod tests {
         ]);
         let summarizer = summarizer_for(&provider);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut session =
-            TurnSession::in_memory_with_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-                .with_summarizer(summarizer);
-        let observer = RecordingObserver::default();
+        let mut session = TurnSession::in_memory();
         let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
             .with_context_budget(Some(50))
-            .with_observer(Arc::new(observer.clone()));
+            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+            .with_summarizer(summarizer);
 
         engine
             .run(
@@ -2449,17 +2536,17 @@ mod tests {
             )
             .await
             .unwrap();
-        let result = engine
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &RequestContext::new(),
-                None,
-                &Prompt::try_from("second").unwrap(),
-            )
-            .await
-            .unwrap();
+        let context = RequestContext::new();
+        let (events, outcome) = collect_stream(
+            engine,
+            provider.clone(),
+            tools,
+            &mut session,
+            &context,
+            Prompt::try_from("second").unwrap(),
+        )
+        .await;
+        let result = outcome.unwrap();
 
         assert_eq!(provider.summary_calls(), 1);
         assert_eq!(
@@ -2502,7 +2589,7 @@ mod tests {
                 text: Text::from("[conversation summary]\ncondensed history"),
             }
         );
-        assert_eq!(compaction_counts(&observer.events()), (1, 1));
+        assert_eq!(compaction_counts(&events), (1, 1));
     }
 
     #[tokio::test]
@@ -2519,10 +2606,11 @@ mod tests {
             text_response("third answer"),
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut session =
-            TurnSession::in_memory_with_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-                .with_summarizer(summarizer_for(&provider));
-        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap()).with_context_budget(Some(50));
+        let mut session = TurnSession::in_memory();
+        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
+            .with_context_budget(Some(50))
+            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+            .with_summarizer(summarizer_for(&provider));
         for prompt in ["first", "second", "third"] {
             engine
                 .run(
@@ -2571,10 +2659,11 @@ mod tests {
             text_response("done"),
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut session =
-            TurnSession::in_memory_with_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-                .with_summarizer(summarizer_for(&provider));
-        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap()).with_context_budget(Some(50));
+        let mut session = TurnSession::in_memory();
+        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
+            .with_context_budget(Some(50))
+            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+            .with_summarizer(summarizer_for(&provider));
         engine
             .run(
                 &provider,
@@ -2654,10 +2743,11 @@ mod tests {
         let provider =
             CompactingProvider::failing_after(vec![text_response("first answer"), tool_use]);
         let tools = ToolRegistry::new([Echo]).unwrap();
-        let mut session =
-            TurnSession::in_memory_with_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-                .with_summarizer(summarizer_for(&provider));
-        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap()).with_context_budget(Some(50));
+        let mut session = TurnSession::in_memory();
+        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
+            .with_context_budget(Some(50))
+            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+            .with_summarizer(summarizer_for(&provider));
         engine
             .run(
                 &provider,
@@ -2754,11 +2844,8 @@ mod tests {
             flushes: Arc::new(AtomicUsize::new(0)),
             fail_after: 0,
         };
-        let mut session = TurnSession::new(
-            EventReaderHandle::new(log),
-            EventWriterHandle::new(writer),
-            crate::HistoryPolicyHandle::new(crate::RawHistoryPolicy),
-        );
+        let mut session =
+            TurnSession::new(EventReaderHandle::new(log), EventWriterHandle::new(writer));
         let provider = MockProvider::new();
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
         let prompt = Prompt::try_from("hello").unwrap();
@@ -2788,7 +2875,10 @@ mod tests {
         );
 
         // The finish fact is in the log, so recovery materializes the turn.
-        session.reload().await.unwrap();
+        session
+            .reload(&HistoryPolicyHandle::new(RawHistoryPolicy))
+            .await
+            .unwrap();
         assert_eq!(session.history().len(), 2);
     }
 
@@ -2797,35 +2887,25 @@ mod tests {
         let provider = MockProvider::new();
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
         let reader = EventReaderHandle::new(InMemoryEventLog::new());
-        let mut session = TurnSession::new(
-            reader,
-            EventWriterHandle::new(FailingWriter),
-            crate::HistoryPolicyHandle::new(crate::RawHistoryPolicy),
-        );
+        let mut session = TurnSession::new(reader, EventWriterHandle::new(FailingWriter));
         let prompt = Prompt::try_from("hello").unwrap();
-        let observer = RecordingObserver::default();
-        let engine = engine(16).with_observer(Arc::new(observer.clone()));
+        let engine = engine(16);
+        let context = RequestContext::new();
 
-        let error = engine
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &RequestContext::new(),
-                None,
-                &prompt,
-            )
-            .await
-            .expect_err("the log is unavailable");
+        let (events, outcome) = collect_stream(
+            engine,
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            prompt,
+        )
+        .await;
+        let error = outcome.expect_err("the log is unavailable");
 
         assert!(matches!(error, TurnError::Store { .. }));
         assert!(session.history().is_empty());
-        assert!(
-            observer
-                .events()
-                .iter()
-                .any(|event| matches!(event, AgentEvent::Error { .. }))
-        );
+        assert_eq!(events, []);
     }
 
     #[tokio::test]
@@ -2929,9 +3009,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_and_observers_see_the_request_context() {
+    async fn tools_see_the_request_context() {
         let seen = Arc::new(Mutex::new(None));
-        let observer = RecordingObserver::default();
         let provider = MockProvider::with_responses([
             tool_use_response("call_1", "Context", json!({})),
             text_response("done"),
@@ -2942,7 +3021,6 @@ mod tests {
         let prompt = Prompt::try_from("record the trace").unwrap();
 
         engine(4)
-            .with_observer(Arc::new(observer.clone()))
             .run(&provider, &tools, &mut session, &context, None, &prompt)
             .await
             .unwrap();
@@ -2952,13 +3030,6 @@ mod tests {
                 .expect("the recording is not poisoned")
                 .as_deref(),
             Some("trace-1")
-        );
-        assert!(
-            !observer.traces().is_empty()
-                && observer
-                    .traces()
-                    .iter()
-                    .all(|trace| trace.as_deref() == Some("trace-1"))
         );
     }
 
@@ -3004,7 +3075,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_does_not_emit_an_error_event() {
+    async fn cancellation_ends_the_stream_with_an_error() {
         let cancellation = Cancellation::new();
         let signal = cancellation.clone();
         tokio::spawn(async move {
@@ -3016,22 +3087,24 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("say something").unwrap();
         let context = RequestContext::new().with_cancellation(cancellation);
-        let observer = RecordingObserver::default();
-        let engine = engine(4).with_observer(Arc::new(observer.clone()));
+        let engine = engine(4);
 
-        let error = engine
-            .run(&provider, &tools, &mut session, &context, None, &prompt)
-            .await
-            .expect_err("cancellation aborts the turn");
+        let (events, outcome) = collect_stream(
+            engine,
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            prompt,
+        )
+        .await;
 
-        // The caller asked for the cancellation, so it already knows why the
-        // turn stopped; an error event would just repeat the host's notice.
-        assert!(matches!(error, TurnError::Cancelled { .. }));
+        // Cancellation is not an event: it is the stream's terminal error.
+        assert!(matches!(outcome, Err(TurnError::Cancelled { .. })));
         assert!(
-            !observer
-                .events()
+            !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::Error { .. }))
+                .any(|event| matches!(event, AgentEvent::TurnFinished { .. }))
         );
     }
 
@@ -3285,6 +3358,498 @@ mod tests {
                 .as_str()
                 .contains("unknown tool")
         );
+    }
+
+    struct PacedProvider {
+        model: ModelId,
+        delays: Arc<Vec<Duration>>,
+    }
+
+    impl PacedProvider {
+        fn new(delays: Vec<Duration>) -> Self {
+            Self {
+                model: ModelId::try_from("paced").expect("the test model id is valid"),
+                delays: Arc::new(delays),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for PacedProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Stream {
+                message: Text::from("this provider only streams"),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _request: CompletionRequest<'a>,
+        ) -> Result<CompletionStream<'a>, ProviderError> {
+            let delays = Arc::clone(&self.delays);
+            let events = stream::unfold(0_usize, move |index| {
+                let delays = Arc::clone(&delays);
+                async move {
+                    let delay = *delays.get(index)?;
+                    tokio::time::sleep(delay).await;
+                    let event = if index + 1 == delays.len() {
+                        StreamEvent::Finished(CompletionResponse {
+                            content: vec![ContentBlock::Text {
+                                text: Text::from("done"),
+                            }],
+                            stop_reason: StopReason::EndTurn,
+                            usage: Usage {
+                                input_tokens: 1,
+                                output_tokens: 2,
+                            },
+                        })
+                    } else {
+                        StreamEvent::Delta(Text::from("a"))
+                    };
+                    Some((Ok(event), index + 1))
+                }
+            });
+            Ok(Box::pin(events))
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    struct CountingProvider {
+        model: ModelId,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl CountingProvider {
+        fn new() -> (Self, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    model: ModelId::try_from("counting").expect("the test model id is valid"),
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Provider for CountingProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Stream {
+                message: Text::from("this provider only streams"),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _request: CompletionRequest<'a>,
+        ) -> Result<CompletionStream<'a>, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let events = stream::pending::<Result<StreamEvent, ProviderError>>();
+            Ok(Box::pin(events))
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    struct BurstProvider {
+        model: ModelId,
+    }
+
+    #[async_trait]
+    impl Provider for BurstProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(ProviderError::Stream {
+                message: Text::from("this provider only streams"),
+            })
+        }
+
+        async fn complete_stream<'a>(
+            &'a self,
+            _request: CompletionRequest<'a>,
+        ) -> Result<CompletionStream<'a>, ProviderError> {
+            let mut events: Vec<Result<StreamEvent, ProviderError>> = (0..40)
+                .map(|_| Ok(StreamEvent::Delta(Text::from("x"))))
+                .collect();
+            events.push(Ok(StreamEvent::Finished(CompletionResponse {
+                content: vec![ContentBlock::Text {
+                    text: Text::from("done"),
+                }],
+                stop_reason: StopReason::EndTurn,
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 2,
+                },
+            })));
+            Ok(Box::pin(stream::iter(events)))
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_consumer_does_not_trigger_engine_timeouts() {
+        let provider = PacedProvider::new(vec![Duration::ZERO, Duration::from_millis(10)]);
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context = RequestContext::new();
+        let engine = engine(16)
+            .with_stall_timeout(Duration::from_millis(40))
+            .with_turn_timeout(Duration::from_millis(50));
+        let mut stream = engine.run_stream(
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            None,
+            Prompt::try_from("say hello").unwrap(),
+            None,
+        );
+
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(
+            first,
+            TurnStreamEvent::Event(AgentEvent::AssistantDelta { .. })
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut finished = None;
+        while let Some(item) = stream.next().await {
+            match item.unwrap() {
+                TurnStreamEvent::Finished(result) => finished = Some(result),
+                TurnStreamEvent::Event(_) => {}
+            }
+        }
+        assert_eq!(finished.unwrap().final_text.as_str(), "done");
+    }
+
+    #[tokio::test]
+    async fn context_deadline_is_an_active_time_budget() {
+        let provider = PacedProvider::new(vec![Duration::ZERO, Duration::from_millis(10)]);
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context =
+            RequestContext::new().with_deadline(Instant::now() + Duration::from_millis(80));
+        let engine = engine(16);
+        let mut stream = engine.run_stream(
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            None,
+            Prompt::try_from("say hello").unwrap(),
+            None,
+        );
+
+        stream.next().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut finished = false;
+        while let Some(item) = stream.next().await {
+            if let TurnStreamEvent::Finished(result) = item.unwrap() {
+                assert_eq!(result.final_text.as_str(), "done");
+                finished = true;
+            }
+        }
+        assert!(finished);
+    }
+
+    #[tokio::test]
+    async fn provider_silence_stalls_a_stream_turn() {
+        let (provider, _calls) = CountingProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context = RequestContext::new();
+        let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
+        let (_, outcome) = collect_stream(
+            engine,
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            Prompt::try_from("silent").unwrap(),
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(TurnError::Stalled { .. })));
+    }
+
+    #[tokio::test]
+    async fn stream_drives_only_when_polled() {
+        let (provider, calls) = CountingProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context = RequestContext::new();
+        let engine = engine(16);
+        let mut stream = engine.run_stream(
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            None,
+            Prompt::try_from("wait").unwrap(),
+            None,
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let polled = tokio::time::timeout(Duration::from_millis(30), stream.next()).await;
+        assert!(polled.is_err());
+        let after_poll = calls.load(Ordering::SeqCst);
+        assert_eq!(after_poll, 1);
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), after_poll);
+    }
+
+    #[tokio::test]
+    async fn backpressure_drains_a_burst_without_losing_events() {
+        let provider = BurstProvider {
+            model: ModelId::try_from("burst").unwrap(),
+        };
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context = RequestContext::new();
+        let engine = engine(16);
+        let (events, outcome) = collect_stream(
+            engine,
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            Prompt::try_from("burst").unwrap(),
+        )
+        .await;
+
+        let deltas = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::AssistantDelta { .. }))
+            .count();
+        assert_eq!(deltas, 40);
+        assert_eq!(outcome.unwrap().final_text.as_str(), "done");
+    }
+
+    struct BlockingTool;
+
+    #[async_trait]
+    impl Tool for BlockingTool {
+        fn name(&self) -> &'static str {
+            "Block"
+        }
+
+        fn description(&self) -> &'static str {
+            "never returns"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn access(&self) -> ToolAccess {
+            ToolAccess::ReadOnly
+        }
+
+        async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_rolls_back_the_read_model() {
+        let provider =
+            MockProvider::with_responses([tool_use_response("call_1", "Block", json!({}))]);
+        let tools = ToolRegistry::new([BlockingTool]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context = RequestContext::new();
+        let engine = engine(16);
+        let mut stream = engine.clone().run_stream(
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            None,
+            Prompt::try_from("go").unwrap(),
+            None,
+        );
+
+        let mut saw_tool = false;
+        while let Some(item) = stream.next().await {
+            if let Ok(TurnStreamEvent::Event(AgentEvent::ToolStarted { .. })) = item {
+                saw_tool = true;
+                break;
+            }
+        }
+        assert!(saw_tool);
+        drop(stream);
+        assert!(session.history().is_empty());
+
+        let next_provider = MockProvider::new();
+        let next_tools = ToolRegistry::new([Echo]).unwrap();
+        engine
+            .run(
+                &next_provider,
+                &next_tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("again").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.history().len(), 2);
+    }
+
+    struct CountingTool(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Tool for CountingTool {
+        fn name(&self) -> &'static str {
+            "Count"
+        }
+
+        fn description(&self) -> &'static str {
+            "counts its invocations"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn access(&self) -> ToolAccess {
+            ToolAccess::ReadOnly
+        }
+
+        async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Text::from("counted"))
+        }
+    }
+
+    struct ToolThenSilentProvider {
+        model: ModelId,
+        calls: AtomicUsize,
+    }
+
+    impl ToolThenSilentProvider {
+        fn new() -> Self {
+            Self {
+                model: ModelId::try_from("tool-then-silent").expect("the test model id is valid"),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ToolThenSilentProvider {
+        async fn complete(
+            &self,
+            _request: CompletionRequest<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(tool_use_response("call_1", "Count", json!({})));
+            }
+            std::future::pending().await
+        }
+
+        fn model(&self) -> &ModelId {
+            &self.model
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_keeps_tool_side_effects() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let tools = ToolRegistry::new([CountingTool(Arc::clone(&count))]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context = RequestContext::new();
+        let engine = engine(16);
+        let mut stream = engine.run_stream(
+            Arc::new(ToolThenSilentProvider::new()),
+            tools,
+            &mut session,
+            &context,
+            None,
+            Prompt::try_from("go").unwrap(),
+            None,
+        );
+
+        let mut saw_finished_tool = false;
+        while let Some(item) = stream.next().await {
+            if matches!(
+                item,
+                Ok(TurnStreamEvent::Event(AgentEvent::ToolFinished { .. }))
+            ) {
+                saw_finished_tool = true;
+                break;
+            }
+        }
+        assert!(saw_finished_tool);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        drop(stream);
+        assert!(session.history().is_empty());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fatal_error_is_the_final_stream_item() {
+        let provider = SilentProvider::new();
+        let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
+        let mut session = TurnSession::in_memory();
+        let context = RequestContext::new();
+        let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
+        let mut stream = engine.run_stream(
+            Arc::new(provider),
+            tools,
+            &mut session,
+            &context,
+            None,
+            Prompt::try_from("silent").unwrap(),
+            None,
+        );
+
+        let mut saw_error = false;
+        while let Some(item) = stream.next().await {
+            assert!(!saw_error, "no item may follow the terminal error");
+            match item {
+                Err(TurnError::Stalled { .. }) => saw_error = true,
+                Err(other) => panic!("unexpected error: {other}"),
+                Ok(TurnStreamEvent::Event(_)) => {}
+                Ok(TurnStreamEvent::Finished(_)) => panic!("a failed stream must not finish"),
+            }
+        }
+        assert!(saw_error);
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]

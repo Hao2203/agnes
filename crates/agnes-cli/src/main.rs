@@ -13,24 +13,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agnes_agent::{
-    Agent, AgentBuilder, AgentEvent, AgentSpec, ApprovalPolicy, Cancellation, Prompt,
-    RequestContext, SkillSet, Tool, TurnObserver, Workspace,
+    Agent, AgentConfig, AgentEvent, ApprovalPolicy, Cancellation, KernelAgentFactory, Prompt,
+    RequestContext, SkillSet, Tool, TurnCall, TurnError, TurnResult, TurnSession, TurnStream,
+    TurnStreamEvent, Usage, Workspace,
 };
 use agnes_provider::Provider;
 use agnes_tool::{Bash, Edit, Glob, Grep, Read, Write};
 use agnes_workflow::{WorkflowLimits, WorkflowRegistry};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
 use provider::ProviderConfig;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use config::{OutputFormat, Overrides, PermissionMode, Settings};
 use keys::{Interrupt, StdinGate, TerminalMode, TurnKey, TurnKeyReader};
-use observer::{CliObserver, MainObserver, SilentObserver};
+use observer::{CliObserver, MainObserver};
 use policy::{CliApprovalPolicy, Prompter, Prompting, StdinPrompter};
 use tui::{UiObserver, UiPrompter};
-use workflows::{WorkflowRunner, WorkflowTool};
+use workflows::{CliAgentFactory, WorkflowRunner, WorkflowTool};
 
 /// Command-line options for the Agnes agent.
 #[derive(Debug, Parser)]
@@ -186,38 +188,38 @@ async fn main() -> Result<()> {
             Arc::new(StdinPrompter::new(Arc::clone(&stdin))),
         ),
     };
-    let policy = Arc::new(CliApprovalPolicy::new(
+    let policy: Arc<dyn ApprovalPolicy> = Arc::new(CliApprovalPolicy::new(
         settings.permission_mode,
         prompting,
         cli.allow_tools.clone(),
         prompter,
     ));
     let observer = Arc::new(observer);
-    observer.on_event(
-        &RequestContext::new(),
-        &AgentEvent::session_started(format!("local-{}", std::process::id()), model.as_str()),
-    );
+    observer.event(AgentEvent::session_started(
+        format!("local-{}", std::process::id()),
+        model.as_str(),
+    ));
 
     let mut registry = WorkflowRegistry::new();
     agnes_workflow_preset::register_all(&mut registry).context("could not register workflows")?;
     // Workflow subcommands print only their outcome; the main agent streams
-    // subagent progress through the REPL observer.
-    let subagent_observer: Arc<dyn TurnObserver> = if cli.command.is_some() {
-        Arc::new(SilentObserver)
-    } else {
-        Arc::clone(&observer) as Arc<dyn TurnObserver>
-    };
-    let subagent_spec = build_spec(
+    // subagent progress through the renderer.
+    let subagent_config = build_config(
         &settings,
         base_tools.clone(),
         skills.clone(),
-        subagent_observer,
-        Arc::clone(&policy) as Arc<dyn ApprovalPolicy>,
+        Arc::clone(&policy),
     )?;
+    let factory_observer = if cli.command.is_some() {
+        None
+    } else {
+        Some(Arc::clone(&observer))
+    };
+    let factory = CliAgentFactory::new(KernelAgentFactory::new(subagent_config), factory_observer);
     let runner = Arc::new(WorkflowRunner::new(
         registry,
         Arc::clone(&provider),
-        subagent_spec,
+        Arc::new(factory),
         WorkflowLimits::default(),
         settings.run_root(&cwd),
     ));
@@ -232,23 +234,16 @@ async fn main() -> Result<()> {
     if settings.workflows {
         main_tools.push(Arc::new(WorkflowTool::new(Arc::clone(&runner))) as Arc<dyn Tool>);
     }
-    let main_spec = build_spec(
-        &settings,
-        main_tools,
-        skills,
-        Arc::clone(&observer) as Arc<dyn TurnObserver>,
-        policy as Arc<dyn ApprovalPolicy>,
-    )?;
-    let mut agent = AgentBuilder::new(provider)
-        .with_spec(main_spec)
-        .build()
-        .context("could not build the agent")?;
+    let main_config = build_config(&settings, main_tools, skills, policy)?;
+    let agent = Agent::builder(Arc::clone(&provider), main_config).build();
+    let mut session = TurnSession::in_memory();
 
     let mut warned = false;
     match cli.prompt {
         Some(prompt) => {
             let outcome = run_turn(
-                &mut agent,
+                &agent,
+                &mut session,
                 &observer,
                 &settings,
                 prompting,
@@ -262,7 +257,8 @@ async fn main() -> Result<()> {
         None if cli.print || !std::io::stdin().is_terminal() => {
             let prompt = read_stdin().await?;
             let outcome = run_turn(
-                &mut agent,
+                &agent,
+                &mut session,
                 &observer,
                 &settings,
                 prompting,
@@ -276,10 +272,26 @@ async fn main() -> Result<()> {
         None if use_tui => {
             let (channels, events, commands) =
                 channels.expect("the terminal UI channels are created in terminal mode");
-            tui::run(agent, model.as_str().to_owned(), channels, events, commands).await?;
+            tui::run(
+                agent,
+                session,
+                model.as_str().to_owned(),
+                channels,
+                events,
+                commands,
+            )
+            .await?;
         }
         None => {
-            repl(&mut agent, &observer, &settings, &stdin, &mut warned).await?;
+            repl(
+                &agent,
+                &mut session,
+                &observer,
+                &settings,
+                &stdin,
+                &mut warned,
+            )
+            .await?;
             // Interrupting at the prompt leaves a blocking stdin read
             // pending, and dropping the runtime would wait for it forever.
             observer.flush().await;
@@ -320,17 +332,15 @@ fn toolset(workspace: Workspace) -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-fn build_spec(
+fn build_config(
     settings: &Settings,
     tools: Vec<Arc<dyn Tool>>,
     skills: SkillSet,
-    observer: Arc<dyn TurnObserver>,
     policy: Arc<dyn ApprovalPolicy>,
-) -> Result<AgentSpec> {
-    let mut builder = AgentSpec::builder()
+) -> Result<AgentConfig> {
+    let mut builder = AgentConfig::builder()
         .with_shared_tools(tools)
         .with_skills(skills)
-        .with_observer(observer)
         .with_approval_policy(policy)
         .max_output(settings.max_output);
     if let Some(max_iterations) = settings.max_iterations {
@@ -444,8 +454,22 @@ fn finish_once(outcome: RunOutcome) -> Result<()> {
     }
 }
 
+async fn drain_stream(stream: &mut TurnStream<'_>, observer: &MainObserver) {
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(TurnStreamEvent::Event(event)) => observer.event(event),
+            Ok(TurnStreamEvent::Finished(_)) | Err(_) => break,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the turn runner forwards the CLI wiring directly"
+)]
 async fn run_turn(
-    agent: &mut Agent<Arc<dyn Provider>>,
+    agent: &Agent,
+    session: &mut TurnSession,
     observer: &MainObserver,
     settings: &Settings,
     prompting: Prompting,
@@ -457,8 +481,14 @@ async fn run_turn(
     let prompt = Prompt::try_from(prompt).context("the prompt is too long")?;
     let cancellation = Cancellation::new();
     let context = RequestContext::new().with_cancellation(cancellation.clone());
-    let turn = agent.run_turn_with_context(&context, prompt);
-    tokio::pin!(turn);
+    let mut stream = agent
+        .run_turn(TurnCall {
+            session,
+            context: &context,
+            prompt,
+            output_schema: None,
+        })
+        .await?;
 
     // On a terminal, Esc interrupts and a second Ctrl-C exits; the terminal
     // sends keys instead of signals while the mode guard is alive.
@@ -467,20 +497,25 @@ async fn run_turn(
     } else {
         None
     };
-    let result = if let Some(_mode) = interactive {
+    let outcome: Result<TurnResult, TurnError> = if let Some(_mode) = interactive {
         let Some(mut keys) = TurnKeyReader::start(stdin) else {
             anyhow::bail!("could not start reading terminal keys");
         };
         loop {
             tokio::select! {
-                result = &mut turn => break result,
+                item = stream.next() => match item {
+                    Some(Ok(TurnStreamEvent::Event(event))) => observer.event(event),
+                    Some(Ok(TurnStreamEvent::Finished(result))) => break Ok(result),
+                    Some(Err(error)) => break Err(error),
+                    None => break Err(TurnError::Incomplete { usage: Usage::default() }),
+                },
                 key = keys.next() => match key {
                     TurnKey::Cancel => {
                         cancellation.cancel();
                         observer.notice("turn cancelled");
                         // Drive the turn to its rollback before returning
                         // to the prompt.
-                        let _ = (&mut turn).await;
+                        drain_stream(&mut stream, observer).await;
                         observer.flush().await;
                         return Ok(RunOutcome::Cancelled);
                     }
@@ -489,6 +524,8 @@ async fn run_turn(
                         observer.flush().await;
                     }
                     TurnKey::Exit => {
+                        cancellation.cancel();
+                        drain_stream(&mut stream, observer).await;
                         observer.flush().await;
                         return Ok(RunOutcome::Exit);
                     }
@@ -496,38 +533,55 @@ async fn run_turn(
             }
         }
     } else {
-        tokio::select! {
-            result = &mut turn => result,
-            signal = tokio::signal::ctrl_c() => {
-                signal.context("could not listen for Ctrl-C")?;
-                cancellation.cancel();
-                observer.notice("turn cancelled");
-                // Drive the turn to its rollback before returning to the prompt.
-                let _ = (&mut turn).await;
-                observer.flush().await;
-                return Ok(RunOutcome::Cancelled);
+        loop {
+            tokio::select! {
+                item = stream.next() => match item {
+                    Some(Ok(TurnStreamEvent::Event(event))) => observer.event(event),
+                    Some(Ok(TurnStreamEvent::Finished(result))) => break Ok(result),
+                    Some(Err(error)) => break Err(error),
+                    None => break Err(TurnError::Incomplete { usage: Usage::default() }),
+                },
+                signal = tokio::signal::ctrl_c() => {
+                    signal.context("could not listen for Ctrl-C")?;
+                    cancellation.cancel();
+                    observer.notice("turn cancelled");
+                    // Drive the turn to its rollback before returning to the prompt.
+                    drain_stream(&mut stream, observer).await;
+                    observer.flush().await;
+                    return Ok(RunOutcome::Cancelled);
+                }
             }
         }
     };
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => {
+    match outcome {
+        Ok(result) => {
+            let encoded = if settings.output_format == OutputFormat::Json {
+                Some(
+                    serde_json::to_string(&result)
+                        .context("could not serialize the turn result")?,
+                )
+            } else {
+                None
+            };
+            observer.finished(result);
             observer.flush().await;
-            return Err(error.into());
+            if let Some(encoded) = encoded {
+                println!("{encoded}");
+            }
+            warn_if_context_is_large(observer, settings, warned);
+            Ok(RunOutcome::Completed)
         }
-    };
-    observer.flush().await;
-    if settings.output_format == OutputFormat::Json {
-        let encoded =
-            serde_json::to_string(&result).context("could not serialize the turn result")?;
-        println!("{encoded}");
+        Err(error) => {
+            observer.failed(&error);
+            observer.flush().await;
+            Err(error.into())
+        }
     }
-    warn_if_context_is_large(observer, settings, warned);
-    Ok(RunOutcome::Completed)
 }
 
 async fn repl(
-    agent: &mut Agent<Arc<dyn Provider>>,
+    agent: &Agent,
+    session: &mut TurnSession,
     observer: &MainObserver,
     settings: &Settings,
     stdin: &Arc<StdinGate>,
@@ -571,6 +625,7 @@ async fn repl(
             }
             _ => match run_turn(
                 agent,
+                session,
                 observer,
                 settings,
                 Prompting::Interactive,

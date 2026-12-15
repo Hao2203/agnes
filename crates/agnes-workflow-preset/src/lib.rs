@@ -143,14 +143,16 @@ mod tests {
     use std::sync::Arc;
 
     use agnes_provider::MockProvider;
-    use agnes_workflow::{AgentSpec, Workflow, WorkflowContext, WorkflowLimits, WorkflowRegistry};
+    use agnes_workflow::{
+        AgentConfig, Workflow, WorkflowContext, WorkflowLimits, WorkflowRegistry,
+    };
 
     use super::{ReviewFiles, ReviewFilesArgs, register_all};
 
     fn context() -> WorkflowContext {
         WorkflowContext::new(
             Arc::new(MockProvider::new()),
-            AgentSpec::builder()
+            AgentConfig::builder()
                 .build()
                 .expect("the test spec is valid"),
             WorkflowLimits::default(),

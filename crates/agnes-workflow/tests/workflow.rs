@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agnes_agent::{
-    AgentSpec, AllowAll, ContentBlock, Prompt, RequestContext, Role, Text, Tool, ToolAccess,
-    ToolError,
+    AgentConfig, AllowAll, ContentBlock, KernelAgentFactory, Prompt, RequestContext, Role, Text,
+    Tool, ToolAccess, ToolError,
 };
 use agnes_provider::{
     CompletionRequest, CompletionResponse, CompletionStream, ModelId, Provider, ProviderError,
@@ -21,14 +21,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-fn spec() -> AgentSpec {
-    AgentSpec::builder()
+fn config() -> AgentConfig {
+    AgentConfig::builder()
         .build()
         .expect("the test spec is valid")
 }
 
 fn workflow(provider: Arc<dyn Provider>, limits: WorkflowLimits) -> WorkflowContext {
-    WorkflowContext::new(provider, spec(), limits)
+    WorkflowContext::new(provider, config(), limits)
 }
 
 fn echo_context(limits: WorkflowLimits) -> WorkflowContext {
@@ -881,8 +881,11 @@ async fn cancellation_interrupts_retry_backoff() {
 
 #[tokio::test]
 async fn a_factory_can_route_calls_to_models() {
-    let context =
-        WorkflowContext::with_factory(Arc::new(RoutingFactory), spec(), WorkflowLimits::default());
+    let context = WorkflowContext::with_factory(
+        Arc::new(RoutingFactory),
+        Arc::new(KernelAgentFactory::new(config())),
+        WorkflowLimits::default(),
+    );
 
     let model = ModelId::try_from("small").expect("the test model id is valid");
     let value = context
@@ -1242,14 +1245,14 @@ impl Provider for ToolThenFailProvider {
 }
 
 fn tool_context(provider: Arc<dyn Provider>, tool: impl Tool + 'static) -> WorkflowContext {
-    let spec = AgentSpec::builder()
+    let config = AgentConfig::builder()
         .with_tools([tool])
         .with_approval_policy(Arc::new(AllowAll))
         .build()
-        .expect("the test spec is valid");
+        .expect("the test config is valid");
     WorkflowContext::new(
         provider,
-        spec,
+        config,
         WorkflowLimits::default()
             .with_max_attempts(2)
             .with_retry_base_delay(Duration::from_millis(1)),
@@ -1276,15 +1279,90 @@ async fn a_side_effect_tool_disables_automatic_retries() {
 }
 
 #[tokio::test]
-async fn a_read_only_tool_still_allows_retries() {
+async fn any_started_tool_disables_retries() {
     let provider = Arc::new(ToolThenFailProvider::new("Peek"));
     let context = tool_context(provider.clone(), ReadOnlyTool);
 
     context
         .agent(prompt("go"), AgentOpts::new())
         .await
-        .expect_err("both attempts fail");
-    // Two attempts: tool, failure, tool, failure.
-    assert_eq!(provider.calls(), 4);
+        .expect_err("the attempt fails after the tool starts");
+    // The retry policy is conservative: a read-only tool that started still
+    // disables automatic retries, because rerunning may repeat its work.
+    assert_eq!(provider.calls(), 2);
+    assert_eq!(context.stats().retries, 0);
+}
+
+/// Fails retryably on its first call and records the message count of every
+/// request so we can check that a retry starts from a fresh session.
+struct FreshSessionProvider {
+    model: ModelId,
+    calls: AtomicUsize,
+    seen_message_counts: std::sync::Mutex<Vec<usize>>,
+}
+
+impl FreshSessionProvider {
+    fn new() -> Self {
+        Self {
+            model: ModelId::try_from("fresh-session").expect("the test model id is valid"),
+            calls: AtomicUsize::new(0),
+            seen_message_counts: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen_message_counts(&self) -> Vec<usize> {
+        self.seen_message_counts
+            .lock()
+            .expect("the record is not poisoned")
+            .clone()
+    }
+}
+
+#[async_trait]
+impl Provider for FreshSessionProvider {
+    async fn complete(
+        &self,
+        request: CompletionRequest<'_>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen_message_counts
+            .lock()
+            .expect("the record is not poisoned")
+            .push(request.messages.iter().count());
+        if call == 0 {
+            Err(ProviderError::Transport {
+                message: Text::from("connection reset"),
+            })
+        } else {
+            Ok(text_response("done", Usage::default()))
+        }
+    }
+
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+#[tokio::test]
+async fn subagent_gets_a_fresh_session_per_attempt() {
+    let provider = Arc::new(FreshSessionProvider::new());
+    let context = workflow(
+        provider.clone(),
+        WorkflowLimits::default()
+            .with_max_attempts(2)
+            .with_retry_base_delay(Duration::from_millis(1)),
+    );
+
+    let result = context
+        .agent(prompt("go"), AgentOpts::new())
+        .await
+        .expect("the second attempt succeeds");
+    assert_eq!(result, "done");
+    // Each attempt sees only its own prompt, never the failed attempt's history.
+    assert_eq!(provider.seen_message_counts(), vec![1, 1]);
     assert_eq!(context.stats().retries, 1);
 }

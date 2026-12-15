@@ -4,23 +4,30 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agnes_agent::{AgentSpec, RequestContext, Text, Tool, ToolError, ToolPreview};
+use agnes_agent::{
+    Agent, AgentFactory, BuildError, KernelAgentFactory, Layer, RequestContext, SubagentConfig,
+    Text, Tool, ToolError, ToolPreview, TurnCall, TurnError, TurnService, TurnStream,
+    TurnStreamEvent,
+};
 use agnes_provider::Provider;
 use agnes_workflow::{
     RunLog, RunMetadata, RunStats, RunStatus, WorkflowContext, WorkflowError, WorkflowLimits,
     WorkflowRegistry,
 };
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
-/// Runs registered workflows against one provider and one subagent spec.
+use crate::observer::MainObserver;
+
+/// Runs registered workflows against one provider and one subagent factory.
 #[derive(Clone)]
 pub(crate) struct WorkflowRunner {
     registry: WorkflowRegistry,
     provider: Arc<dyn Provider>,
-    spec: AgentSpec,
+    agents: Arc<dyn AgentFactory>,
     limits: WorkflowLimits,
     run_root: PathBuf,
 }
@@ -30,7 +37,6 @@ impl fmt::Debug for WorkflowRunner {
         formatter
             .debug_struct("WorkflowRunner")
             .field("registry", &self.registry)
-            .field("spec", &self.spec)
             .field("limits", &self.limits)
             .field("run_root", &self.run_root)
             .finish_non_exhaustive()
@@ -41,14 +47,14 @@ impl WorkflowRunner {
     pub(crate) fn new(
         registry: WorkflowRegistry,
         provider: Arc<dyn Provider>,
-        spec: AgentSpec,
+        agents: Arc<dyn AgentFactory>,
         limits: WorkflowLimits,
         run_root: PathBuf,
     ) -> Self {
         Self {
             registry,
             provider,
-            spec,
+            agents,
             limits,
             run_root,
         }
@@ -107,9 +113,9 @@ impl WorkflowRunner {
             )
             .map_err(WorkflowRunError::Log)?,
         );
-        let context = WorkflowContext::new(
-            Arc::clone(&self.provider),
-            self.spec.clone(),
+        let context = WorkflowContext::with_factory(
+            Arc::new(Arc::clone(&self.provider)),
+            Arc::clone(&self.agents),
             self.limits.clone(),
         );
         context.attach_run_log(Arc::clone(&log));
@@ -138,6 +144,80 @@ impl WorkflowRunner {
                     .map_err(WorkflowRunError::Log)?;
                 Err(WorkflowRunError::Workflow(error))
             }
+        }
+    }
+}
+
+/// Forwards subagent turn events to the CLI renderer.
+#[derive(Debug, Clone)]
+pub(crate) struct TapLayer {
+    observer: Arc<MainObserver>,
+}
+
+impl TapLayer {
+    fn new(observer: Arc<MainObserver>) -> Self {
+        Self { observer }
+    }
+}
+
+impl<S> Layer<S> for TapLayer
+where
+    S: TurnService + 'static,
+{
+    type Service = TapService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        TapService {
+            inner,
+            observer: Arc::clone(&self.observer),
+        }
+    }
+}
+
+pub(crate) struct TapService<S> {
+    inner: S,
+    observer: Arc<MainObserver>,
+}
+
+impl<S> TurnService for TapService<S>
+where
+    S: TurnService,
+{
+    async fn run_turn<'a>(&'a self, call: TurnCall<'a>) -> Result<TurnStream<'a>, TurnError> {
+        let stream = self.inner.run_turn(call).await?;
+        let observer = Arc::clone(&self.observer);
+        let tapped = stream.map(move |item| {
+            if let Ok(TurnStreamEvent::Event(event)) = &item {
+                observer.event(event.clone());
+            }
+            item
+        });
+        Ok(Box::pin(tapped) as TurnStream<'a>)
+    }
+}
+
+/// Builds workflow subagents, optionally tapping their streams to the main
+/// renderer.
+pub(crate) struct CliAgentFactory {
+    base: KernelAgentFactory,
+    observer: Option<Arc<MainObserver>>,
+}
+
+impl CliAgentFactory {
+    pub(crate) fn new(base: KernelAgentFactory, observer: Option<Arc<MainObserver>>) -> Self {
+        Self { base, observer }
+    }
+}
+
+impl AgentFactory for CliAgentFactory {
+    fn build(&self, config: SubagentConfig) -> Result<Agent, BuildError> {
+        let provider = Arc::clone(config.provider());
+        let base = config.apply(self.base.config())?;
+        match &self.observer {
+            Some(observer) => Ok(Agent::builder(provider, base)
+                .layer(TapLayer::new(Arc::clone(observer)))
+                .build()),
+            None => Ok(Agent::builder(provider, base).build()),
         }
     }
 }
@@ -281,7 +361,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use agnes_agent::{AgentSpec, ToolError};
+    use agnes_agent::{AgentConfig, KernelAgentFactory, ToolError};
     use agnes_provider::MockProvider;
     use agnes_workflow::{WorkflowLimits, WorkflowRegistry};
     use serde_json::{Value, json};
@@ -302,15 +382,14 @@ mod tests {
         let mut registry = WorkflowRegistry::new();
         agnes_workflow_preset::register_all(&mut registry)
             .expect("the repository workflows are valid");
-        let runner = WorkflowRunner::new(
-            registry,
-            Arc::new(MockProvider::new()),
-            AgentSpec::builder()
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new());
+        let agents = Arc::new(KernelAgentFactory::new(
+            AgentConfig::builder()
                 .build()
-                .expect("the test spec is valid"),
-            WorkflowLimits::default(),
-            root,
-        );
+                .expect("the test configuration is valid"),
+        ));
+        let runner =
+            WorkflowRunner::new(registry, provider, agents, WorkflowLimits::default(), root);
         WorkflowTool::new(Arc::new(runner))
     }
 

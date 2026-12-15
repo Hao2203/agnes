@@ -1,9 +1,9 @@
-//! Streaming turn events to the terminal without blocking the turn task.
+//! Rendering turn stream items to the terminal without blocking the turn task.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use agnes_agent::{AgentEvent, RequestContext, TurnObserver};
+use agnes_agent::{AgentEvent, TurnError, TurnResult, Usage};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -12,25 +12,16 @@ use crate::tui::UiObserver;
 
 enum SinkItem {
     Event(AgentEvent),
+    Finished(TurnResult),
+    Failed { message: String, usage: Usage },
     Notice(String),
     Flush(oneshot::Sender<()>),
 }
 
-/// Drops every event.
+/// Sends turn stream items and notices to a rendering task.
 ///
-/// Workflow subcommands print only their final outcome, so their subagent
-/// events must not stream to the terminal.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct SilentObserver;
-
-impl TurnObserver for SilentObserver {
-    fn on_event(&self, _context: &RequestContext, _event: &AgentEvent) {}
-}
-
-/// Receives turn events and forwards them to a rendering task.
-///
-/// `on_event` only clones the event and sends it through an unbounded channel,
-/// so the turn task never waits on the terminal.
+/// Each method only clones or formats the item and sends it through an
+/// unbounded channel, so the turn task never waits on the terminal.
 #[derive(Clone, Debug)]
 pub(crate) struct CliObserver {
     sender: mpsc::UnboundedSender<SinkItem>,
@@ -65,6 +56,30 @@ impl MainObserver {
         }
     }
 
+    /// Forwards one progress event.
+    pub(crate) fn event(&self, event: AgentEvent) {
+        match self {
+            Self::Cli(observer) => observer.event(event),
+            Self::Ui(observer) => observer.event(event),
+        }
+    }
+
+    /// Reports the successful end of a turn.
+    pub(crate) fn finished(&self, result: TurnResult) {
+        match self {
+            Self::Cli(observer) => observer.finished(result),
+            Self::Ui(observer) => observer.finished(result),
+        }
+    }
+
+    /// Reports the terminal failure of a turn.
+    pub(crate) fn failed(&self, error: &TurnError) {
+        match self {
+            Self::Cli(observer) => observer.failed(error),
+            Self::Ui(observer) => observer.failed(error),
+        }
+    }
+
     /// Queues a line for the user.
     pub(crate) fn notice(&self, message: impl Into<String>) {
         match self {
@@ -73,19 +88,10 @@ impl MainObserver {
         }
     }
 
-    /// Waits until every queued event has been written.
+    /// Waits until every queued item has been written.
     pub(crate) async fn flush(&self) {
         if let Self::Cli(observer) = self {
             observer.flush().await;
-        }
-    }
-}
-
-impl TurnObserver for MainObserver {
-    fn on_event(&self, context: &RequestContext, event: &AgentEvent) {
-        match self {
-            Self::Cli(observer) => observer.on_event(context, event),
-            Self::Ui(observer) => observer.on_event(context, event),
         }
     }
 }
@@ -119,18 +125,9 @@ impl CliObserver {
         let _ = self.sender.send(SinkItem::Notice(message.into()));
     }
 
-    /// Waits until every queued event has been written.
-    pub(crate) async fn flush(&self) {
-        let (sender, receiver) = oneshot::channel();
-        if self.sender.send(SinkItem::Flush(sender)).is_ok() {
-            let _ = receiver.await;
-        }
-    }
-}
-
-impl TurnObserver for CliObserver {
-    fn on_event(&self, _context: &RequestContext, event: &AgentEvent) {
-        match event {
+    /// Records streamed-text state and queues one progress event.
+    pub(crate) fn event(&self, event: AgentEvent) {
+        match &event {
             AgentEvent::AssistantDelta { .. } => {
                 self.saw_delta.store(true, Ordering::Relaxed);
             }
@@ -140,7 +137,28 @@ impl TurnObserver for CliObserver {
             }
             _ => {}
         }
-        let _ = self.sender.send(SinkItem::Event(event.clone()));
+        let _ = self.sender.send(SinkItem::Event(event));
+    }
+
+    /// Queues the terminal result of a turn.
+    pub(crate) fn finished(&self, result: TurnResult) {
+        let _ = self.sender.send(SinkItem::Finished(result));
+    }
+
+    /// Queues the terminal failure of a turn.
+    pub(crate) fn failed(&self, error: &TurnError) {
+        let _ = self.sender.send(SinkItem::Failed {
+            message: error.to_string(),
+            usage: error.usage(),
+        });
+    }
+
+    /// Waits until every queued item has been written.
+    pub(crate) async fn flush(&self) {
+        let (sender, receiver) = oneshot::channel();
+        if self.sender.send(SinkItem::Flush(sender)).is_ok() {
+            let _ = receiver.await;
+        }
     }
 }
 
@@ -153,7 +171,15 @@ async fn render_loop(
     let mut err = tokio::io::stderr();
     while let Some(item) = receiver.recv().await {
         let result = match item {
-            SinkItem::Event(event) => render(&mut out, &mut err, format, &saw_delta, &event).await,
+            SinkItem::Event(event) => {
+                render_event(&mut out, &mut err, format, &saw_delta, &event).await
+            }
+            SinkItem::Finished(result) => {
+                render_finished(&mut out, &mut err, format, &saw_delta, &result).await
+            }
+            SinkItem::Failed { message, usage } => {
+                render_failure(&mut out, &mut err, format, &message, usage).await
+            }
             SinkItem::Notice(message) => write_line(&mut err, &message).await,
             SinkItem::Flush(done) => {
                 let result = async {
@@ -171,7 +197,7 @@ async fn render_loop(
     }
 }
 
-async fn render<W, E>(
+async fn render_event<W, E>(
     out: &mut W,
     err: &mut E,
     format: OutputFormat,
@@ -184,16 +210,13 @@ where
 {
     match format {
         OutputFormat::Json => Ok(()),
-        OutputFormat::StreamJson => {
-            let Ok(line) = serde_json::to_string(event) else {
-                return Ok(());
-            };
-            out.write_all(line.as_bytes()).await?;
-            out.write_all(b"\n").await?;
-            out.flush().await
-        }
+        OutputFormat::StreamJson => match encode_event(event) {
+            Some(line) => write_line(out, &line).await,
+            None => Ok(()),
+        },
         OutputFormat::Text => match event {
             AgentEvent::AssistantDelta { text } => {
+                saw_delta.store(true, Ordering::Relaxed);
                 out.write_all(text.as_str().as_bytes()).await?;
                 out.flush().await
             }
@@ -203,21 +226,82 @@ where
                 is_error: true,
                 ..
             } => write_line(err, &format!("✗ {name} failed")).await,
-            AgentEvent::Error { message, .. } => {
-                write_line(err, &format!("error: {message}")).await
-            }
-            AgentEvent::Result { text } => {
-                if saw_delta.load(Ordering::Relaxed) {
-                    out.write_all(b"\n").await?;
-                } else {
-                    out.write_all(text.as_str().as_bytes()).await?;
-                    out.write_all(b"\n").await?;
-                }
-                out.flush().await
-            }
             _ => Ok(()),
         },
     }
+}
+
+async fn render_finished<W, E>(
+    out: &mut W,
+    err: &mut E,
+    format: OutputFormat,
+    saw_delta: &AtomicBool,
+    result: &TurnResult,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+{
+    let _ = err;
+    match format {
+        OutputFormat::Json => Ok(()),
+        OutputFormat::StreamJson => match encode_finished(result) {
+            Some(line) => write_line(out, &line).await,
+            None => Ok(()),
+        },
+        OutputFormat::Text => {
+            if saw_delta.load(Ordering::Relaxed) {
+                out.write_all(b"\n").await?;
+            } else {
+                out.write_all(result.final_text.as_str().as_bytes()).await?;
+                out.write_all(b"\n").await?;
+            }
+            out.flush().await
+        }
+    }
+}
+
+async fn render_failure<W, E>(
+    out: &mut W,
+    err: &mut E,
+    format: OutputFormat,
+    message: &str,
+    usage: Usage,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+{
+    match format {
+        OutputFormat::Json => Ok(()),
+        OutputFormat::StreamJson => match encode_failure(message, usage) {
+            Some(line) => write_line(out, &line).await,
+            None => Ok(()),
+        },
+        OutputFormat::Text => write_line(err, &format!("error: {message}")).await,
+    }
+}
+
+fn encode_event(event: &AgentEvent) -> Option<String> {
+    serde_json::to_string(event).ok()
+}
+
+fn encode_finished(result: &TurnResult) -> Option<String> {
+    let mut value = serde_json::to_value(result).ok()?;
+    value.as_object_mut()?.insert(
+        "type".to_owned(),
+        serde_json::Value::String("finished".to_owned()),
+    );
+    serde_json::to_string(&value).ok()
+}
+
+fn encode_failure(message: &str, usage: Usage) -> Option<String> {
+    serde_json::to_string(&serde_json::json!({
+        "type": "error",
+        "message": message,
+        "usage": usage,
+    }))
+    .ok()
 }
 
 async fn write_line<W>(writer: &mut W, line: &str) -> std::io::Result<()>
@@ -231,43 +315,77 @@ where
 
 #[cfg(test)]
 mod tests {
-    use agnes_agent::{AgentEvent, RequestContext, Text, TurnObserver, Usage};
-    use agnes_provider::StopReason;
+    use agnes_agent::{AgentEvent, StopReason, Text, TurnResult, Usage};
 
     use crate::config::OutputFormat;
 
-    use super::CliObserver;
+    use super::{CliObserver, encode_event, encode_failure, encode_finished};
 
     #[tokio::test]
     async fn tracks_streamed_text_and_usage_per_turn() {
         let observer = CliObserver::spawn(OutputFormat::Json);
 
-        observer.on_event(
-            &RequestContext::new(),
-            &AgentEvent::AssistantDelta {
-                text: Text::from("hi"),
+        observer.event(AgentEvent::AssistantDelta {
+            text: Text::from("hi"),
+        });
+        observer.event(AgentEvent::Usage {
+            usage: Usage {
+                input_tokens: 123,
+                output_tokens: 7,
             },
-        );
-        observer.on_event(
-            &RequestContext::new(),
-            &AgentEvent::Usage {
-                usage: Usage {
-                    input_tokens: 123,
-                    output_tokens: 7,
-                },
-            },
-        );
+        });
         observer.flush().await;
 
         assert_eq!(observer.input_tokens(), 123);
 
         observer.begin_turn();
-        observer.on_event(
-            &RequestContext::new(),
-            &AgentEvent::TurnFinished {
-                stop_reason: StopReason::EndTurn,
-            },
-        );
+        observer.event(AgentEvent::TurnFinished {
+            stop_reason: StopReason::EndTurn,
+        });
         observer.flush().await;
+    }
+
+    #[test]
+    fn stream_json_emits_events_and_a_finished_line() {
+        let event = AgentEvent::AssistantDelta {
+            text: Text::from("hi"),
+        };
+        let result = TurnResult {
+            final_text: Text::from("hi"),
+            tool_calls: Vec::new(),
+            stop_reason: StopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 3,
+                output_tokens: 4,
+            },
+        };
+
+        let event_line: serde_json::Value =
+            serde_json::from_str(&encode_event(&event).unwrap()).unwrap();
+        let finished_line: serde_json::Value =
+            serde_json::from_str(&encode_finished(&result).unwrap()).unwrap();
+
+        assert_eq!(event_line["type"], "assistant_delta");
+        assert_eq!(finished_line["type"], "finished");
+        assert_eq!(finished_line["final_text"], "hi");
+        assert_eq!(finished_line["usage"]["input_tokens"], 3);
+    }
+
+    #[test]
+    fn stream_json_encodes_terminal_errors() {
+        let line: serde_json::Value = serde_json::from_str(
+            &encode_failure(
+                "provider error",
+                Usage {
+                    input_tokens: 1,
+                    output_tokens: 2,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(line["type"], "error");
+        assert_eq!(line["message"], "provider error");
+        assert_eq!(line["usage"]["output_tokens"], 2);
     }
 }

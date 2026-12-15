@@ -2,13 +2,11 @@
 //!
 //! [`AgentEvent`] is the stable, serializable view of a turn. Hosts that need
 //! a machine-readable stream serialize one event per line; interactive hosts
-//! render the same events. [`TurnObserver`] is the callback seam the turn
-//! engine writes to.
+//! render the same events. Events reach hosts through [`crate::TurnStream`].
 
 use agnes_history::Seq;
 use agnes_message::{Text, ToolId, ToolName};
 use agnes_provider::{StopReason, Usage};
-use agnes_runtime::RequestContext;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -78,18 +76,6 @@ pub enum AgentEvent {
         /// Usage spent producing the summary.
         usage: Usage,
     },
-    /// The turn failed.
-    Error {
-        /// Rendered failure.
-        message: Text,
-        /// Tokens consumed before the failure.
-        usage: Usage,
-    },
-    /// The final answer text.
-    Result {
-        /// Text produced by the final model response.
-        text: Text,
-    },
 }
 
 impl AgentEvent {
@@ -104,21 +90,6 @@ impl AgentEvent {
             model: model.into(),
         }
     }
-}
-
-/// Receives [`AgentEvent`]s while a turn runs.
-///
-/// Implementations run inline on the turn task for every streamed fragment, so
-/// they must be cheap and non-blocking. In particular, do not write to a
-/// terminal, file, or network from `on_event`; forward the event to a channel
-/// and render it on another task instead.
-///
-/// The [`RequestContext`] is the one the turn was started with. It carries the
-/// trace identifier, deadline, cancellation signal, and host extensions, so a
-/// host can correlate events with its own request handling.
-pub trait TurnObserver: Send + Sync {
-    /// Handles one event.
-    fn on_event(&self, context: &RequestContext, event: &AgentEvent);
 }
 
 #[cfg(test)]
