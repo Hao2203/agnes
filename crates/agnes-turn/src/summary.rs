@@ -446,6 +446,8 @@ fn trigger_name(trigger: Trigger) -> &'static str {
 /// falls back to the raw history rather than failing.
 fn parse_checkpoint(payload: &Value, checkpoint_seq: Seq) -> Option<CompactionCheckpoint> {
     let checkpoint: CompactionCheckpoint = serde_json::from_value(payload.clone()).ok()?;
+    // The envelope allows a checkpoint to expand into any number of messages,
+    // but `summary@v1` always writes and resumes from exactly one summary.
     if checkpoint.version != COMPACTION_VERSION
         || checkpoint.policy.as_str() != SUMMARY_POLICY_ID
         || checkpoint.messages.len() != 1
@@ -1074,6 +1076,102 @@ mod tests {
             ProjectedSource::Event(seqs[7])
         );
         assert_eq!(projection.entries[2].message, assistant("new answer"));
+    }
+
+    #[tokio::test]
+    async fn restore_falls_back_to_raw_when_the_latest_checkpoint_is_invalid() {
+        let (_log, reader, seqs) = log_with(vec![
+            Event::TurnStarted,
+            Event::UserMessage(user("old question")),
+            Event::AssistantMessage(assistant("old answer")),
+            Event::TurnFinished {
+                turn_start: Seq::START,
+            },
+            Event::TurnStarted,
+            Event::UserMessage(user("new question")),
+            Event::Downstream(agnes_history::DownstreamEvent {
+                kind: Text::from(COMPACTION_KIND),
+                payload: checkpoint_payload(Seq::from(3), summary_message("S1"), "m"),
+            }),
+            Event::TurnFinished {
+                turn_start: Seq::from(5),
+            },
+            Event::TurnStarted,
+            Event::UserMessage(user("latest question")),
+            Event::Downstream(agnes_history::DownstreamEvent {
+                kind: Text::from(COMPACTION_KIND),
+                payload: serde_json::json!({"version": 1, "policy": "summary@v1"}),
+            }),
+            Event::TurnFinished {
+                turn_start: Seq::from(9),
+            },
+        ])
+        .await;
+
+        let projection = SummaryHistoryPolicy
+            .restore(&reader, restore_request(13))
+            .await
+            .unwrap();
+
+        assert_eq!(projection.superseded, Vec::new());
+        assert_eq!(projection.summarized_through, None);
+        let messages: Vec<_> = projection
+            .entries
+            .iter()
+            .map(|entry| entry.message.clone())
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                user("old question"),
+                assistant("old answer"),
+                user("new question"),
+                user("latest question"),
+            ]
+        );
+        assert_eq!(
+            projection.entries[0].source,
+            ProjectedSource::Event(seqs[1])
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_ignores_a_checkpoint_in_an_unfinished_turn() {
+        let (_log, reader, _) = log_with(vec![
+            Event::TurnStarted,
+            Event::UserMessage(user("old question")),
+            Event::Downstream(agnes_history::DownstreamEvent {
+                kind: Text::from(COMPACTION_KIND),
+                payload: checkpoint_payload(Seq::START, summary_message("S1"), "m"),
+            }),
+            Event::TurnFinished {
+                turn_start: Seq::START,
+            },
+            Event::TurnStarted,
+            Event::UserMessage(user("new question")),
+            Event::Downstream(agnes_history::DownstreamEvent {
+                kind: Text::from(COMPACTION_KIND),
+                payload: checkpoint_payload(Seq::from(2), summary_message("S2"), "m"),
+            }),
+        ])
+        .await;
+
+        let projection = SummaryHistoryPolicy
+            .restore(&reader, restore_request(8))
+            .await
+            .unwrap();
+
+        assert_eq!(projection.summarized_through, Some(Seq::START));
+        assert_eq!(
+            projection.superseded,
+            vec![SeqRange {
+                start: Seq::START,
+                end: Seq::START,
+            }]
+        );
+        assert_eq!(projection.entries.len(), 2);
+        assert_eq!(projection.entries[0].message, summary_message("S1"));
+        assert_eq!(projection.entries[1].message, user("old question"));
     }
 
     #[tokio::test]

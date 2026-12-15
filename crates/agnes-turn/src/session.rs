@@ -16,8 +16,8 @@ use futures_util::StreamExt;
 
 use crate::downstream::{USAGE_KIND, UsagePayload};
 use crate::policy::{
-    ContextError, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities, RestoreRequest,
-    SummarizerHandle,
+    ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
+    RawHistoryPolicy, RestoreRequest, SummarizerHandle,
 };
 use crate::projection::{self, Materialized};
 
@@ -77,10 +77,13 @@ impl TurnSession {
 
     /// Creates a session and restores its read model from the log.
     ///
+    /// If the policy's restore projection fails validation, the session falls
+    /// back to replaying raw history from the log.
+    ///
     /// # Errors
     ///
     /// Returns [`ContextError`] when the log cannot be read or the policy
-    /// returns an invalid projection.
+    /// fails.
     pub async fn resume(
         reader: EventReaderHandle,
         writer: EventWriterHandle,
@@ -98,10 +101,13 @@ impl TurnSession {
 
     /// Rebuilds the read model from the log, replacing it only on success.
     ///
+    /// If the policy's restore projection fails validation, the read model is
+    /// rebuilt by replaying raw history from the log.
+    ///
     /// # Errors
     ///
     /// Returns [`ContextError`] when the log cannot be read or the policy
-    /// returns an invalid projection.
+    /// fails; on error the previous read model is kept.
     pub async fn reload(&mut self, policy: &HistoryPolicyHandle) -> Result<(), ContextError> {
         let restored = restore_read_model(&self.reader, policy).await?;
         self.history = restored.history;
@@ -223,17 +229,23 @@ async fn restore_read_model(
     policy: &HistoryPolicyHandle,
 ) -> Result<RestoredReadModel, ContextError> {
     let latest = reader.latest_seq().await.map_err(ContextError::from)?;
-    let projection = policy
-        .restore(
-            reader,
-            RestoreRequest {
-                turn_start: Seq::from(latest.get() + 1),
-                through: None,
-                trace_id: "",
-            },
-        )
-        .await?;
-    let history = projection::restore_history(projection, latest)?;
+    let request = RestoreRequest {
+        turn_start: Seq::from(latest.get() + 1),
+        through: None,
+        trace_id: "",
+    };
+    let projection = policy.restore(reader, request).await?;
+    let history = match projection::restore_history(projection, latest) {
+        Ok(history) => history,
+        // A policy's restore projection that fails validation (for example a
+        // malformed latest checkpoint) must not lock the host out of the log:
+        // fall back to replaying the raw facts.
+        Err(ContextError::InvalidProjection { .. }) => {
+            let raw = RawHistoryPolicy.restore(reader, request).await?;
+            projection::restore_history(raw, latest)?
+        }
+        Err(error) => return Err(error),
+    };
     Ok(RestoredReadModel {
         history,
         last_input_tokens: latest_input_tokens(reader).await,
@@ -403,6 +415,67 @@ mod tests {
         .unwrap();
 
         assert_eq!(session.history().len(), 1);
+        assert_eq!(
+            session.history().materialized_through(),
+            Some(agnes_history::Seq::from(3))
+        );
+    }
+
+    struct InvalidRestorePolicy;
+
+    impl HistoryPolicy for InvalidRestorePolicy {
+        fn restore(
+            &self,
+            _reader: &agnes_history::EventReaderHandle,
+            _request: RestoreRequest<'_>,
+        ) -> impl std::future::Future<Output = Result<crate::policy::Projection, ContextError>> + Send
+        {
+            std::future::ready(Ok(crate::policy::Projection {
+                entries: Vec::new(),
+                superseded: vec![crate::policy::SeqRange {
+                    start: agnes_history::Seq::START,
+                    end: agnes_history::Seq::from(10),
+                }],
+                appended: Vec::new(),
+                summarized_through: None,
+                materialized_through: agnes_history::Seq::START,
+                usage: agnes_provider::Usage::default(),
+            }))
+        }
+
+        fn materialize(
+            &self,
+            _history: &agnes_history::History,
+            _reader: &agnes_history::EventReaderHandle,
+            _request: MaterializeRequest<'_>,
+            _capabilities: PolicyCapabilities<'_>,
+        ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
+        {
+            std::future::ready(Ok(MaterializeOutcome::Unchanged))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_restore_projection_falls_back_to_raw_history() {
+        let log = InMemoryEventLog::new();
+        log.append(Event::TurnStarted).await.unwrap();
+        log.append(Event::UserMessage(user("hello"))).await.unwrap();
+        log.append(Event::TurnFinished {
+            turn_start: agnes_history::Seq::START,
+        })
+        .await
+        .unwrap();
+
+        let session = TurnSession::resume(
+            agnes_history::EventReaderHandle::new(log.clone()),
+            agnes_history::EventWriterHandle::new(log),
+            HistoryPolicyHandle::new(InvalidRestorePolicy),
+        )
+        .await
+        .expect("an invalid restore projection falls back to raw history");
+
+        assert_eq!(session.history().len(), 1);
+        assert_eq!(session.history().entries()[0].message, user("hello"));
         assert_eq!(
             session.history().materialized_through(),
             Some(agnes_history::Seq::from(3))

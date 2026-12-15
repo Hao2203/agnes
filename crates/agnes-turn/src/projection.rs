@@ -164,7 +164,30 @@ pub(crate) fn restore_history(
     latest: Seq,
 ) -> Result<History, ContextError> {
     validate_projection(&projection, latest, None, ProjectionMode::Restore)?;
-    Ok(history_from_projection(projection))
+    let materialized_through = projection.materialized_through;
+    let summarized_through = projection.summarized_through;
+    let entries = projection
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let source = match entry.source {
+                ProjectedSource::Event(seq) => EntrySource::Event(seq),
+                ProjectedSource::Downstream(seq) => EntrySource::Downstream(seq),
+                ProjectedSource::Appended(_) => {
+                    return Err(invalid(
+                        "restore projections may not reference appended events",
+                    ));
+                }
+            };
+            Ok(HistoryEntry {
+                source,
+                message: entry.message,
+            })
+        })
+        .collect::<Result<Vec<_>, ContextError>>()?;
+    let mut history = History::from_entries(entries, Some(materialized_through));
+    history.set_summarized_through(summarized_through);
+    Ok(history)
 }
 
 /// Whether a policy may rewrite or drop non-prompt entries of the current
@@ -207,9 +230,6 @@ pub(crate) fn validate_projection(
     mode: ProjectionMode,
 ) -> Result<(), ContextError> {
     let appended_allowed = mode.may_append();
-    let invalid = |message: &'static str| ContextError::InvalidProjection {
-        message: Text::from(message),
-    };
 
     // Rule 8: restore must not write. Materialization may append downstream
     // facts and report the usage spent to produce them.
@@ -222,81 +242,17 @@ pub(crate) fn validate_projection(
         return Err(invalid("restore projections must not report usage"));
     }
     if projection.materialized_through > latest_seq {
-        return Err(invalid("projection is ahead of the event log"));
+        return Err(invalid(format!(
+            "projection is ahead of the event log: through {} exceeds latest {}",
+            projection.materialized_through.get(),
+            latest_seq.get()
+        )));
     }
     if latest_seq == Seq::ZERO && projection.materialized_through != Seq::ZERO {
         return Err(invalid("an empty log materializes through ZERO"));
     }
-
-    // Rule 3: the supersession ledger is ordered, disjoint, and within bounds.
-    let mut previous_end: Option<Seq> = None;
-    for range in &projection.superseded {
-        if range.start > range.end {
-            return Err(invalid("superseded range starts after it ends"));
-        }
-        if range.end > latest_seq {
-            return Err(invalid("superseded range is beyond the event log"));
-        }
-        if previous_end.is_some_and(|end| range.start <= end) {
-            return Err(invalid("superseded ranges overlap or are unordered"));
-        }
-        previous_end = Some(range.end);
-    }
-    let is_superseded = |seq: Seq| {
-        projection
-            .superseded
-            .iter()
-            .any(|range| range.start <= seq && seq <= range.end)
-    };
-
-    // Rules 1–3: unique sources, ordered event entries, no superseded
-    // survivors. A downstream checkpoint may expand into several ordered
-    // entries, while core events and appended indexes remain unique.
-    let mut seen_events = HashSet::new();
-    let mut seen_downstream = HashSet::new();
-    let mut seen_appended = HashSet::new();
-    let mut last_event = Seq::ZERO;
-    for entry in &projection.entries {
-        match entry.source {
-            ProjectedSource::Event(seq) => {
-                if seq > projection.materialized_through {
-                    return Err(invalid("entry is beyond the materialized watermark"));
-                }
-                if !seen_events.insert(seq) || seen_downstream.contains(&seq) {
-                    return Err(invalid("duplicate projection source"));
-                }
-                if seq <= last_event {
-                    return Err(invalid("event entries are not in sequence order"));
-                }
-                last_event = seq;
-                if is_superseded(seq) {
-                    return Err(invalid("retained entry falls in a superseded range"));
-                }
-            }
-            ProjectedSource::Downstream(seq) => {
-                if seq > projection.materialized_through {
-                    return Err(invalid("entry is beyond the materialized watermark"));
-                }
-                if seen_events.contains(&seq) {
-                    return Err(invalid("duplicate projection source"));
-                }
-                seen_downstream.insert(seq);
-            }
-            ProjectedSource::Appended(index) => {
-                if !appended_allowed {
-                    return Err(invalid(
-                        "restore projections may not reference appended events",
-                    ));
-                }
-                if index >= projection.appended.len() {
-                    return Err(invalid("appended entry index is out of range"));
-                }
-                if !seen_appended.insert(index) {
-                    return Err(invalid("duplicate appended entry index"));
-                }
-            }
-        }
-    }
+    validate_superseded(projection, latest_seq)?;
+    validate_entries(projection, mode)?;
 
     if let Some(current) = current {
         validate_current_turn(projection, current)?;
@@ -309,6 +265,113 @@ pub(crate) fn validate_projection(
     Ok(())
 }
 
+/// Rule 3: the supersession ledger is ordered, disjoint, and within bounds.
+fn validate_superseded(projection: &Projection, latest_seq: Seq) -> Result<(), ContextError> {
+    let mut previous_end: Option<Seq> = None;
+    for range in &projection.superseded {
+        if range.start > range.end {
+            return Err(invalid(format!(
+                "superseded range {}..={} starts after it ends",
+                range.start.get(),
+                range.end.get()
+            )));
+        }
+        if range.end > latest_seq {
+            return Err(invalid(format!(
+                "superseded range {}..={} is beyond the event log (latest {})",
+                range.start.get(),
+                range.end.get(),
+                latest_seq.get()
+            )));
+        }
+        if previous_end.is_some_and(|end| range.start <= end) {
+            return Err(invalid(format!(
+                "superseded range {}..={} overlaps or is out of order",
+                range.start.get(),
+                range.end.get()
+            )));
+        }
+        previous_end = Some(range.end);
+    }
+    Ok(())
+}
+
+fn is_superseded(projection: &Projection, seq: Seq) -> bool {
+    projection
+        .superseded
+        .iter()
+        .any(|range| range.start <= seq && seq <= range.end)
+}
+
+/// Rules 1–2: unique sources, ordered event entries, no superseded
+/// survivors. A downstream checkpoint may expand into several ordered
+/// entries, while core events and appended indexes remain unique.
+fn validate_entries(projection: &Projection, mode: ProjectionMode) -> Result<(), ContextError> {
+    let appended_allowed = mode.may_append();
+    let mut seen_events = HashSet::new();
+    let mut seen_downstream = HashSet::new();
+    let mut seen_appended = HashSet::new();
+    let mut last_event = Seq::ZERO;
+    for entry in &projection.entries {
+        match entry.source {
+            ProjectedSource::Event(seq) => {
+                if seq > projection.materialized_through {
+                    return Err(invalid(watermark_message(seq, projection)));
+                }
+                if !seen_events.insert(seq) || seen_downstream.contains(&seq) {
+                    return Err(invalid(duplicate_source_message(seq)));
+                }
+                if seq <= last_event {
+                    return Err(invalid(format!(
+                        "event entry {} is not after event {}",
+                        seq.get(),
+                        last_event.get()
+                    )));
+                }
+                last_event = seq;
+                if is_superseded(projection, seq) {
+                    return Err(invalid(format!(
+                        "retained event entry {} falls in a superseded range",
+                        seq.get()
+                    )));
+                }
+            }
+            ProjectedSource::Downstream(seq) => {
+                if seq > projection.materialized_through {
+                    return Err(invalid(watermark_message(seq, projection)));
+                }
+                if seen_events.contains(&seq) {
+                    return Err(invalid(duplicate_source_message(seq)));
+                }
+                if is_superseded(projection, seq) {
+                    return Err(invalid(format!(
+                        "retained downstream entry {} falls in a superseded range",
+                        seq.get()
+                    )));
+                }
+                seen_downstream.insert(seq);
+            }
+            ProjectedSource::Appended(index) => {
+                if !appended_allowed {
+                    return Err(invalid(
+                        "restore projections may not reference appended events",
+                    ));
+                }
+                if index >= projection.appended.len() {
+                    return Err(invalid(format!(
+                        "appended entry index {index} is out of range ({} appended events)",
+                        projection.appended.len()
+                    )));
+                }
+                if !seen_appended.insert(index) {
+                    return Err(invalid(format!("duplicate appended entry index {index}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rules 4–5: the current prompt is retained verbatim, retained entries
 /// match the log, and dropped current-turn entries are covered by
 /// `superseded` when the policy opted into rewriting the current turn.
@@ -316,9 +379,6 @@ fn validate_current_turn(
     projection: &Projection,
     current: &CurrentTurn<'_>,
 ) -> Result<(), ContextError> {
-    let invalid = |message: &'static str| ContextError::InvalidProjection {
-        message: Text::from(message),
-    };
     if let Some(prompt_seq) = current.prompt_seq {
         let expected = current
             .messages
@@ -330,7 +390,12 @@ fn validate_current_turn(
             .find(|entry| entry.source == ProjectedSource::Event(prompt_seq));
         match (expected, retained) {
             (Some(expected), Some(entry)) if entry.message == *expected => {}
-            _ => return Err(invalid("the current prompt was dropped or rewritten")),
+            _ => {
+                return Err(invalid(format!(
+                    "the current prompt (event {}) was dropped or rewritten",
+                    prompt_seq.get()
+                )));
+            }
         }
     }
     for entry in &projection.entries {
@@ -341,16 +406,13 @@ fn validate_current_turn(
                     .iter()
                     .any(|(known, message)| *known == seq && *message == entry.message)
             {
-                return Err(invalid("a current-turn entry does not match the log"));
+                return Err(invalid(format!(
+                    "current-turn entry {seq} does not match the log",
+                    seq = seq.get()
+                )));
             }
         }
     }
-    let is_superseded = |seq: Seq| {
-        projection
-            .superseded
-            .iter()
-            .any(|range| range.start <= seq && seq <= range.end)
-    };
     for (seq, _) in current.messages {
         let retained = projection
             .entries
@@ -361,13 +423,17 @@ fn validate_current_turn(
         }
         match current.rewrite {
             CurrentTurnRewrite::Forbidden => {
-                return Err(invalid("a current-turn entry was dropped"));
+                return Err(invalid(format!(
+                    "current-turn entry {} was dropped",
+                    seq.get()
+                )));
             }
             CurrentTurnRewrite::Allowed => {
-                if !is_superseded(*seq) {
-                    return Err(invalid(
-                        "a dropped current-turn entry is not covered by superseded",
-                    ));
+                if !is_superseded(projection, *seq) {
+                    return Err(invalid(format!(
+                        "dropped current-turn entry {} is not covered by superseded",
+                        seq.get()
+                    )));
                 }
             }
         }
@@ -378,9 +444,6 @@ fn validate_current_turn(
 /// Rule 7: a projection used for the next provider request must be a valid
 /// request shape. Restores are not requests and skip this check.
 fn validate_request_shape(entries: &[ProjectedEntry]) -> Result<(), ContextError> {
-    let invalid = |message: &'static str| ContextError::InvalidProjection {
-        message: Text::from(message),
-    };
     let Some(first) = entries.first() else {
         return Err(invalid("a materialized context is empty"));
     };
@@ -401,9 +464,6 @@ fn validate_request_shape(entries: &[ProjectedEntry]) -> Result<(), ContextError
 }
 
 fn validate_tool_pairing(entries: &[ProjectedEntry]) -> Result<(), ContextError> {
-    let invalid = |message: &'static str| ContextError::InvalidProjection {
-        message: Text::from(message),
-    };
     let mut index = 0;
     while index < entries.len() {
         let message = &entries[index].message;
@@ -448,24 +508,22 @@ fn tool_results(message: &Message) -> HashSet<ToolId> {
         .collect()
 }
 
-pub(crate) fn history_from_projection(projection: Projection) -> History {
-    let materialized_through = projection.materialized_through;
-    let summarized_through = projection.summarized_through;
-    let entries = projection
-        .entries
-        .into_iter()
-        .map(|entry| HistoryEntry {
-            source: match entry.source {
-                ProjectedSource::Event(seq) => EntrySource::Event(seq),
-                ProjectedSource::Downstream(seq) => EntrySource::Downstream(seq),
-                ProjectedSource::Appended(_) => EntrySource::Downstream(materialized_through),
-            },
-            message: entry.message,
-        })
-        .collect();
-    let mut history = History::from_entries(entries, Some(materialized_through));
-    history.set_summarized_through(summarized_through);
-    history
+fn invalid(message: impl Into<String>) -> ContextError {
+    ContextError::InvalidProjection {
+        message: Text::from(message.into()),
+    }
+}
+
+fn watermark_message(seq: Seq, projection: &Projection) -> String {
+    format!(
+        "entry for event {} is beyond the materialized watermark {}",
+        seq.get(),
+        projection.materialized_through.get()
+    )
+}
+
+fn duplicate_source_message(seq: Seq) -> String {
+    format!("duplicate projection source for event {}", seq.get())
 }
 
 #[cfg(test)]
@@ -719,6 +777,33 @@ mod tests {
 
         assert!(
             validate_projection(&projection, Seq::from(2), None, ProjectionMode::Restore).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_projection_rejects_a_retained_superseded_downstream_entry() {
+        let projection = Projection {
+            entries: vec![ProjectedEntry {
+                source: ProjectedSource::Downstream(Seq::from(2)),
+                message: message(Role::User, "summary"),
+            }],
+            superseded: vec![super::SeqRange {
+                start: Seq::START,
+                end: Seq::from(2),
+            }],
+            appended: Vec::new(),
+            summarized_through: Some(Seq::from(2)),
+            materialized_through: Seq::from(2),
+            usage: agnes_provider::Usage::default(),
+        };
+
+        let error = validate_projection(&projection, Seq::from(2), None, ProjectionMode::Restore)
+            .expect_err("a superseded downstream entry must not be retained");
+        assert!(
+            error
+                .to_string()
+                .contains("retained downstream entry 2 falls in a superseded range"),
+            "unexpected error: {error}"
         );
     }
 

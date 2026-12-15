@@ -44,7 +44,8 @@ pub struct CompactionCheckpoint {
     pub superseded: Vec<SeqRange>,
     /// Last sequence covered by the summary.
     pub summarized_through: Seq,
-    /// Replacement messages; v1 carries one summary message.
+    /// Replacement messages; the envelope allows any number, while
+    /// `summary@v1` writes one summary message.
     pub messages: Vec<Message>,
     /// Model that produced the summary.
     pub model: Text,

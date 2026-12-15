@@ -52,7 +52,7 @@ impl ActiveClock {
     }
 
     /// The wall-clock instant matching `deadline` in active time.
-    fn wall_instant(&self, deadline: Duration) -> Instant {
+    pub(crate) fn wall_instant(&self, deadline: Duration) -> Instant {
         let total = deadline.min(MAX_TIMEOUT).saturating_add(self.paused());
         self.origin
             .checked_add(total)

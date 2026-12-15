@@ -46,11 +46,11 @@ impl TurnRuntime<'_> {
     }
 
     /// One deadline expressed in wall clock for the policy capabilities.
+    ///
+    /// Policy work runs on the wall clock; consumer pauses are not excluded.
     fn policy_deadline(&self) -> Option<Instant> {
-        self.deadline.map(|deadline| {
-            let remaining = deadline.saturating_sub(self.clock.active_elapsed());
-            Instant::now() + remaining
-        })
+        self.deadline
+            .map(|deadline| self.clock.wall_instant(deadline))
     }
 
     async fn guard<T>(&self, future: impl Future<Output = T>) -> Result<T, Interrupt> {
@@ -229,12 +229,39 @@ async fn drive<P>(
 where
     P: Provider + ?Sized,
 {
+    recover_if_needed(engine, session).await?;
     let mut execution = TurnExecution::new(engine, provider, session, rt, input);
     let result = execution.run_observed(provider, tools).await;
     if result.is_ok() {
         execution.commit();
     }
     result
+}
+
+async fn recover_if_needed(
+    engine: &TurnEngine,
+    session: &mut TurnSession,
+) -> Result<(), TurnError> {
+    let latest = session
+        .latest_seq()
+        .await
+        .map_err(|source| TurnError::Store {
+            source,
+            usage: Usage::default(),
+        })?;
+    let materialized = session.history().materialized_through();
+    let behind = materialized.is_none_or(|through| latest > through);
+    if behind {
+        let policy = engine.history_policy.clone();
+        session
+            .reload(&policy)
+            .await
+            .map_err(|source| TurnError::Context {
+                source,
+                usage: Usage::default(),
+            })?;
+    }
+    Ok(())
 }
 
 fn effective_active_deadline(
@@ -315,7 +342,6 @@ impl<'a> TurnExecution<'a> {
     where
         P: Provider + ?Sized,
     {
-        self.recover_if_needed().await?;
         let turn_start = self
             .session
             .append(Event::TurnStarted)
@@ -346,30 +372,6 @@ impl<'a> TurnExecution<'a> {
             }
         }
         result
-    }
-
-    async fn recover_if_needed(&mut self) -> Result<(), TurnError> {
-        let latest = self
-            .session
-            .latest_seq()
-            .await
-            .map_err(|source| TurnError::Store {
-                source,
-                usage: Usage::default(),
-            })?;
-        let materialized = self.session.history().materialized_through();
-        let behind = materialized.is_none_or(|through| latest > through);
-        if behind {
-            let policy = self.engine.history_policy.clone();
-            self.session
-                .reload(&policy)
-                .await
-                .map_err(|source| TurnError::Context {
-                    source,
-                    usage: Usage::default(),
-                })?;
-        }
-        Ok(())
     }
 
     async fn run_inner<P>(
@@ -469,7 +471,6 @@ impl<'a> TurnExecution<'a> {
                 Trigger::BeforeRequest
             };
             self.materialize_for_request(trigger).await?;
-            self.engine.check_token_budget(self.usage)?;
         }
     }
 
@@ -489,7 +490,24 @@ impl<'a> TurnExecution<'a> {
         self.materialize_for_request(Trigger::TurnStart).await
     }
 
+    fn interrupted(&self) -> Option<Interrupt> {
+        if self.rt.context.cancellation().is_cancelled() {
+            return Some(Interrupt::Cancelled);
+        }
+        if self
+            .rt
+            .deadline
+            .is_some_and(|deadline| self.rt.clock.active_elapsed() >= deadline)
+        {
+            return Some(Interrupt::Deadline);
+        }
+        None
+    }
+
     async fn materialize_for_request(&mut self, trigger: Trigger) -> Result<(), TurnError> {
+        if let Some(interrupt) = self.interrupted() {
+            return Err(interrupt_error(interrupt, self.usage));
+        }
         let model = self.model.clone();
         let last_input_tokens = self.session.last_input_tokens();
         let request = MaterializeRequest {

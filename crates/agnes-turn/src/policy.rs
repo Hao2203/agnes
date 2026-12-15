@@ -29,6 +29,8 @@ pub struct RestoreRequest<'a> {
 ///
 /// The kernel passes the request's trace identifier, cancellation signal, and
 /// effective deadline so a policy can stop work the host no longer wants.
+/// Policies must reach models only through [`Self::summarizer`], honor
+/// cancellation, and finish by the deadline.
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyCapabilities<'a> {
     /// Summarization capability; `None` when the host configured none.
@@ -37,7 +39,11 @@ pub struct PolicyCapabilities<'a> {
     pub trace_id: &'a str,
     /// Signal that aborts the request.
     pub cancellation: &'a Cancellation,
-    /// Latest instant at which policy work may finish.
+    /// Latest wall-clock instant at which policy work may finish.
+    ///
+    /// This deadline is expressed in wall-clock time: unlike the engine's
+    /// active-time turn budget, time spent while the host is not polling the
+    /// turn stream is not excluded.
     pub deadline: Option<Instant>,
 }
 
@@ -182,6 +188,13 @@ pub enum Trigger {
 }
 
 /// One materialization request.
+///
+/// The engine calls `materialize` once before every provider request: once
+/// with [`Trigger::TurnStart`] and index 0 for the first request, then after
+/// each batch of tool results with [`Trigger::BudgetPressure`] or
+/// [`Trigger::BeforeRequest`] and the next request's zero-based
+/// [`Self::request_index`]. It is not called when no further provider request
+/// will follow (for example after hitting the iteration cap).
 #[derive(Debug, Clone, Copy)]
 pub struct MaterializeRequest<'a> {
     /// Why this materialization runs.
@@ -234,6 +247,11 @@ pub struct SeqRange {
 }
 
 /// The result of asking a policy to materialize a read model.
+///
+/// [`MaterializeOutcome::Unchanged`] is a typed no-op: the engine does not
+/// write the log, change the read model, or emit usage or compaction events.
+/// [`MaterializeOutcome::Projection`] is validated before anything is
+/// written; see [`HistoryPolicy::materialize`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum MaterializeOutcome {
@@ -260,9 +278,49 @@ pub struct Projection {
     pub usage: Usage,
 }
 
-/// A context policy.
+/// A context policy that rebuilds and projects a session read model.
+///
+/// A policy owns the meaning of its projections; the kernel validates their
+/// consistency, appends downstream facts, and builds the read model. Policies
+/// may hold configuration and caches reconstructible from the log, but must
+/// not hold session-level mutable state: the log and its checkpoints are the
+/// only source of truth. Policies must not hold a provider directly; model
+/// calls go through [`PolicyCapabilities::summarizer`].
+///
+/// # Validation contract
+///
+/// Every returned [`Projection`] is checked before use:
+///
+/// - sources: `Event(seq)` and `Appended(index)` are each unique, `Event`
+///   entries are in ascending sequence order, and no retained `Event` or
+///   `Downstream` entry falls in a `superseded` range; a single downstream
+///   checkpoint may expand into several ordered entries through
+///   `Downstream(seq)` with the same `seq`;
+/// - bounds: `materialized_through` does not exceed the latest log sequence,
+///   `superseded` ranges are ordered, disjoint, non-inverted, and within the
+///   log;
+/// - current turn: the current prompt is retained as its original
+///   `Event(seq)` byte-for-byte, and retained current-turn `Event(seq)`
+///   entries match the log read from `turn_start..=latest`; dropped
+///   current-turn entries require [`HistoryPolicy::rewrites_current_turn`]
+///   and a covering `superseded` range;
+/// - shape: tool uses and results stay paired, and a materialized projection
+///   starts and ends with a user message.
+///
+/// For turns before the current one, the kernel trusts the content a policy
+/// attaches to `Event(seq)` as coming from the read model; policies must not
+/// fabricate earlier event content, and replacements should use
+/// `Downstream(seq)` or `Appended(index)`.
 pub trait HistoryPolicy: Send + Sync {
     /// Rebuilds a read model from the log only.
+    ///
+    /// Restore is read-only: it must not call models, write the log, report
+    /// usage, append downstream facts, or reference appended entries. When
+    /// `request.through` is set, only events up to that sequence may be
+    /// considered. The returned projection is validated; if validation
+    /// fails, [`TurnSession::resume`](crate::TurnSession::resume) and
+    /// [`TurnSession::reload`](crate::TurnSession::reload) fall back to
+    /// replaying raw history rather than failing.
     fn restore(
         &self,
         reader: &EventReaderHandle,
@@ -271,11 +329,31 @@ pub trait HistoryPolicy: Send + Sync {
 
     /// Whether this policy may rewrite or drop non-prompt entries of the
     /// current turn.
+    ///
+    /// Defaults to `false`, which requires every current-turn entry to be
+    /// retained verbatim. Returning `true` opts into replacing or dropping
+    /// current-turn entries other than the prompt: the prompt must stay
+    /// verbatim, and every dropped current-turn `Event` sequence must be
+    /// covered by a `superseded` range.
     fn rewrites_current_turn(&self) -> bool {
         false
     }
 
     /// Materializes a read model during a turn.
+    ///
+    /// Called before every provider request, as described on
+    /// [`MaterializeRequest`]. Return [`MaterializeOutcome::Unchanged`] when
+    /// nothing changes: the kernel then writes no facts, leaves the read
+    /// model untouched, and emits no usage or compaction events. Returning
+    /// [`MaterializeOutcome::Projection`] runs the validation contract above
+    /// before any fact is appended; only downstream facts in
+    /// [`Projection::appended`] are written, and only through the kernel.
+    ///
+    /// Model work must go through [`PolicyCapabilities::summarizer`], respect
+    /// [`PolicyCapabilities::cancellation`] and
+    /// [`PolicyCapabilities::deadline`], and report its usage in
+    /// [`Projection::usage`] so the engine can charge it to the turn and
+    /// enforce the turn budget.
     fn materialize(
         &self,
         history: &History,
@@ -375,6 +453,9 @@ impl HistoryPolicyHandle {
     }
 
     /// Materializes a read model during a turn.
+    ///
+    /// See [`HistoryPolicy::materialize`] for the validation and no-op
+    /// contract.
     ///
     /// # Errors
     ///

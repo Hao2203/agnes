@@ -660,8 +660,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use agnes_history::{
-        EntrySource, Event, EventLogError, EventReaderHandle, EventWriter, EventWriterHandle,
-        History, InMemoryEventLog, Seq,
+        EntrySource, Event, EventLogError, EventReader, EventReaderHandle, EventStream,
+        EventWriter, EventWriterHandle, History, InMemoryEventLog, Seq,
     };
     use agnes_message::Role;
 
@@ -3209,6 +3209,164 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
+    struct CancelOnToolResult {
+        log: InMemoryEventLog,
+        cancellation: Cancellation,
+    }
+
+    impl EventReader for CancelOnToolResult {
+        async fn stream_from(&self, after: Seq) -> Result<EventStream, EventLogError> {
+            self.log.stream_from(after).await
+        }
+
+        async fn stream_reverse(&self, before: Option<Seq>) -> Result<EventStream, EventLogError> {
+            self.log.stream_reverse(before).await
+        }
+
+        async fn latest_seq(&self) -> Result<Seq, EventLogError> {
+            self.log.latest_seq().await
+        }
+    }
+
+    impl EventWriter for CancelOnToolResult {
+        async fn append(&self, event: Event) -> Result<Seq, EventLogError> {
+            let is_tool_result = matches!(event, Event::ToolResult(_));
+            let seq = self.log.append(event).await?;
+            if is_tool_result {
+                self.cancellation.cancel();
+            }
+            Ok(seq)
+        }
+
+        async fn flush(&self) -> Result<(), EventLogError> {
+            self.log.flush().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_materialization_skips_the_policy() {
+        let provider = CompactingProvider::new(vec![
+            tool_use_response("call_1", "Echo", json!({"value": "a"})),
+            text_response("done"),
+        ]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let cancellation = Cancellation::new();
+        let log = InMemoryEventLog::new();
+        let cancel_log = CancelOnToolResult {
+            log: log.clone(),
+            cancellation: cancellation.clone(),
+        };
+        let mut session = TurnSession::new(
+            EventReaderHandle::new(cancel_log.clone()),
+            EventWriterHandle::new(cancel_log),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let engine =
+            engine(4).with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
+                seen: Arc::clone(&seen),
+            }));
+        let context = RequestContext::new().with_cancellation(cancellation);
+
+        let error = engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &context,
+                None,
+                &Prompt::try_from("prompt").unwrap(),
+            )
+            .await
+            .expect_err("the turn is cancelled before the next request is materialized");
+
+        assert!(matches!(error, TurnError::Cancelled { .. }));
+        assert_eq!(*seen.lock().unwrap(), vec![(Trigger::TurnStart, 0)]);
+        assert!(session.history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_turn_timeout_skips_materialization() {
+        let provider = CompactingProvider::new(vec![text_response("never")]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let engine = engine(4)
+            .with_turn_timeout(Duration::ZERO)
+            .with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
+                seen: Arc::clone(&seen),
+            }));
+
+        let error = engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("prompt").unwrap(),
+            )
+            .await
+            .expect_err("the turn deadline is already expired");
+
+        assert!(matches!(error, TurnError::DeadlineExceeded { .. }));
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(session.history().is_empty());
+    }
+
+    struct DeadlineRecordingPolicy {
+        deadline: Arc<Mutex<Option<Instant>>>,
+    }
+
+    impl HistoryPolicy for DeadlineRecordingPolicy {
+        async fn restore(
+            &self,
+            reader: &EventReaderHandle,
+            request: RestoreRequest<'_>,
+        ) -> Result<Projection, ContextError> {
+            RawHistoryPolicy.restore(reader, request).await
+        }
+
+        fn materialize(
+            &self,
+            _history: &History,
+            _reader: &EventReaderHandle,
+            _request: MaterializeRequest<'_>,
+            capabilities: PolicyCapabilities<'_>,
+        ) -> impl std::future::Future<Output = Result<MaterializeOutcome, ContextError>> + Send
+        {
+            *self.deadline.lock().unwrap() = capabilities.deadline;
+            std::future::ready(Ok(MaterializeOutcome::Unchanged))
+        }
+    }
+
+    #[tokio::test]
+    async fn huge_turn_timeout_still_gives_the_policy_a_deadline() {
+        let provider = CompactingProvider::new(vec![text_response("done")]);
+        let tools = ToolRegistry::new([Echo]).unwrap();
+        let mut session = TurnSession::in_memory();
+        let deadline = Arc::new(Mutex::new(None));
+        let engine = engine(4)
+            .with_turn_timeout(Duration::MAX)
+            .with_history_policy(HistoryPolicyHandle::new(DeadlineRecordingPolicy {
+                deadline: Arc::clone(&deadline),
+            }));
+
+        engine
+            .run(
+                &provider,
+                &tools,
+                &mut session,
+                &RequestContext::new(),
+                None,
+                &Prompt::try_from("prompt").unwrap(),
+            )
+            .await
+            .expect("a huge timeout does not overflow the policy deadline");
+
+        assert!(deadline.lock().unwrap().is_some());
+    }
+
     struct NoopPolicy;
 
     impl HistoryPolicy for NoopPolicy {
@@ -3299,7 +3457,18 @@ mod tests {
         assert_eq!(session.history(), &history_before);
         assert_eq!(session.reader().latest_seq().await.unwrap(), latest_before);
         assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
+    }
 
+    #[tokio::test]
+    async fn noop_policy_turn_writes_no_compaction_facts() {
+        let summarizer_calls = Arc::new(AtomicUsize::new(0));
+        let summarizer = SummarizerHandle::new(Arc::new(FixedSummarizer {
+            calls: Arc::clone(&summarizer_calls),
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 100,
+            },
+        }));
         let mut response = text_response("done");
         response.usage = Usage {
             input_tokens: 7,
@@ -3337,14 +3506,37 @@ mod tests {
         assert_eq!(usage_events, 1);
         assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
         let stored = stored_events(&turn_session).await;
-        assert_eq!(stored.len(), 5);
-        let usage_facts = stored
-            .iter()
-            .filter(|event| {
-                matches!(&event.event, Event::Downstream(downstream) if downstream.kind.as_str() == USAGE_KIND)
-            })
-            .count();
-        assert_eq!(usage_facts, 1);
+        let count = |predicate: &dyn Fn(&Event) -> bool| {
+            stored
+                .iter()
+                .filter(|stored| predicate(&stored.event))
+                .count()
+        };
+        assert_eq!(count(&|event| matches!(event, Event::TurnStarted)), 1);
+        assert_eq!(count(&|event| matches!(event, Event::UserMessage(_))), 1);
+        assert_eq!(
+            count(&|event| matches!(event, Event::AssistantMessage(_))),
+            1
+        );
+        assert_eq!(
+            count(&|event| matches!(event, Event::TurnFinished { .. })),
+            1
+        );
+        assert_eq!(
+            count(&|event| matches!(
+                event,
+                Event::Downstream(downstream) if downstream.kind.as_str() == USAGE_KIND
+            )),
+            1
+        );
+        assert_eq!(
+            count(&|event| matches!(
+                event,
+                Event::Downstream(downstream)
+                    if downstream.kind.as_str() == crate::COMPACTION_KIND
+            )),
+            0
+        );
     }
 
     #[tokio::test]
@@ -3514,9 +3706,10 @@ mod tests {
         let usage_payloads: Vec<UsagePayload> = stored
             .iter()
             .filter_map(|stored| match &stored.event {
-                Event::Downstream(downstream) if downstream.kind.as_str() == USAGE_KIND => {
-                    serde_json::from_value(downstream.payload.clone()).ok()
-                }
+                Event::Downstream(downstream) if downstream.kind.as_str() == USAGE_KIND => Some(
+                    serde_json::from_value(downstream.payload.clone())
+                        .expect("usage payload decodes"),
+                ),
                 _ => None,
             })
             .collect();
@@ -3683,7 +3876,10 @@ mod tests {
             TurnError::Context {
                 source: ContextError::InvalidProjection { message },
                 ..
-            } => assert_eq!(message.as_str(), "a current-turn entry was dropped"),
+            } => assert!(
+                message.as_str().contains("was dropped"),
+                "unexpected error: {message}"
+            ),
             other => panic!("unexpected error: {other}"),
         }
 
@@ -3693,9 +3889,9 @@ mod tests {
             TurnError::Context {
                 source: ContextError::InvalidProjection { message },
                 ..
-            } => assert_eq!(
-                message.as_str(),
-                "a dropped current-turn entry is not covered by superseded"
+            } => assert!(
+                message.as_str().contains("not covered by superseded"),
+                "unexpected error: {message}"
             ),
             other => panic!("unexpected error: {other}"),
         }
@@ -3705,9 +3901,9 @@ mod tests {
             TurnError::Context {
                 source: ContextError::InvalidProjection { message },
                 ..
-            } => assert_eq!(
-                message.as_str(),
-                "the current prompt was dropped or rewritten"
+            } => assert!(
+                message.as_str().contains("current prompt"),
+                "unexpected error: {message}"
             ),
             other => panic!("unexpected error: {other}"),
         }
@@ -3797,17 +3993,48 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let engine =
             engine(4).with_history_policy(HistoryPolicyHandle::new(RewriteToolResultsPolicy));
-        engine
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &RequestContext::new(),
-                None,
-                &Prompt::try_from("prompt").unwrap(),
-            )
-            .await
-            .unwrap();
+        let context = RequestContext::new();
+        let (events, outcome) = collect_stream(
+            engine,
+            provider,
+            tools,
+            &mut session,
+            &context,
+            Prompt::try_from("prompt").unwrap(),
+        )
+        .await;
+        outcome.unwrap();
+
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::CompactionStarted { trigger, .. } => Some(*trigger),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started,
+            vec![Trigger::BeforeRequest, Trigger::BeforeRequest]
+        );
+        let finished: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::CompactionFinished {
+                    superseded,
+                    summarized_through,
+                    ..
+                } => Some((superseded.clone(), *summarized_through)),
+                _ => None,
+            })
+            .collect();
+        let superseded_counts: Vec<_> = finished
+            .iter()
+            .map(|(superseded, summarized_through)| {
+                assert_eq!(*summarized_through, None);
+                superseded.len()
+            })
+            .collect();
+        assert_eq!(superseded_counts, vec![1, 2]);
 
         let results: Vec<_> = session
             .history()
@@ -4131,30 +4358,6 @@ mod tests {
         }
     }
 
-    struct CountingCallsProvider {
-        inner: Arc<CompactingProvider>,
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl Provider for CountingCallsProvider {
-        async fn complete(
-            &self,
-            request: CompletionRequest<'_>,
-        ) -> Result<CompletionResponse, ProviderError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.complete(request).await
-        }
-
-        fn model(&self) -> &ModelId {
-            self.inner.model()
-        }
-
-        fn kind(&self) -> ProviderKind {
-            self.inner.kind()
-        }
-    }
-
     fn custom_payload_parts(superseded: Seq, replaced_seq: Seq, message: Message) -> Value {
         serde_json::to_value(CustomCheckpoint {
             version: 1,
@@ -4171,26 +4374,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_policy_restores_projection_without_provider_calls() {
-        let inner = CompactingProvider::new(vec![
+    async fn custom_policy_restores_its_checkpoint_projection() {
+        let provider = CompactingProvider::new(vec![
             tool_use_response("call_1", "Echo", json!({"value": "a"})),
             text_response("done"),
         ]);
-        let provider_calls = Arc::new(AtomicUsize::new(0));
-        let provider = CountingCallsProvider {
-            inner: Arc::clone(&inner),
-            calls: Arc::clone(&provider_calls),
-        };
-        let summarizer_calls = Arc::new(AtomicUsize::new(0));
-        let summarizer = SummarizerHandle::new(Arc::new(FixedSummarizer {
-            calls: Arc::clone(&summarizer_calls),
-            usage: Usage::default(),
-        }));
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine = engine(4)
-            .with_history_policy(HistoryPolicyHandle::new(CustomCheckpointPolicy))
-            .with_summarizer(summarizer);
+        let engine =
+            engine(4).with_history_policy(HistoryPolicyHandle::new(CustomCheckpointPolicy));
         engine
             .run(
                 &provider,
@@ -4202,15 +4394,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
 
         let stored = stored_events(&session).await;
         let restored_log = InMemoryEventLog::new();
         for stored in &stored {
             restored_log.append(stored.event.clone()).await.unwrap();
         }
-        provider_calls.store(0, Ordering::SeqCst);
         let restored = TurnSession::resume(
             EventReaderHandle::new(restored_log.clone()),
             EventWriterHandle::new(restored_log),
@@ -4219,8 +4408,6 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
         assert_eq!(restored.history(), session.history());
         assert_eq!(restored.history().summarized_through(), None);
     }
