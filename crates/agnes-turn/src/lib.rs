@@ -2,7 +2,6 @@
 //! asks for, feed the results back, and repeat until the model answers.
 
 use std::fmt;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +22,7 @@ mod policy;
 mod projection;
 mod scan;
 mod session;
+mod settings;
 mod stream;
 mod summarizer;
 mod summary;
@@ -40,6 +40,7 @@ pub use policy::{
 };
 pub(crate) use projection::Materialized;
 pub use session::TurnSession;
+pub use settings::{DEFAULT_MAX_OUTPUT, SettingsError, TurnSettings, TurnSettingsBuilder};
 pub use stream::{Layer, TurnCall, TurnService, TurnStream, TurnStreamEvent};
 pub use summarizer::ProviderSummarizer;
 pub use summary::SummaryHistoryPolicy;
@@ -149,61 +150,37 @@ impl TurnResult {
     }
 }
 
-/// Runs turns against a provider with a fixed token budget.
+/// Runs turns against a provider with validated runtime settings.
 #[derive(Clone)]
 pub struct TurnEngine {
-    max_tokens: NonZeroU32,
-    max_iterations: Option<usize>,
-    stall_timeout: Option<Duration>,
-    turn_timeout: Option<Duration>,
-    tool_timeout: Option<Duration>,
-    max_tool_result_bytes: usize,
-    turn_budget: TurnBudget,
+    settings: TurnSettings,
     model: Option<ModelId>,
-    history_policy: HistoryPolicyHandle,
-    summarizer: Option<SummarizerHandle>,
-    context_budget: Option<u64>,
-    context_window: Option<u64>,
 }
 
 impl fmt::Debug for TurnEngine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("TurnEngine")
-            .field("max_tokens", &self.max_tokens)
-            .field("max_iterations", &self.max_iterations)
-            .field("stall_timeout", &self.stall_timeout)
-            .field("turn_timeout", &self.turn_timeout)
-            .field("tool_timeout", &self.tool_timeout)
-            .field("max_tool_result_bytes", &self.max_tool_result_bytes)
-            .field("turn_budget", &self.turn_budget)
+            .field("settings", &self.settings)
             .field("model", &self.model)
-            .field("history_policy", &self.history_policy)
-            .field("has_summarizer", &self.summarizer.is_some())
-            .field("context_budget", &self.context_budget)
-            .field("context_window", &self.context_window)
             .finish()
     }
 }
 
 impl TurnEngine {
-    /// Creates an engine.
+    /// Creates an engine from validated settings.
     #[must_use]
-    pub fn new(max_tokens: NonZeroU32) -> Self {
+    pub fn new(settings: TurnSettings) -> Self {
         Self {
-            max_tokens,
-            max_iterations: DEFAULT_MAX_ITERATIONS,
-            stall_timeout: None,
-            turn_timeout: None,
-            tool_timeout: None,
-            max_tool_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
-            turn_budget: TurnBudget::default(),
+            settings,
             model: None,
-            history_policy: HistoryPolicyHandle::new(RawHistoryPolicy),
-            summarizer: None,
-            context_budget: None,
-            context_window: None,
         }
+    }
+
+    /// The runtime settings this engine was created with.
+    #[must_use]
+    pub fn settings(&self) -> &TurnSettings {
+        &self.settings
     }
 
     /// Uses `model` for every request instead of the provider's own model.
@@ -215,98 +192,14 @@ impl TurnEngine {
         self
     }
 
-    /// Overrides the round-trip cap.
-    #[must_use]
-    pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
-        self.max_iterations = Some(max_iterations);
-        self
-    }
-
-    /// Removes the round-trip cap.
-    #[must_use]
-    pub fn without_max_iterations(mut self) -> Self {
-        self.max_iterations = None;
-        self
-    }
-
-    /// Uses `policy` to restore and materialize the read model.
-    #[must_use]
-    pub fn with_history_policy(mut self, policy: HistoryPolicyHandle) -> Self {
-        self.history_policy = policy;
-        self
-    }
-
-    /// Offers `summarizer` to the context policy.
-    #[must_use]
-    pub fn with_summarizer(mut self, summarizer: SummarizerHandle) -> Self {
-        self.summarizer = Some(summarizer);
-        self
-    }
-
-    /// Aborts a provider response that makes no progress within `timeout`.
-    ///
-    /// Progress means any [`agnes_provider::StreamEvent`] from
-    /// [`Provider::complete_stream`], either text or a keep-alive. The timer
-    /// restarts on every event, so it bounds the gap between events rather
-    /// than the whole response. A gap longer than `timeout` returns
-    /// [`TurnError::Stalled`].
-    ///
-    /// The default [`Provider::complete_stream`] implementation reports
-    /// progress only once the whole response is ready, so for providers that
-    /// do not stream this acts as a per-round-trip time limit. A zero timeout
-    /// stalls unless the next event is already available.
-    #[must_use]
-    pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
-        self.stall_timeout = Some(timeout);
-        self
-    }
-
-    /// Caps the total wall-clock time of one turn.
-    ///
-    /// The effective deadline is the earlier of this limit and the
-    /// [`RequestContext::deadline`] passed to [`TurnEngine::run`]. A turn that
-    /// passes it fails with [`TurnError::DeadlineExceeded`] and is rolled back.
-    #[must_use]
-    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
-        self.turn_timeout = Some(timeout);
-        self
-    }
-
-    /// Caps one tool execution.
-    ///
-    /// A tool that exceeds this limit reports a timeout to the model as an
-    /// error tool result; the turn continues. The turn deadline still aborts
-    /// the whole turn.
-    #[must_use]
-    pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
-        self.tool_timeout = Some(timeout);
-        self
-    }
-
-    /// Sets the byte cap for one tool result.
-    ///
-    /// Output above the cap is cut at a character boundary and suffixed with a
-    /// truncation marker before it reaches the model or the event log.
-    #[must_use]
-    pub fn with_max_tool_result_bytes(mut self, limit: usize) -> Self {
-        self.max_tool_result_bytes = limit;
-        self
-    }
-
-    /// Sets the token and tool-call limits for one turn.
-    #[must_use]
-    pub fn with_turn_budget(mut self, budget: TurnBudget) -> Self {
-        self.turn_budget = budget;
-        self
-    }
-
     /// The earliest instant at which the turn must stop.
     ///
     /// Combines the caller's deadline with this engine's turn timeout.
     #[must_use]
     pub fn effective_deadline(&self, context: &RequestContext) -> Option<std::time::Instant> {
         let turn_deadline = self
-            .turn_timeout
+            .settings
+            .turn_timeout()
             .and_then(|timeout| std::time::Instant::now().checked_add(timeout));
         match (context.deadline(), turn_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -316,7 +209,7 @@ impl TurnEngine {
     }
 
     fn check_token_budget(&self, usage: Usage) -> Result<(), TurnError> {
-        let Some(limit) = self.turn_budget.max_total_tokens else {
+        let Some(limit) = self.settings.turn_budget().max_total_tokens else {
             return Ok(());
         };
         let total = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
@@ -329,47 +222,27 @@ impl TurnEngine {
         Ok(())
     }
 
-    /// Sets the input-token budget used for `BudgetPressure`.
-    ///
-    /// `None` disables explicit budgeting; [`TurnEngine::with_context_window`]
-    /// can still provide an implicit budget.
-    #[must_use]
-    pub fn with_context_budget(mut self, context_budget: Option<u64>) -> Self {
-        self.context_budget = context_budget;
-        self
-    }
-
-    /// Sets the model context window used to derive an implicit budget.
-    ///
-    /// The implicit budget is `window - max_tokens`, so output tokens are
-    /// reserved. J1b does not run a tokenizer; pressure compares the latest
-    /// provider-reported input tokens against this budget.
-    #[must_use]
-    pub fn with_context_window(mut self, context_window: Option<u64>) -> Self {
-        self.context_window = context_window;
-        self
-    }
-
     /// The effective input-token budget, if one is configured.
     #[must_use]
     pub fn context_budget(&self) -> Option<u64> {
-        self.context_budget.or_else(|| {
-            self.context_window
-                .map(|window| window.saturating_sub(u64::from(self.max_tokens.get())))
+        self.settings.context_budget().or_else(|| {
+            self.settings
+                .context_window()
+                .map(|window| window.saturating_sub(u64::from(self.max_tokens())))
         })
     }
 
     /// The model context window, if one is configured.
     #[must_use]
     pub fn context_window(&self) -> Option<u64> {
-        self.context_window
+        self.settings.context_window()
     }
 
     fn under_pressure(&self, last_input_tokens: Option<u64>) -> bool {
         policy::under_pressure(
-            self.context_budget(),
-            self.context_window(),
-            self.max_tokens.get(),
+            self.settings.context_budget(),
+            self.settings.context_window(),
+            self.max_tokens(),
             last_input_tokens,
         )
     }
@@ -377,27 +250,27 @@ impl TurnEngine {
     /// The per-response output token budget.
     #[must_use]
     pub fn max_tokens(&self) -> u32 {
-        self.max_tokens.get()
+        self.settings().max_output()
     }
 
     /// The round-trip cap, or `None` when the turn may run until the model
     /// answers.
     #[must_use]
     pub fn max_iterations(&self) -> Option<usize> {
-        self.max_iterations
+        self.settings().max_iterations()
     }
 
     /// The maximum gap between provider events, if one is enforced.
     #[must_use]
     pub fn stall_timeout(&self) -> Option<Duration> {
-        self.stall_timeout
+        self.settings().stall_timeout()
     }
 
     /// Runs one turn, appending every fact to `session`'s event log.
     ///
     /// The loop stops when the model answers without requesting tools, when
-    /// the provider fails, or after the cap set by
-    /// [`TurnEngine::with_max_iterations`]. There is no cap by default.
+    /// the provider fails, or after the configured iteration cap. There is no
+    /// cap by default.
     ///
     /// `context` carries tracing, deadlines, cancellation, and host extensions.
     /// Tools, approval policies, observers, and context policies all receive
@@ -657,7 +530,6 @@ mod tests {
     use futures_util::{StreamExt, stream};
     use serde_json::{Value, json};
 
-    use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -676,7 +548,7 @@ mod tests {
         ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange, SummarizeError,
         SummarizeRequest, Summarizer, SummarizerHandle, Summary, SummaryHistoryPolicy,
         ToolRegistry, Trigger, TurnBudget, TurnEngine, TurnError, TurnResult, TurnSession,
-        TurnStreamEvent,
+        TurnSettings, TurnSettingsBuilder, TurnStreamEvent,
     };
 
     async fn collect_stream(
@@ -866,8 +738,20 @@ mod tests {
         }
     }
 
+    fn builder(max_output: u32) -> TurnSettingsBuilder {
+        TurnSettings::builder().max_output(max_output)
+    }
+
+    fn engine_from(settings: TurnSettingsBuilder) -> TurnEngine {
+        TurnEngine::new(settings.build().unwrap())
+    }
+
     fn engine(max_iterations: usize) -> TurnEngine {
-        TurnEngine::new(NonZeroU32::new(100).unwrap()).with_max_iterations(max_iterations)
+        engine_from(builder(100).with_max_iterations(max_iterations))
+    }
+
+    fn engine_settings(max_iterations: usize) -> TurnSettingsBuilder {
+        builder(100).with_max_iterations(max_iterations)
     }
 
     async fn stored_events(session: &TurnSession) -> Vec<agnes_history::StoredEvent> {
@@ -1161,7 +1045,7 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("say something").unwrap();
 
-        let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
+        let engine = engine_from(engine_settings(16).with_stall_timeout(Duration::from_millis(20)));
         let context = RequestContext::new();
         let run = engine.run(&provider, &tools, &mut session, &context, None, &prompt);
         let error = tokio::time::timeout(Duration::from_secs(2), run)
@@ -1178,7 +1062,7 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("say something").unwrap();
 
-        let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
+        let engine = engine_from(engine_settings(16).with_stall_timeout(Duration::from_millis(20)));
         let context = RequestContext::new();
         let run = engine.run(&provider, &tools, &mut session, &context, None, &prompt);
         let error = tokio::time::timeout(Duration::from_secs(2), run)
@@ -1195,7 +1079,7 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("say something").unwrap();
 
-        let engine = engine(16).with_stall_timeout(Duration::from_millis(50));
+        let engine = engine_from(engine_settings(16).with_stall_timeout(Duration::from_millis(50)));
         let context = RequestContext::new();
         let run = engine.run(&provider, &tools, &mut session, &context, None, &prompt);
         let result = tokio::time::timeout(Duration::from_secs(2), run)
@@ -1370,7 +1254,7 @@ mod tests {
         let provider = MockProvider::with_responses(responses);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine = TurnEngine::new(NonZeroU32::new(100).unwrap());
+        let engine = TurnEngine::new(TurnSettings::builder().max_output(100).build().unwrap());
         let prompt = Prompt::try_from("keep going").unwrap();
 
         let result = engine
@@ -1448,16 +1332,28 @@ mod tests {
 
     #[test]
     fn budget_pressure_uses_the_explicit_budget_then_the_window() {
-        let engine = TurnEngine::new(NonZeroU32::new(16).unwrap());
+        let engine = TurnEngine::new(TurnSettings::builder().max_output(16).build().unwrap());
         assert_eq!(engine.context_budget(), None);
         assert!(!engine.under_pressure(Some(u64::MAX)));
 
-        let engine = engine.with_context_window(Some(100));
+        let engine = TurnEngine::new(
+            TurnSettings::builder()
+                .max_output(16)
+                .with_context_window(100)
+                .build()
+                .unwrap(),
+        );
         assert_eq!(engine.context_budget(), Some(84));
         assert!(!engine.under_pressure(Some(83)));
         assert!(engine.under_pressure(Some(84)));
 
-        let engine = engine.with_context_budget(Some(50));
+        let engine = TurnEngine::new(
+            TurnSettings::builder()
+                .max_output(16)
+                .with_context_budget(50)
+                .build()
+                .unwrap(),
+        );
         assert_eq!(engine.context_budget(), Some(50));
         assert!(!engine.under_pressure(Some(49)));
         assert!(engine.under_pressure(Some(50)));
@@ -1684,10 +1580,12 @@ mod tests {
         let summarizer = summarizer_for(&provider);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
-            .with_context_budget(Some(50))
-            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-            .with_summarizer(summarizer);
+        let engine = engine_from(
+            builder(128)
+                .with_context_budget(50)
+                .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer),
+        );
 
         engine
             .run(
@@ -1771,10 +1669,12 @@ mod tests {
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
-            .with_context_budget(Some(50))
-            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-            .with_summarizer(summarizer_for(&provider));
+        let engine = engine_from(
+            builder(128)
+                .with_context_budget(50)
+                .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer_for(&provider)),
+        );
         for prompt in ["first", "second", "third"] {
             engine
                 .run(
@@ -1824,10 +1724,12 @@ mod tests {
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
-            .with_context_budget(Some(50))
-            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-            .with_summarizer(summarizer_for(&provider));
+        let engine = engine_from(
+            builder(128)
+                .with_context_budget(50)
+                .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer_for(&provider)),
+        );
         engine
             .run(
                 &provider,
@@ -1908,10 +1810,12 @@ mod tests {
             CompactingProvider::failing_after(vec![text_response("first answer"), tool_use]);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
-            .with_context_budget(Some(50))
-            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-            .with_summarizer(summarizer_for(&provider));
+        let engine = engine_from(
+            builder(128)
+                .with_context_budget(50)
+                .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer_for(&provider)),
+        );
         engine
             .run(
                 &provider,
@@ -2282,8 +2186,7 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("run the slow tool").unwrap();
 
-        let result = engine(4)
-            .with_tool_timeout(Duration::from_millis(10))
+        let result = engine_from(engine_settings(4).with_tool_timeout(Duration::from_millis(10)))
             .run(
                 &provider,
                 &tools,
@@ -2310,8 +2213,7 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("run the large tool").unwrap();
 
-        let result = engine(4)
-            .with_max_tool_result_bytes(8)
+        let result = engine_from(engine_settings(4).with_max_tool_result_bytes(8))
             .run(
                 &provider,
                 &tools,
@@ -2354,21 +2256,20 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("spend tokens").unwrap();
 
-        let error = engine(4)
-            .with_turn_budget(TurnBudget {
-                max_total_tokens: Some(5),
-                max_tool_calls: None,
-            })
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &RequestContext::new(),
-                None,
-                &prompt,
-            )
-            .await
-            .expect_err("the token budget is exhausted");
+        let error = engine_from(engine_settings(4).with_turn_budget(TurnBudget {
+            max_total_tokens: Some(5),
+            max_tool_calls: None,
+        }))
+        .run(
+            &provider,
+            &tools,
+            &mut session,
+            &RequestContext::new(),
+            None,
+            &prompt,
+        )
+        .await
+        .expect_err("the token budget is exhausted");
 
         assert!(matches!(
             error,
@@ -2390,21 +2291,20 @@ mod tests {
         let mut session = TurnSession::in_memory();
         let prompt = Prompt::try_from("keep calling tools").unwrap();
 
-        let error = engine(4)
-            .with_turn_budget(TurnBudget {
-                max_total_tokens: None,
-                max_tool_calls: Some(1),
-            })
-            .run(
-                &provider,
-                &tools,
-                &mut session,
-                &RequestContext::new(),
-                None,
-                &prompt,
-            )
-            .await
-            .expect_err("the tool-call budget is exhausted");
+        let error = engine_from(engine_settings(4).with_turn_budget(TurnBudget {
+            max_total_tokens: None,
+            max_tool_calls: Some(1),
+        }))
+        .run(
+            &provider,
+            &tools,
+            &mut session,
+            &RequestContext::new(),
+            None,
+            &prompt,
+        )
+        .await
+        .expect_err("the tool-call budget is exhausted");
 
         assert!(matches!(
             error,
@@ -2685,9 +2585,11 @@ mod tests {
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
         let mut session = TurnSession::in_memory();
         let context = RequestContext::new();
-        let engine = engine(16)
-            .with_stall_timeout(Duration::from_millis(40))
-            .with_turn_timeout(Duration::from_millis(50));
+        let engine = engine_from(
+            engine_settings(16)
+                .with_stall_timeout(Duration::from_millis(40))
+                .with_turn_timeout(Duration::from_millis(50)),
+        );
         let mut stream = engine.run_stream(
             Arc::new(provider),
             tools,
@@ -2752,7 +2654,7 @@ mod tests {
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
         let mut session = TurnSession::in_memory();
         let context = RequestContext::new();
-        let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
+        let engine = engine_from(engine_settings(16).with_stall_timeout(Duration::from_millis(20)));
         let (_, outcome) = collect_stream(
             engine,
             Arc::new(provider),
@@ -2991,7 +2893,7 @@ mod tests {
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
         let mut session = TurnSession::in_memory();
         let context = RequestContext::new();
-        let engine = engine(16).with_stall_timeout(Duration::from_millis(20));
+        let engine = engine_from(engine_settings(16).with_stall_timeout(Duration::from_millis(20)));
         let mut stream = engine.run_stream(
             Arc::new(provider),
             tools,
@@ -3155,10 +3057,11 @@ mod tests {
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let first_engine =
-            engine(3).with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
+        let first_engine = engine_from(engine_settings(3).with_history_policy(
+            HistoryPolicyHandle::new(RecordingRequestsPolicy {
                 seen: Arc::clone(&seen),
-            }));
+            }),
+        ));
 
         first_engine
             .run(
@@ -3187,10 +3090,11 @@ mod tests {
         ]);
         let mut session = TurnSession::in_memory();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let second_engine =
-            engine(2).with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
+        let second_engine = engine_from(engine_settings(2).with_history_policy(
+            HistoryPolicyHandle::new(RecordingRequestsPolicy {
                 seen: Arc::clone(&seen),
-            }));
+            }),
+        ));
         let error = second_engine
             .run(
                 &provider,
@@ -3265,10 +3169,13 @@ mod tests {
             EventWriterHandle::new(cancel_log),
         );
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let engine =
-            engine(4).with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
-                seen: Arc::clone(&seen),
-            }));
+        let engine = engine_from(
+            engine_settings(4).with_history_policy(HistoryPolicyHandle::new(
+                RecordingRequestsPolicy {
+                    seen: Arc::clone(&seen),
+                },
+            )),
+        );
         let context = RequestContext::new().with_cancellation(cancellation);
 
         let error = engine
@@ -3294,11 +3201,13 @@ mod tests {
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let engine = engine(4)
-            .with_turn_timeout(Duration::ZERO)
-            .with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
-                seen: Arc::clone(&seen),
-            }));
+        let engine = engine_from(
+            engine_settings(4)
+                .with_turn_timeout(Duration::ZERO)
+                .with_history_policy(HistoryPolicyHandle::new(RecordingRequestsPolicy {
+                    seen: Arc::clone(&seen),
+                })),
+        );
 
         let error = engine
             .run(
@@ -3349,11 +3258,13 @@ mod tests {
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
         let deadline = Arc::new(Mutex::new(None));
-        let engine = engine(4)
-            .with_turn_timeout(Duration::MAX)
-            .with_history_policy(HistoryPolicyHandle::new(DeadlineRecordingPolicy {
-                deadline: Arc::clone(&deadline),
-            }));
+        let engine = engine_from(
+            engine_settings(4)
+                .with_turn_timeout(Duration::MAX)
+                .with_history_policy(HistoryPolicyHandle::new(DeadlineRecordingPolicy {
+                    deadline: Arc::clone(&deadline),
+                })),
+        );
 
         engine
             .run(
@@ -3480,9 +3391,11 @@ mod tests {
         let provider = CompactingProvider::new(vec![response]);
         let tools = ToolRegistry::new(Vec::<Echo>::new()).unwrap();
         let mut turn_session = TurnSession::in_memory();
-        let engine = engine(4)
-            .with_history_policy(HistoryPolicyHandle::new(NoopPolicy))
-            .with_summarizer(summarizer);
+        let engine = engine_from(
+            engine_settings(4)
+                .with_history_policy(HistoryPolicyHandle::new(NoopPolicy))
+                .with_summarizer(summarizer),
+        );
         let context = RequestContext::new();
         let (events, outcome) = collect_stream(
             engine,
@@ -3557,10 +3470,12 @@ mod tests {
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine = TurnEngine::new(NonZeroU32::new(128).unwrap())
-            .with_context_budget(Some(50))
-            .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
-            .with_summarizer(summarizer_for(&provider));
+        let engine = engine_from(
+            builder(128)
+                .with_context_budget(50)
+                .with_history_policy(HistoryPolicyHandle::new(SummaryHistoryPolicy))
+                .with_summarizer(summarizer_for(&provider)),
+        );
         for prompt in ["first", "second"] {
             engine
                 .run(
@@ -3668,13 +3583,15 @@ mod tests {
             },
         }));
         let mut session = TurnSession::in_memory();
-        let first_engine = engine(4)
-            .with_history_policy(HistoryPolicyHandle::new(BeforeRequestUsagePolicy))
-            .with_summarizer(summarizer.clone())
-            .with_turn_budget(TurnBudget {
-                max_total_tokens: Some(100),
-                max_tool_calls: None,
-            });
+        let first_engine = engine_from(
+            engine_settings(4)
+                .with_history_policy(HistoryPolicyHandle::new(BeforeRequestUsagePolicy))
+                .with_summarizer(summarizer.clone())
+                .with_turn_budget(TurnBudget {
+                    max_total_tokens: Some(100),
+                    max_tool_calls: None,
+                }),
+        );
         let context = RequestContext::new();
         let (events, outcome) = collect_stream(
             first_engine,
@@ -3741,13 +3658,15 @@ mod tests {
             },
         }));
         let mut session = TurnSession::in_memory();
-        let second_engine = engine(4)
-            .with_history_policy(HistoryPolicyHandle::new(BeforeRequestUsagePolicy))
-            .with_summarizer(summarizer)
-            .with_turn_budget(TurnBudget {
-                max_total_tokens: Some(8),
-                max_tool_calls: None,
-            });
+        let second_engine = engine_from(
+            engine_settings(4)
+                .with_history_policy(HistoryPolicyHandle::new(BeforeRequestUsagePolicy))
+                .with_summarizer(summarizer)
+                .with_turn_budget(TurnBudget {
+                    max_total_tokens: Some(8),
+                    max_tool_calls: None,
+                }),
+        );
         let error = second_engine
             .run(
                 &provider,
@@ -3854,10 +3773,12 @@ mod tests {
         )]);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine = engine(4).with_history_policy(HistoryPolicyHandle::new(CurrentTurnPolicy {
-            opt_in: matches!(opt_in, OptIn::Yes),
-            case,
-        }));
+        let engine = engine_from(
+            engine_settings(4).with_history_policy(HistoryPolicyHandle::new(CurrentTurnPolicy {
+                opt_in: matches!(opt_in, OptIn::Yes),
+                case,
+            })),
+        );
         engine
             .run(
                 &provider,
@@ -3994,8 +3915,10 @@ mod tests {
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine =
-            engine(4).with_history_policy(HistoryPolicyHandle::new(RewriteToolResultsPolicy));
+        let engine = engine_from(
+            engine_settings(4)
+                .with_history_policy(HistoryPolicyHandle::new(RewriteToolResultsPolicy)),
+        );
         let context = RequestContext::new();
         let (events, outcome) = collect_stream(
             engine,
@@ -4384,8 +4307,10 @@ mod tests {
         ]);
         let tools = ToolRegistry::new([Echo]).unwrap();
         let mut session = TurnSession::in_memory();
-        let engine =
-            engine(4).with_history_policy(HistoryPolicyHandle::new(CustomCheckpointPolicy));
+        let engine = engine_from(
+            engine_settings(4)
+                .with_history_policy(HistoryPolicyHandle::new(CustomCheckpointPolicy)),
+        );
         engine
             .run(
                 &provider,

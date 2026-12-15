@@ -252,7 +252,7 @@ async fn recover_if_needed(
     let materialized = session.history().materialized_through();
     let behind = materialized.is_none_or(|through| latest > through);
     if behind {
-        let policy = engine.history_policy.clone();
+        let policy = engine.settings().history_policy().clone();
         session
             .reload(&policy)
             .await
@@ -272,7 +272,7 @@ fn effective_active_deadline(
     let context_remaining = context
         .deadline()
         .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-    let turn_remaining = engine.turn_timeout;
+    let turn_remaining = engine.settings().turn_timeout();
     let budget = match (context_remaining, turn_remaining) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
@@ -385,7 +385,7 @@ impl<'a> TurnExecution<'a> {
         self.start_turn().await?;
 
         loop {
-            if let Some(limit) = self.engine.max_iterations {
+            if let Some(limit) = self.engine.max_iterations() {
                 if self.round >= limit {
                     return Err(TurnError::TooManyIterations {
                         limit,
@@ -457,7 +457,7 @@ impl<'a> TurnExecution<'a> {
                     usage: self.usage,
                 })?;
 
-            if let Some(limit) = self.engine.max_iterations {
+            if let Some(limit) = self.engine.max_iterations() {
                 if self.round >= limit {
                     return Err(TurnError::TooManyIterations {
                         limit,
@@ -520,8 +520,8 @@ impl<'a> TurnExecution<'a> {
             last_input_tokens,
             context_window: self.engine.context_window(),
         };
-        let policy = self.engine.history_policy.clone();
-        let summarizer = self.engine.summarizer.clone();
+        let policy = self.engine.settings().history_policy().clone();
+        let summarizer = self.engine.settings().summarizer().cloned();
         let materialized = self
             .session
             .materialize(
@@ -641,7 +641,7 @@ impl<'a> TurnExecution<'a> {
         // The timer also covers the initial request: backends that open the
         // response inside `complete_stream` would otherwise stall unobserved.
         let open = async {
-            let opened = match engine.stall_timeout {
+            let opened = match engine.stall_timeout() {
                 Some(timeout) => crate::clock::active_timeout(
                     &rt.clock,
                     timeout,
@@ -659,7 +659,7 @@ impl<'a> TurnExecution<'a> {
         };
         loop {
             let next = async {
-                let item = match engine.stall_timeout {
+                let item = match engine.stall_timeout() {
                     Some(timeout) => {
                         crate::clock::active_timeout(&rt.clock, timeout, events.next())
                             .await
@@ -752,10 +752,12 @@ impl<'a> TurnExecution<'a> {
                 })
                 .await;
             let (raw_output, is_error) = self.execute(tools, &name, input.clone(), usage).await?;
-            let (output, truncated) =
-                truncate_tool_output(raw_output.as_str(), self.engine.max_tool_result_bytes);
+            let (output, truncated) = truncate_tool_output(
+                raw_output.as_str(),
+                self.engine.settings().max_tool_result_bytes(),
+            );
             self.tool_calls += 1;
-            if let Some(limit) = self.engine.turn_budget.max_tool_calls {
+            if let Some(limit) = self.engine.settings().turn_budget().max_tool_calls {
                 if self.tool_calls > limit {
                     return Err(TurnError::BudgetExceeded {
                         limit: BudgetLimit::ToolCalls,
@@ -813,7 +815,7 @@ impl<'a> TurnExecution<'a> {
         };
         let rt = &self.rt;
         let clock = rt.clock.clone();
-        let tool_timeout = self.engine.tool_timeout;
+        let tool_timeout = self.engine.settings().tool_timeout();
         let execution = async {
             match tool_timeout {
                 Some(timeout) => {

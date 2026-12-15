@@ -1,7 +1,6 @@
 //! Reusable, provider-independent agent configuration.
 
 use std::fmt;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,20 +8,18 @@ use agnes_message::{Prompt, PromptError};
 use agnes_skill::SkillSet;
 use agnes_tool::{ApprovalPolicy, RegistryError, Tool, ToolRegistry};
 use agnes_turn::{
-    DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_TOOL_RESULT_BYTES, HistoryPolicyHandle, RawHistoryPolicy,
-    SummarizerHandle, TurnBudget,
+    HistoryPolicyHandle, SettingsError, SummarizerHandle, TurnBudget, TurnSettings,
+    TurnSettingsBuilder,
 };
 
 use crate::skill_tool;
 
-/// Token budget used when [`AgentConfigBuilder::max_output`] is not called.
-pub const DEFAULT_MAX_OUTPUT: u32 = 1_024;
-
 /// Provider-independent configuration of an agent.
 ///
-/// The configuration owns tools, skills, prompt settings, history policy, and
-/// limits. It does not own a provider or a session: the host supplies the
-/// provider to [`crate::Agent::builder`] and a [`TurnSession`] to each call.
+/// The configuration owns tools, skills, prompt settings, and a validated
+/// [`TurnSettings`] value. It does not own a provider or a session: the host
+/// supplies the provider to [`crate::Agent::builder`] and a [`TurnSession`] to
+/// each call.
 ///
 /// [`TurnSession`]: agnes_turn::TurnSession
 #[derive(Clone)]
@@ -30,17 +27,7 @@ pub struct AgentConfig {
     pub(crate) system_prompt: Option<Prompt>,
     pub(crate) tools: ToolRegistry,
     pub(crate) skills: SkillSet,
-    pub(crate) max_output: NonZeroU32,
-    pub(crate) max_iterations: Option<usize>,
-    pub(crate) stall_timeout: Option<Duration>,
-    pub(crate) turn_timeout: Option<Duration>,
-    pub(crate) tool_timeout: Option<Duration>,
-    pub(crate) max_tool_result_bytes: usize,
-    pub(crate) turn_budget: TurnBudget,
-    pub(crate) history_policy: HistoryPolicyHandle,
-    pub(crate) summarizer: Option<SummarizerHandle>,
-    pub(crate) context_budget: Option<u64>,
-    pub(crate) context_window: Option<u64>,
+    pub(crate) turn: TurnSettings,
 }
 
 impl fmt::Debug for AgentConfig {
@@ -50,24 +37,14 @@ impl fmt::Debug for AgentConfig {
             .field("system_prompt", &self.system_prompt)
             .field("tools", &self.tools)
             .field("skills", &self.skills)
-            .field("max_output", &self.max_output)
-            .field("max_iterations", &self.max_iterations)
-            .field("stall_timeout", &self.stall_timeout)
-            .field("turn_timeout", &self.turn_timeout)
-            .field("tool_timeout", &self.tool_timeout)
-            .field("max_tool_result_bytes", &self.max_tool_result_bytes)
-            .field("turn_budget", &self.turn_budget)
-            .field("history_policy", &self.history_policy)
-            .field("summarizer", &self.summarizer)
-            .field("context_budget", &self.context_budget)
-            .field("context_window", &self.context_window)
+            .field("turn", &self.turn)
             .finish()
     }
 }
 
 impl AgentConfig {
-    /// Creates a builder with no tools, no skills, and the default output
-    /// budget.
+    /// Creates a builder with no tools, no skills, and the default runtime
+    /// settings.
     #[must_use]
     pub fn builder() -> AgentConfigBuilder {
         AgentConfigBuilder::new()
@@ -91,70 +68,76 @@ impl AgentConfig {
         &self.skills
     }
 
+    /// The validated runtime settings consumed by the turn engine.
+    #[must_use]
+    pub fn settings(&self) -> &TurnSettings {
+        &self.turn
+    }
+
     /// The per-response output token budget.
     #[must_use]
     pub fn max_output(&self) -> u32 {
-        self.max_output.get()
+        self.turn.max_output()
     }
 
     /// The round-trip cap for one turn, or `None` when uncapped.
     #[must_use]
     pub fn max_iterations(&self) -> Option<usize> {
-        self.max_iterations
+        self.turn.max_iterations()
     }
 
     /// The maximum gap between streamed provider events, if one is enforced.
     #[must_use]
     pub fn stall_timeout(&self) -> Option<Duration> {
-        self.stall_timeout
+        self.turn.stall_timeout()
     }
 
     /// The active-time limit for one turn, if one is enforced.
     #[must_use]
     pub fn turn_timeout(&self) -> Option<Duration> {
-        self.turn_timeout
+        self.turn.turn_timeout()
     }
 
     /// The active-time limit for one tool execution, if one is enforced.
     #[must_use]
     pub fn tool_timeout(&self) -> Option<Duration> {
-        self.tool_timeout
+        self.turn.tool_timeout()
     }
 
     /// The byte cap for one tool result.
     #[must_use]
     pub fn max_tool_result_bytes(&self) -> usize {
-        self.max_tool_result_bytes
+        self.turn.max_tool_result_bytes()
     }
 
     /// The token and tool-call limits for one turn.
     #[must_use]
     pub fn turn_budget(&self) -> TurnBudget {
-        self.turn_budget
+        self.turn.turn_budget()
     }
 
     /// The context policy the service applies to every session.
     #[must_use]
     pub fn history_policy(&self) -> &HistoryPolicyHandle {
-        &self.history_policy
+        self.turn.history_policy()
     }
 
     /// The summarizer context policies may use, if any.
     #[must_use]
     pub fn summarizer(&self) -> Option<&SummarizerHandle> {
-        self.summarizer.as_ref()
+        self.turn.summarizer()
     }
 
     /// The explicit input-token budget for one request context, if any.
     #[must_use]
     pub fn context_budget(&self) -> Option<u64> {
-        self.context_budget
+        self.turn.context_budget()
     }
 
     /// The provider's total context window, if known.
     #[must_use]
     pub fn context_window(&self) -> Option<u64> {
-        self.context_window
+        self.turn.context_window()
     }
 }
 
@@ -179,45 +162,28 @@ pub(crate) fn composed_system_prompt(
 }
 
 /// Builds an [`AgentConfig`] without constructing a provider or a service.
+///
+/// Runtime knobs are delegated to [`TurnSettingsBuilder`], so their names and
+/// defaults stay in one place.
 pub struct AgentConfigBuilder {
     system_prompt: Option<Prompt>,
     tools: Vec<Arc<dyn Tool>>,
     skills: SkillSet,
-    max_output: u32,
-    max_iterations: Option<usize>,
-    stall_timeout: Option<Duration>,
-    turn_timeout: Option<Duration>,
-    tool_timeout: Option<Duration>,
-    max_tool_result_bytes: usize,
-    turn_budget: TurnBudget,
     approval_policy: Option<Arc<dyn ApprovalPolicy>>,
-    history_policy: HistoryPolicyHandle,
-    summarizer: Option<SummarizerHandle>,
-    context_budget: Option<u64>,
-    context_window: Option<u64>,
+    turn: TurnSettingsBuilder,
 }
 
 impl AgentConfigBuilder {
-    /// Creates a builder with no tools, no skills, and the default output
-    /// budget.
+    /// Creates a builder with no tools, no skills, and the default runtime
+    /// settings.
     #[must_use]
     pub fn new() -> Self {
         Self {
             system_prompt: None,
             tools: Vec::new(),
             skills: SkillSet::default(),
-            max_output: DEFAULT_MAX_OUTPUT,
-            max_iterations: None,
-            stall_timeout: None,
-            turn_timeout: None,
-            tool_timeout: None,
-            max_tool_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
-            turn_budget: TurnBudget::default(),
             approval_policy: None,
-            history_policy: HistoryPolicyHandle::new(RawHistoryPolicy),
-            summarizer: None,
-            context_budget: None,
-            context_window: None,
+            turn: TurnSettingsBuilder::new(),
         }
     }
 
@@ -267,21 +233,21 @@ impl AgentConfigBuilder {
     /// Sets the per-response output token budget.
     #[must_use]
     pub fn max_output(mut self, max_output: u32) -> Self {
-        self.max_output = max_output;
+        self.turn = self.turn.max_output(max_output);
         self
     }
 
     /// Sets the round-trip cap for one turn.
     #[must_use]
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
-        self.max_iterations = Some(max_iterations);
+        self.turn = self.turn.with_max_iterations(max_iterations);
         self
     }
 
     /// Sets the maximum gap between streamed provider events.
     #[must_use]
     pub fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
-        self.stall_timeout = Some(stall_timeout);
+        self.turn = self.turn.with_stall_timeout(stall_timeout);
         self
     }
 
@@ -299,56 +265,56 @@ impl AgentConfigBuilder {
     /// Sets the active-time limit for one turn.
     #[must_use]
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
-        self.turn_timeout = Some(timeout);
+        self.turn = self.turn.with_turn_timeout(timeout);
         self
     }
 
     /// Sets the active-time limit for one tool execution.
     #[must_use]
     pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
-        self.tool_timeout = Some(timeout);
+        self.turn = self.turn.with_tool_timeout(timeout);
         self
     }
 
     /// Sets the byte cap for one tool result.
     #[must_use]
     pub fn with_max_tool_result_bytes(mut self, limit: usize) -> Self {
-        self.max_tool_result_bytes = limit;
+        self.turn = self.turn.with_max_tool_result_bytes(limit);
         self
     }
 
     /// Sets the token and tool-call limits for one turn.
     #[must_use]
     pub fn with_turn_budget(mut self, budget: TurnBudget) -> Self {
-        self.turn_budget = budget;
+        self.turn = self.turn.with_turn_budget(budget);
         self
     }
 
     /// Sets the context policy the service applies to every session.
     #[must_use]
     pub fn with_history_policy(mut self, policy: HistoryPolicyHandle) -> Self {
-        self.history_policy = policy;
+        self.turn = self.turn.with_history_policy(policy);
         self
     }
 
     /// Sets the summarizer context policies may use.
     #[must_use]
     pub fn with_summarizer(mut self, summarizer: SummarizerHandle) -> Self {
-        self.summarizer = Some(summarizer);
+        self.turn = self.turn.with_summarizer(summarizer);
         self
     }
 
     /// Sets the explicit input-token budget for one request context.
     #[must_use]
     pub fn with_context_budget(mut self, budget: u64) -> Self {
-        self.context_budget = Some(budget);
+        self.turn = self.turn.with_context_budget(budget);
         self
     }
 
     /// Sets the provider's total context window in tokens.
     #[must_use]
     pub fn with_context_window(mut self, window: u64) -> Self {
-        self.context_window = Some(window);
+        self.turn = self.turn.with_context_window(window);
         self
     }
 
@@ -359,7 +325,7 @@ impl AgentConfigBuilder {
     /// Returns [`BuildError`] when the output budget is zero, a tool name is
     /// invalid or duplicated, or the composed system prompt is too long.
     pub fn build(self) -> Result<AgentConfig, BuildError> {
-        let max_tokens = NonZeroU32::new(self.max_output).ok_or(BuildError::InvalidMaxOutput)?;
+        let turn = self.turn.build()?;
         let system_prompt = composed_system_prompt(self.system_prompt.as_ref(), &self.skills)?;
         let mut tools = self.tools;
         if !self.skills.is_empty() {
@@ -373,17 +339,7 @@ impl AgentConfigBuilder {
             system_prompt,
             tools,
             skills: self.skills,
-            max_output: max_tokens,
-            max_iterations: self.max_iterations.or(DEFAULT_MAX_ITERATIONS),
-            stall_timeout: self.stall_timeout,
-            turn_timeout: self.turn_timeout,
-            tool_timeout: self.tool_timeout,
-            max_tool_result_bytes: self.max_tool_result_bytes,
-            turn_budget: self.turn_budget,
-            history_policy: self.history_policy,
-            summarizer: self.summarizer,
-            context_budget: self.context_budget,
-            context_window: self.context_window,
+            turn,
         })
     }
 }
@@ -400,18 +356,8 @@ impl fmt::Debug for AgentConfigBuilder {
             .debug_struct("AgentConfigBuilder")
             .field("tool_count", &self.tools.len())
             .field("skills", &self.skills)
-            .field("max_output", &self.max_output)
-            .field("max_iterations", &self.max_iterations)
-            .field("stall_timeout", &self.stall_timeout)
-            .field("turn_timeout", &self.turn_timeout)
-            .field("tool_timeout", &self.tool_timeout)
-            .field("max_tool_result_bytes", &self.max_tool_result_bytes)
-            .field("turn_budget", &self.turn_budget)
             .field("has_approval_policy", &self.approval_policy.is_some())
-            .field("history_policy", &self.history_policy)
-            .field("summarizer", &self.summarizer)
-            .field("context_budget", &self.context_budget)
-            .field("context_window", &self.context_window)
+            .field("turn", &self.turn)
             .finish_non_exhaustive()
     }
 }
@@ -429,4 +375,12 @@ pub enum BuildError {
     /// The composed system prompt exceeded [`Prompt::MAX_LEN`].
     #[error(transparent)]
     SystemPrompt(#[from] PromptError),
+}
+
+impl From<SettingsError> for BuildError {
+    fn from(error: SettingsError) -> Self {
+        match error {
+            SettingsError::InvalidMaxOutput => Self::InvalidMaxOutput,
+        }
+    }
 }

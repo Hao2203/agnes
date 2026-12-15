@@ -35,13 +35,14 @@ pub use agnes_tool::{
     ToolPreview, ToolRegistry, Workspace, Write,
 };
 pub use agnes_turn::{
-    AgentEvent, BudgetLimit, DEFAULT_MAX_ITERATIONS, HistoryPolicyHandle, Layer,
-    ProviderSummarizer, RawHistoryPolicy, StructuredOutputError, SummarizerHandle,
-    SummaryHistoryPolicy, ToolCall, ToolCallRecord, TurnBudget, TurnCall, TurnEngine, TurnError,
-    TurnResult, TurnService, TurnSession, TurnStream, TurnStreamEvent,
+    AgentEvent, BudgetLimit, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT, HistoryPolicyHandle,
+    Layer, ProviderSummarizer, RawHistoryPolicy, SettingsError, StructuredOutputError,
+    SummarizerHandle, SummaryHistoryPolicy, ToolCall, ToolCallRecord, TurnBudget, TurnCall,
+    TurnEngine, TurnError, TurnResult, TurnService, TurnSession, TurnSettings, TurnSettingsBuilder,
+    TurnStream, TurnStreamEvent,
 };
 
-pub use config::{AgentConfig, AgentConfigBuilder, BuildError, DEFAULT_MAX_OUTPUT};
+pub use config::{AgentConfig, AgentConfigBuilder, BuildError};
 pub use factory::{AgentFactory, KernelAgentFactory, SubagentConfig, SystemOverride};
 pub use service::KernelService;
 

@@ -38,33 +38,11 @@ impl fmt::Debug for KernelService {
 
 impl KernelService {
     pub(crate) fn new(provider: Arc<dyn Provider>, config: AgentConfig) -> Self {
-        let mut engine = TurnEngine::new(config.max_output);
-        if let Some(max_iterations) = config.max_iterations {
-            engine = engine.with_max_iterations(max_iterations);
-        }
-        if let Some(timeout) = config.stall_timeout {
-            engine = engine.with_stall_timeout(timeout);
-        }
-        if let Some(timeout) = config.turn_timeout {
-            engine = engine.with_turn_timeout(timeout);
-        }
-        if let Some(timeout) = config.tool_timeout {
-            engine = engine.with_tool_timeout(timeout);
-        }
-        engine = engine
-            .with_max_tool_result_bytes(config.max_tool_result_bytes)
-            .with_turn_budget(config.turn_budget)
-            .with_history_policy(config.history_policy)
-            .with_context_budget(config.context_budget)
-            .with_context_window(config.context_window);
-        if let Some(summarizer) = config.summarizer {
-            engine = engine.with_summarizer(summarizer);
-        }
         Self {
             provider,
             tools: config.tools,
             system_prompt: config.system_prompt,
-            engine,
+            engine: TurnEngine::new(config.turn),
         }
     }
 }

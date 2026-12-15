@@ -1,7 +1,6 @@
 //! Building workflow subagents from a base configuration.
 
 use std::fmt;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,14 +27,6 @@ enum TimeoutOverride {
     #[default]
     Inherit,
     Set(Option<Duration>),
-}
-
-impl TimeoutOverride {
-    fn apply(self, target: &mut Option<Duration>) {
-        if let Self::Set(timeout) = self {
-            *target = timeout;
-        }
-    }
 }
 
 /// Per-subagent overrides.
@@ -154,10 +145,14 @@ impl SubagentConfig {
                 config.system_prompt = composed_system_prompt(Some(prompt), &config.skills)?;
             }
         }
-        self.stall_timeout.apply(&mut config.stall_timeout);
-        self.turn_timeout.apply(&mut config.turn_timeout);
+        if let TimeoutOverride::Set(stall_timeout) = self.stall_timeout {
+            config.turn = config.turn.with_stall_timeout(stall_timeout);
+        }
+        if let TimeoutOverride::Set(turn_timeout) = self.turn_timeout {
+            config.turn = config.turn.with_turn_timeout(turn_timeout);
+        }
         if let Some(max_output) = self.max_output {
-            config.max_output = NonZeroU32::new(max_output).ok_or(BuildError::InvalidMaxOutput)?;
+            config.turn = config.turn.with_max_output(max_output)?;
         }
         Ok(config)
     }
