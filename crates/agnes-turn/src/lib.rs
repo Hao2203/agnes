@@ -21,6 +21,7 @@ mod downstream;
 mod observer;
 mod policy;
 mod projection;
+mod scan;
 mod session;
 mod stream;
 mod summarizer;
@@ -365,10 +366,12 @@ impl TurnEngine {
     }
 
     fn under_pressure(&self, last_input_tokens: Option<u64>) -> bool {
-        match (self.context_budget(), last_input_tokens) {
-            (Some(budget), Some(tokens)) => tokens >= budget,
-            _ => false,
-        }
+        policy::under_pressure(
+            self.context_budget(),
+            self.context_window(),
+            self.max_tokens.get(),
+            last_input_tokens,
+        )
     }
 
     /// The per-response output token budget.

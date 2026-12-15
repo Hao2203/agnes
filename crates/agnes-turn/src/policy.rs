@@ -5,12 +5,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
-use agnes_history::{DownstreamEvent, Event, EventLogError, EventReaderHandle, History, Seq};
+use agnes_history::{DownstreamEvent, EventLogError, EventReaderHandle, History, Seq};
 use agnes_message::{Message, Text};
 use agnes_provider::Usage;
 use agnes_runtime::Cancellation;
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -187,6 +186,19 @@ pub enum Trigger {
     Overflow,
 }
 
+impl Trigger {
+    /// Stable name used in checkpoints and event payloads.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TurnStart => "turn_start",
+            Self::BudgetPressure => "budget_pressure",
+            Self::BeforeRequest => "before_request",
+            Self::Overflow => "overflow",
+        }
+    }
+}
+
 /// One materialization request.
 ///
 /// The engine calls `materialize` once before every provider request: once
@@ -214,6 +226,38 @@ pub struct MaterializeRequest<'a> {
     pub last_input_tokens: Option<u64>,
     /// Optional model context window.
     pub context_window: Option<u64>,
+}
+
+impl MaterializeRequest<'_> {
+    /// Whether the latest input-token count has reached the effective budget.
+    ///
+    /// Uses the explicit budget when configured, otherwise derives one from
+    /// the context window by reserving the output cap.
+    #[must_use]
+    pub fn under_pressure(&self) -> bool {
+        under_pressure(
+            self.context_budget,
+            self.context_window,
+            self.max_output_tokens,
+            self.last_input_tokens,
+        )
+    }
+}
+
+/// Single budget-pressure rule shared by the engine and context policies.
+pub(crate) fn under_pressure(
+    context_budget: Option<u64>,
+    context_window: Option<u64>,
+    max_output_tokens: u32,
+    last_input_tokens: Option<u64>,
+) -> bool {
+    let budget = context_budget.or_else(|| {
+        context_window.map(|window| window.saturating_sub(u64::from(max_output_tokens)))
+    });
+    match (budget, last_input_tokens) {
+        (Some(budget), Some(tokens)) => tokens >= budget,
+        _ => false,
+    }
 }
 
 /// One entry in a projection.
@@ -516,7 +560,14 @@ impl HistoryPolicy for RawHistoryPolicy {
         request: RestoreRequest<'_>,
     ) -> impl Future<Output = Result<Projection, ContextError>> + Send {
         let reader = reader.clone();
-        async move { replay(&reader, request.turn_start, Seq::ZERO, request.through).await }
+        async move {
+            let scan = crate::scan::scan_log(&reader, request.through, request.turn_start).await?;
+            let materialized_through = scan.materialized_through(request.through);
+            Ok(crate::scan::raw_projection(
+                scan.entries,
+                materialized_through,
+            ))
+        }
     }
 
     fn materialize(
@@ -530,81 +581,14 @@ impl HistoryPolicy for RawHistoryPolicy {
         // `MaterializeRequest` has no `through`: materialization always runs
         // to the latest event.
         async move {
-            replay(&reader, request.turn_start, Seq::ZERO, None)
-                .await
-                .map(MaterializeOutcome::Projection)
+            let scan = crate::scan::scan_log(&reader, None, request.turn_start).await?;
+            let materialized_through = scan.materialized_through(None);
+            Ok(MaterializeOutcome::Projection(crate::scan::raw_projection(
+                scan.entries,
+                materialized_through,
+            )))
         }
     }
-}
-
-async fn replay(
-    reader: &EventReaderHandle,
-    current_turn: Seq,
-    after: Seq,
-    through: Option<Seq>,
-) -> Result<Projection, ContextError> {
-    let mut stream = reader.stream_from(after).await?;
-    let mut committed = Vec::new();
-    let mut open: Option<(Seq, Vec<ProjectedEntry>)> = None;
-    let mut last_seq = after;
-
-    while let Some(stored) = stream.next().await {
-        let stored = stored?;
-        if through.is_some_and(|limit| stored.seq > limit) {
-            break;
-        }
-        last_seq = stored.seq;
-        match stored.event {
-            Event::TurnStarted => {
-                // A new turn without a terminator means the previous one was
-                // abandoned; drop it.
-                open = Some((stored.seq, Vec::new()));
-            }
-            Event::UserMessage(message)
-            | Event::AssistantMessage(message)
-            | Event::ToolResult(message) => {
-                let entry = ProjectedEntry {
-                    source: ProjectedSource::Event(stored.seq),
-                    message,
-                };
-                if let Some((_, entries)) = &mut open {
-                    entries.push(entry);
-                } else {
-                    committed.push(entry);
-                }
-            }
-            Event::TurnFinished { turn_start } => {
-                if let Some((start, entries)) = open.take() {
-                    if start == turn_start {
-                        committed.extend(entries);
-                    }
-                }
-            }
-            Event::TurnAborted { turn_start, .. } => {
-                if open.as_ref().is_some_and(|(start, _)| *start == turn_start) {
-                    open = None;
-                }
-            }
-            Event::Downstream(_) => {
-                // J1a has no downstream consumer; unknown facts are ignored.
-            }
-        }
-    }
-
-    if let Some((start, entries)) = open {
-        if start == current_turn {
-            committed.extend(entries);
-        }
-    }
-
-    Ok(Projection {
-        entries: committed,
-        superseded: Vec::new(),
-        appended: Vec::new(),
-        summarized_through: None,
-        materialized_through: through.map_or(last_seq, |limit| limit.min(last_seq)),
-        usage: Usage::default(),
-    })
 }
 
 #[cfg(test)]

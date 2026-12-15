@@ -6,20 +6,18 @@
 //! the turn, so a later restore continues from the checkpoint instead of
 //! summarizing again.
 
-use agnes_history::{
-    DownstreamEvent, EntrySource, Event, EventReaderHandle, History, HistoryEntry, Seq,
-};
+use agnes_history::{DownstreamEvent, EntrySource, EventReaderHandle, History, HistoryEntry, Seq};
 use agnes_message::{ContentBlock, Message, Role, Text};
 use agnes_provider::Usage;
-use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::downstream::{COMPACTION_KIND, COMPACTION_VERSION, CompactionCheckpoint};
 use crate::policy::{
     ContextError, HistoryPolicy, MaterializeOutcome, MaterializeRequest, PolicyCapabilities,
     ProjectedEntry, ProjectedSource, Projection, RestoreRequest, SeqRange, SummarizeError,
-    SummarizeRequest, Trigger,
+    SummarizeRequest,
 };
+use crate::scan::{CommittedDownstream, raw_projection, scan_log};
 
 /// The `policy` marker this policy writes into its checkpoints.
 pub const SUMMARY_POLICY_ID: &str = "summary@v1";
@@ -28,13 +26,6 @@ pub const SUMMARY_POLICY_ID: &str = "summary@v1";
 /// turn, preserving the current turn verbatim.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SummaryHistoryPolicy;
-
-struct OpenTurn {
-    start: Seq,
-    entries: Vec<ProjectedEntry>,
-    checkpoint_seen: bool,
-    checkpoint: Option<(Seq, CompactionCheckpoint)>,
-}
 
 enum LatestCheckpoint {
     None,
@@ -49,18 +40,16 @@ impl HistoryPolicy for SummaryHistoryPolicy {
         request: RestoreRequest<'_>,
     ) -> Result<Projection, ContextError> {
         let scan = scan_log(reader, request.through, request.turn_start).await?;
-        let materialized_through = request
-            .through
-            .map_or(scan.last_seq, |limit| limit.min(scan.last_seq));
-        Ok(match scan.latest {
+        let materialized_through = scan.materialized_through(request.through);
+        Ok(match latest_checkpoint(&scan.downstream) {
             LatestCheckpoint::Valid(checkpoint_seq, checkpoint) => projection_from_checkpoint(
                 checkpoint_seq,
                 checkpoint,
-                scan.committed,
+                scan.entries,
                 materialized_through,
             ),
             LatestCheckpoint::None | LatestCheckpoint::Invalid => {
-                raw_projection(scan.committed, materialized_through)
+                raw_projection(scan.entries, materialized_through)
             }
         })
     }
@@ -72,7 +61,7 @@ impl HistoryPolicy for SummaryHistoryPolicy {
         request: MaterializeRequest<'_>,
         capabilities: PolicyCapabilities<'_>,
     ) -> Result<MaterializeOutcome, ContextError> {
-        if !under_pressure(&request) {
+        if !request.under_pressure() {
             return Ok(MaterializeOutcome::Unchanged);
         }
         let Some(last_prior_seq) = prior_last_seq(history, request.turn_start) else {
@@ -114,92 +103,18 @@ impl HistoryPolicy for SummaryHistoryPolicy {
     }
 }
 
-struct Scan {
-    committed: Vec<ProjectedEntry>,
-    latest: LatestCheckpoint,
-    last_seq: Seq,
-}
-
-async fn scan_log(
-    reader: &EventReaderHandle,
-    through: Option<Seq>,
-    current_turn: Seq,
-) -> Result<Scan, ContextError> {
-    let mut stream = reader.stream_from(Seq::ZERO).await?;
-    let mut committed = Vec::new();
-    let mut open: Option<OpenTurn> = None;
+fn latest_checkpoint(downstream: &[CommittedDownstream]) -> LatestCheckpoint {
     let mut latest = LatestCheckpoint::None;
-    let mut last_seq = Seq::ZERO;
-
-    while let Some(item) = stream.next().await {
-        let stored = item?;
-        if through.is_some_and(|limit| stored.seq > limit) {
-            break;
+    for item in downstream {
+        if item.event.kind.as_str() != COMPACTION_KIND {
+            continue;
         }
-        last_seq = stored.seq;
-        match stored.event {
-            Event::TurnStarted => {
-                open = Some(OpenTurn {
-                    start: stored.seq,
-                    entries: Vec::new(),
-                    checkpoint_seen: false,
-                    checkpoint: None,
-                });
-            }
-            Event::UserMessage(message)
-            | Event::AssistantMessage(message)
-            | Event::ToolResult(message) => {
-                let entry = ProjectedEntry {
-                    source: ProjectedSource::Event(stored.seq),
-                    message,
-                };
-                match &mut open {
-                    Some(turn) => turn.entries.push(entry),
-                    None => committed.push(entry),
-                }
-            }
-            Event::TurnFinished { turn_start } => {
-                if let Some(turn) = open.take() {
-                    if turn.start == turn_start {
-                        committed.extend(turn.entries);
-                        if turn.checkpoint_seen {
-                            latest = match turn.checkpoint {
-                                Some(checkpoint) => {
-                                    LatestCheckpoint::Valid(checkpoint.0, checkpoint.1)
-                                }
-                                None => LatestCheckpoint::Invalid,
-                            };
-                        }
-                    }
-                }
-            }
-            Event::TurnAborted { turn_start, .. } => {
-                if open.as_ref().is_some_and(|turn| turn.start == turn_start) {
-                    open = None;
-                }
-            }
-            Event::Downstream(downstream) => {
-                if let Some(turn) = &mut open {
-                    if downstream.kind.as_str() == COMPACTION_KIND {
-                        turn.checkpoint_seen = true;
-                        turn.checkpoint = parse_checkpoint(&downstream.payload, stored.seq)
-                            .map(|checkpoint| (stored.seq, checkpoint));
-                    }
-                }
-            }
-        }
+        latest = match parse_checkpoint(&item.event.payload, item.seq) {
+            Some(checkpoint) => LatestCheckpoint::Valid(item.seq, checkpoint),
+            None => LatestCheckpoint::Invalid,
+        };
     }
-    if let Some(turn) = open {
-        if turn.start == current_turn {
-            committed.extend(turn.entries);
-        }
-    }
-
-    Ok(Scan {
-        committed,
-        latest,
-        last_seq,
-    })
+    latest
 }
 
 fn projection_from_checkpoint(
@@ -226,17 +141,6 @@ fn projection_from_checkpoint(
         superseded: checkpoint.superseded,
         appended: Vec::new(),
         summarized_through: Some(summarized_through),
-        materialized_through,
-        usage: Usage::default(),
-    }
-}
-
-fn raw_projection(entries: Vec<ProjectedEntry>, materialized_through: Seq) -> Projection {
-    Projection {
-        entries,
-        superseded: Vec::new(),
-        appended: Vec::new(),
-        summarized_through: None,
         materialized_through,
         usage: Usage::default(),
     }
@@ -351,7 +255,7 @@ async fn build_compaction(
         messages: vec![summary_message],
         model: Text::from(request.model),
         usage: summary.usage,
-        trigger: Text::from(trigger_name(request.trigger)),
+        trigger: Text::from(request.trigger.as_str()),
         idempotency_key: Text::from(idempotency_key),
     };
     let payload = serde_json::to_value(&checkpoint).map_err(|error| ContextError::Policy {
@@ -413,30 +317,9 @@ async fn summarize(
     }
 }
 
-fn under_pressure(request: &MaterializeRequest<'_>) -> bool {
-    let budget = request.context_budget.or_else(|| {
-        request
-            .context_window
-            .map(|window| window.saturating_sub(u64::from(request.max_output_tokens)))
-    });
-    match (budget, request.last_input_tokens) {
-        (Some(budget), Some(tokens)) => tokens >= budget,
-        _ => false,
-    }
-}
-
 fn policy_error(error: &SummarizeError) -> ContextError {
     ContextError::Policy {
         message: Text::from(error.to_string()),
-    }
-}
-
-fn trigger_name(trigger: Trigger) -> &'static str {
-    match trigger {
-        Trigger::TurnStart => "turn_start",
-        Trigger::BudgetPressure => "budget_pressure",
-        Trigger::BeforeRequest => "before_request",
-        Trigger::Overflow => "overflow",
     }
 }
 
@@ -625,16 +508,10 @@ mod tests {
 
     #[test]
     fn trigger_names_cover_before_request() {
-        assert_eq!(super::trigger_name(Trigger::TurnStart), "turn_start");
-        assert_eq!(
-            super::trigger_name(Trigger::BudgetPressure),
-            "budget_pressure"
-        );
-        assert_eq!(
-            super::trigger_name(Trigger::BeforeRequest),
-            "before_request"
-        );
-        assert_eq!(super::trigger_name(Trigger::Overflow), "overflow");
+        assert_eq!(Trigger::TurnStart.as_str(), "turn_start");
+        assert_eq!(Trigger::BudgetPressure.as_str(), "budget_pressure");
+        assert_eq!(Trigger::BeforeRequest.as_str(), "before_request");
+        assert_eq!(Trigger::Overflow.as_str(), "overflow");
     }
 
     #[tokio::test]
