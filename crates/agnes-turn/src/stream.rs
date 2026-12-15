@@ -8,11 +8,11 @@ use std::time::Instant;
 
 use agnes_message::Prompt;
 use agnes_runtime::RequestContext;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use tokio::sync::mpsc;
 
 use crate::clock::ActiveClock;
-use crate::{AgentEvent, TurnError, TurnResult, TurnSession};
+use crate::{AgentEvent, TurnError, TurnResult, TurnSession, Usage};
 
 /// One item in a turn's event stream.
 ///
@@ -29,6 +29,39 @@ pub enum TurnStreamEvent {
 /// A turn's event stream.
 pub type TurnStream<'a> =
     Pin<Box<dyn Stream<Item = Result<TurnStreamEvent, TurnError>> + Send + 'a>>;
+
+/// Drives a turn stream to its terminal item, forwarding every progress event.
+///
+/// A successful turn resolves with its [`TurnResult`]. A fatal failure resolves
+/// with the stream's terminal [`TurnError`], and a stream that ends without a
+/// terminal item resolves with [`TurnError::Incomplete`].
+///
+/// Cancellation stays host-owned: to cancel, call
+/// [`Cancellation::cancel`](agnes_runtime::Cancellation::cancel) and keep
+/// driving the stream to its terminal item so the session rolls back before
+/// reuse. The driver may be dropped and recreated between polls; the stream
+/// retains all state.
+pub async fn drive_turn(
+    stream: &mut TurnStream<'_>,
+    mut on_event: impl FnMut(AgentEvent),
+) -> Result<TurnResult, TurnError> {
+    while let Some(item) = stream.next().await {
+        match item? {
+            TurnStreamEvent::Event(event) => on_event(event),
+            TurnStreamEvent::Finished(result) => return Ok(result),
+        }
+    }
+    Err(TurnError::Incomplete {
+        usage: Usage::default(),
+    })
+}
+
+/// Drives a turn stream to its terminal item, ignoring progress events.
+///
+/// This is [`drive_turn`] with a no-op event callback.
+pub async fn drain_turn(stream: &mut TurnStream<'_>) -> Result<TurnResult, TurnError> {
+    drive_turn(stream, |_| {}).await
+}
 
 /// Everything one turn invocation needs from the host.
 #[derive(Debug)]
@@ -165,5 +198,91 @@ impl Stream for TurnStreamDriver<'_> {
             }
             return Poll::Pending;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agnes_message::Text;
+    use agnes_provider::{StopReason, Usage};
+    use futures_util::stream;
+
+    use super::{TurnStream, TurnStreamEvent, drain_turn, drive_turn};
+    use crate::{AgentEvent, TurnError, TurnResult};
+
+    fn finished(text: &str) -> TurnResult {
+        TurnResult {
+            final_text: Text::from(text),
+            tool_calls: Vec::new(),
+            stop_reason: StopReason::EndTurn,
+            usage: Usage::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_turn_forwards_events_and_returns_finished_result() {
+        let mut stream: TurnStream<'_> = Box::pin(stream::iter(vec![
+            Ok(TurnStreamEvent::Event(AgentEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+            })),
+            Ok(TurnStreamEvent::Finished(finished("done"))),
+        ]));
+        let mut events = Vec::new();
+        let result = drive_turn(&mut stream, |event| events.push(event))
+            .await
+            .unwrap();
+        assert_eq!(result.final_text.as_str(), "done");
+        assert_eq!(
+            events,
+            vec![AgentEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_turn_returns_the_terminal_error_after_events() {
+        let mut stream: TurnStream<'_> = Box::pin(stream::iter(vec![
+            Ok(TurnStreamEvent::Event(AgentEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+            })),
+            Err(TurnError::Stalled {
+                after_ms: 5,
+                usage: Usage::default(),
+            }),
+        ]));
+        let mut events = 0;
+        let result = drive_turn(&mut stream, |_| events += 1).await;
+        assert!(matches!(
+            result,
+            Err(TurnError::Stalled { after_ms: 5, .. })
+        ));
+        assert_eq!(events, 1);
+    }
+
+    #[tokio::test]
+    async fn drive_turn_reports_incomplete_when_the_stream_ends_without_a_terminal() {
+        let mut stream: TurnStream<'_> = Box::pin(stream::iter(vec![Ok(TurnStreamEvent::Event(
+            AgentEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+            },
+        ))]));
+        let result = drive_turn(&mut stream, |_| {}).await;
+        assert!(matches!(
+            result,
+            Err(TurnError::Incomplete { usage }) if usage == Usage::default()
+        ));
+    }
+
+    #[tokio::test]
+    async fn drain_turn_ignores_events_and_returns_the_result() {
+        let mut stream: TurnStream<'_> = Box::pin(stream::iter(vec![
+            Ok(TurnStreamEvent::Event(AgentEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+            })),
+            Ok(TurnStreamEvent::Finished(finished("drained"))),
+        ]));
+        let result = drain_turn(&mut stream).await.unwrap();
+        assert_eq!(result.final_text.as_str(), "drained");
     }
 }

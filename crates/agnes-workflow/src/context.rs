@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use agnes_agent::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentFactory, Cancellation, KernelAgentFactory,
     Prompt, RequestContext, StructuredOutputError, SubagentConfig, SystemOverride, TurnCall,
-    TurnError, TurnResult, TurnSession, TurnStreamEvent, repair_prompt, schema_for,
+    TurnError, TurnResult, TurnSession, drive_turn, repair_prompt, schema_for,
 };
 use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 use futures_util::stream::{self, StreamExt};
@@ -760,19 +760,12 @@ async fn run_stream_capture<'a>(
             output_schema: schema,
         })
         .await?;
-    while let Some(item) = stream.next().await {
-        match item? {
-            TurnStreamEvent::Event(event) => {
-                if matches!(event, AgentEvent::ToolStarted { .. }) {
-                    saw_tool.store(true, Ordering::SeqCst);
-                }
-            }
-            TurnStreamEvent::Finished(result) => return Ok(result),
+    drive_turn(&mut stream, |event| {
+        if matches!(event, AgentEvent::ToolStarted { .. }) {
+            saw_tool.store(true, Ordering::SeqCst);
         }
-    }
-    Err(TurnError::Incomplete {
-        usage: Usage::default(),
     })
+    .await
 }
 
 fn error_usage(error: &AgentCallError) -> Usage {

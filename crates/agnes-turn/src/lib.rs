@@ -41,7 +41,9 @@ pub use policy::{
 pub(crate) use projection::Materialized;
 pub use session::TurnSession;
 pub use settings::{DEFAULT_MAX_OUTPUT, SettingsError, TurnSettings, TurnSettingsBuilder};
-pub use stream::{Layer, TurnCall, TurnService, TurnStream, TurnStreamEvent};
+pub use stream::{
+    Layer, TurnCall, TurnService, TurnStream, TurnStreamEvent, drain_turn, drive_turn,
+};
 pub use summarizer::ProviderSummarizer;
 pub use summary::SummaryHistoryPolicy;
 
@@ -548,7 +550,7 @@ mod tests {
         ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange, SummarizeError,
         SummarizeRequest, Summarizer, SummarizerHandle, Summary, SummaryHistoryPolicy,
         ToolRegistry, Trigger, TurnBudget, TurnEngine, TurnError, TurnResult, TurnSession,
-        TurnSettings, TurnSettingsBuilder, TurnStreamEvent,
+        TurnSettings, TurnSettingsBuilder, TurnStreamEvent, drive_turn,
     };
 
     async fn collect_stream(
@@ -561,14 +563,8 @@ mod tests {
     ) -> (Vec<AgentEvent>, Result<TurnResult, TurnError>) {
         let mut stream = engine.run_stream(provider, tools, session, context, None, prompt, None);
         let mut events = Vec::new();
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(TurnStreamEvent::Event(event)) => events.push(event),
-                Ok(TurnStreamEvent::Finished(result)) => return (events, Ok(result)),
-                Err(error) => return (events, Err(error)),
-            }
-        }
-        panic!("turn stream ended without a terminal item");
+        let result = drive_turn(&mut stream, |event| events.push(event)).await;
+        (events, result)
     }
 
     struct Echo;

@@ -14,11 +14,10 @@ use std::time::Duration;
 
 use agnes_agent::{
     Agent, AgentEvent, Cancellation, Prompt, RequestContext, ToolAccess, TurnCall, TurnError,
-    TurnResult, TurnSession, TurnStream, TurnStreamEvent, Usage,
+    TurnResult, TurnSession, drive_turn,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, Show};
@@ -244,56 +243,38 @@ async fn run_turn(
         }
     };
     loop {
+        let forward = |event| {
+            let _ = events.send(UiEvent::Agent(event));
+        };
         tokio::select! {
-            item = stream.next() => match item {
-                Some(Ok(TurnStreamEvent::Event(event))) => {
-                    let _ = events.send(UiEvent::Agent(event));
+            outcome = drive_turn(&mut stream, forward) => {
+                match outcome {
+                    Ok(result) => {
+                        let _ = events.send(UiEvent::Finished(result));
+                    }
+                    Err(error) => {
+                        let _ = events.send(UiEvent::Failed(error.to_string()));
+                    }
                 }
-                Some(Ok(TurnStreamEvent::Finished(result))) => {
-                    let _ = events.send(UiEvent::Finished(result));
-                    return TurnFlow::Continue;
-                }
-                Some(Err(error)) => {
-                    let _ = events.send(UiEvent::Failed(error.to_string()));
-                    return TurnFlow::Continue;
-                }
-                None => {
-                    let _ = events.send(UiEvent::Failed(
-                        TurnError::Incomplete { usage: Usage::default() }.to_string(),
-                    ));
-                    return TurnFlow::Continue;
-                }
-            },
+                return TurnFlow::Continue;
+            }
             command = commands.recv() => match command {
                 Some(UiCommand::Interrupt) => {
                     cancellation.cancel();
                     // Drive the turn to its rollback before accepting another
                     // prompt.
-                    drain_turn(&mut stream, events).await;
+                    let _ = drive_turn(&mut stream, forward).await;
                     let _ = events.send(UiEvent::Notice("turn cancelled".to_owned()));
                     return TurnFlow::Continue;
                 }
                 Some(UiCommand::Exit) | None => {
                     cancellation.cancel();
-                    drain_turn(&mut stream, events).await;
+                    let _ = drive_turn(&mut stream, forward).await;
                     return TurnFlow::Exit;
                 }
                 // The terminal refuses a second prompt while a turn runs.
                 Some(UiCommand::Submit(_)) => {}
             },
-        }
-    }
-}
-
-/// Consumes a cancelled turn's stream to its terminal item so the session is
-/// rolled back before another turn starts.
-async fn drain_turn(stream: &mut TurnStream<'_>, events: &UnboundedSender<UiEvent>) {
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(TurnStreamEvent::Event(event)) => {
-                let _ = events.send(UiEvent::Agent(event));
-            }
-            Ok(TurnStreamEvent::Finished(_)) | Err(_) => break,
         }
     }
 }

@@ -14,15 +14,14 @@ use std::sync::Arc;
 
 use agnes_agent::{
     Agent, AgentConfig, AgentEvent, ApprovalPolicy, Cancellation, KernelAgentFactory, Prompt,
-    RequestContext, SkillSet, Tool, TurnCall, TurnError, TurnResult, TurnSession, TurnStream,
-    TurnStreamEvent, Usage, Workspace,
+    RequestContext, SkillSet, Tool, TurnCall, TurnError, TurnResult, TurnSession, Workspace,
+    drive_turn,
 };
 use agnes_provider::Provider;
 use agnes_tool::{Bash, Edit, Glob, Grep, Read, Write};
 use agnes_workflow::{WorkflowLimits, WorkflowRegistry};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use futures_util::StreamExt;
 use provider::ProviderConfig;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -454,15 +453,6 @@ fn finish_once(outcome: RunOutcome) -> Result<()> {
     }
 }
 
-async fn drain_stream(stream: &mut TurnStream<'_>, observer: &MainObserver) {
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(TurnStreamEvent::Event(event)) => observer.event(event),
-            Ok(TurnStreamEvent::Finished(_)) | Err(_) => break,
-        }
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "the turn runner forwards the CLI wiring directly"
@@ -503,19 +493,16 @@ async fn run_turn(
         };
         loop {
             tokio::select! {
-                item = stream.next() => match item {
-                    Some(Ok(TurnStreamEvent::Event(event))) => observer.event(event),
-                    Some(Ok(TurnStreamEvent::Finished(result))) => break Ok(result),
-                    Some(Err(error)) => break Err(error),
-                    None => break Err(TurnError::Incomplete { usage: Usage::default() }),
-                },
+                outcome = drive_turn(&mut stream, |event| observer.event(event)) => {
+                    break outcome;
+                }
                 key = keys.next() => match key {
                     TurnKey::Cancel => {
                         cancellation.cancel();
                         observer.notice("turn cancelled");
                         // Drive the turn to its rollback before returning
                         // to the prompt.
-                        drain_stream(&mut stream, observer).await;
+                        let _ = drive_turn(&mut stream, |event| observer.event(event)).await;
                         observer.flush().await;
                         return Ok(RunOutcome::Cancelled);
                     }
@@ -525,7 +512,7 @@ async fn run_turn(
                     }
                     TurnKey::Exit => {
                         cancellation.cancel();
-                        drain_stream(&mut stream, observer).await;
+                        let _ = drive_turn(&mut stream, |event| observer.event(event)).await;
                         observer.flush().await;
                         return Ok(RunOutcome::Exit);
                     }
@@ -535,18 +522,15 @@ async fn run_turn(
     } else {
         loop {
             tokio::select! {
-                item = stream.next() => match item {
-                    Some(Ok(TurnStreamEvent::Event(event))) => observer.event(event),
-                    Some(Ok(TurnStreamEvent::Finished(result))) => break Ok(result),
-                    Some(Err(error)) => break Err(error),
-                    None => break Err(TurnError::Incomplete { usage: Usage::default() }),
-                },
+                outcome = drive_turn(&mut stream, |event| observer.event(event)) => {
+                    break outcome;
+                }
                 signal = tokio::signal::ctrl_c() => {
                     signal.context("could not listen for Ctrl-C")?;
                     cancellation.cancel();
                     observer.notice("turn cancelled");
                     // Drive the turn to its rollback before returning to the prompt.
-                    drain_stream(&mut stream, observer).await;
+                    let _ = drive_turn(&mut stream, |event| observer.event(event)).await;
                     observer.flush().await;
                     return Ok(RunOutcome::Cancelled);
                 }

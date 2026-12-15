@@ -10,4 +10,6 @@
 //! - enforce a timeout around the returned stream, not around the future that
 //!   builds it.
 
-pub use agnes_turn::{Layer, TurnCall, TurnService, TurnStream, TurnStreamEvent};
+pub use agnes_turn::{
+    Layer, TurnCall, TurnService, TurnStream, TurnStreamEvent, drain_turn, drive_turn,
+};

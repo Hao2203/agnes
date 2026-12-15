@@ -15,7 +15,6 @@ mod skill_tool;
 use std::fmt;
 use std::sync::Arc;
 
-use futures_util::StreamExt;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -39,7 +38,7 @@ pub use agnes_turn::{
     Layer, ProviderSummarizer, RawHistoryPolicy, SettingsError, StructuredOutputError,
     SummarizerHandle, SummaryHistoryPolicy, ToolCall, ToolCallRecord, TurnBudget, TurnCall,
     TurnEngine, TurnError, TurnResult, TurnService, TurnSession, TurnSettings, TurnSettingsBuilder,
-    TurnStream, TurnStreamEvent,
+    TurnStream, TurnStreamEvent, drive_turn,
 };
 
 pub use config::{AgentConfig, AgentConfigBuilder, BuildError};
@@ -136,15 +135,7 @@ impl Agent {
         call: TurnCall<'a>,
     ) -> Result<TurnResult, TurnError> {
         let mut stream = self.run_turn(call).await?;
-        while let Some(item) = stream.next().await {
-            match item? {
-                TurnStreamEvent::Event(_) => {}
-                TurnStreamEvent::Finished(result) => return Ok(result),
-            }
-        }
-        Err(TurnError::Incomplete {
-            usage: Usage::default(),
-        })
+        drive_turn(&mut stream, |_| {}).await
     }
 
     /// Runs one turn constrained to `T`'s JSON Schema and parses the answer.
