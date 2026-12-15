@@ -1,7 +1,7 @@
 use std::error::Error as StdError;
 use std::fmt;
 
-use agnes_agent::{AgentError, BuildError, PromptError, Text, TurnError};
+use agnes_agent::{AgentError, BuildError, PromptError, Text, TurnError, Usage};
 use thiserror::Error;
 
 /// Why a workflow name was rejected.
@@ -189,6 +189,42 @@ pub enum AgentCallError {
     },
 }
 
+impl AgentCallError {
+    /// Token usage accumulated before the failure.
+    #[must_use]
+    pub fn usage(&self) -> Usage {
+        match self {
+            Self::Turn(error) => error.usage(),
+            Self::Agent(error) => error.usage(),
+            Self::RetriesExhausted { source, .. } => source.usage(),
+            Self::Cancelled
+            | Self::Config(_)
+            | Self::Prompt(_)
+            | Self::Workflow(_)
+            | Self::Timeout { .. } => Usage::default(),
+        }
+    }
+
+    /// Whether retrying the whole call may succeed.
+    ///
+    /// A timeout or a retryable turn failure is retryable. Cancellation,
+    /// configuration, prompt, workflow-limit, and output-shape failures are
+    /// not.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Timeout { .. } => true,
+            Self::Turn(error) => error.is_retryable(),
+            Self::Agent(error) => error.is_retryable(),
+            Self::Cancelled
+            | Self::Config(_)
+            | Self::Prompt(_)
+            | Self::Workflow(_)
+            | Self::RetriesExhausted { .. } => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
@@ -357,6 +393,35 @@ mod tests {
         let error: WorkflowError =
             AgentCallError::Workflow(WorkflowError::InvalidConcurrency).into();
         assert!(matches!(error, WorkflowError::InvalidConcurrency));
+    }
+
+    #[test]
+    fn agent_call_errors_classify_usage_and_retries() {
+        use agnes_agent::{AgentError, StructuredOutputError, TurnError, Usage};
+
+        let usage = Usage {
+            input_tokens: 3,
+            output_tokens: 4,
+        };
+        let retryable: AgentCallError = TurnError::Stalled { after_ms: 1, usage }.into();
+        assert!(retryable.is_retryable());
+        assert_eq!(retryable.usage(), usage);
+
+        let output: AgentCallError = AgentError::Output {
+            source: StructuredOutputError::Refused,
+            usage,
+        }
+        .into();
+        assert!(!output.is_retryable());
+        assert_eq!(output.usage(), usage);
+
+        let exhausted = AgentCallError::RetriesExhausted {
+            attempts: 2,
+            source: Box::new(AgentCallError::Timeout { after_ms: 1 }),
+        };
+        assert!(!exhausted.is_retryable());
+        assert_eq!(exhausted.usage(), Usage::default());
+        assert!(AgentCallError::Timeout { after_ms: 1 }.is_retryable());
     }
 
     #[test]

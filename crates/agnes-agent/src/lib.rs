@@ -134,14 +134,31 @@ impl Agent {
         &'a self,
         call: TurnCall<'a>,
     ) -> Result<TurnResult, TurnError> {
+        self.run_turn_to_completion_observed(call, |_| {}).await
+    }
+
+    /// Runs one turn, forwards every progress event to `on_event`, and
+    /// consumes the stream to the terminal result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the turn's failure when the stream ends with an error, or
+    /// [`TurnError::Incomplete`] when a layer ends the stream without a result.
+    pub async fn run_turn_to_completion_observed<'a>(
+        &'a self,
+        call: TurnCall<'a>,
+        mut on_event: impl FnMut(AgentEvent),
+    ) -> Result<TurnResult, TurnError> {
         let mut stream = self.run_turn(call).await?;
-        drive_turn(&mut stream, |_| {}).await
+        drive_turn(&mut stream, &mut on_event).await
     }
 
     /// Runs one turn constrained to `T`'s JSON Schema and parses the answer.
     ///
     /// If the final text is not valid JSON, one repair turn is attempted in
-    /// the same session before the error is returned.
+    /// the same session before the error is returned. See
+    /// [`Agent::run_turn_as_observed`] for the cumulative usage and observed
+    /// events.
     ///
     /// # Errors
     ///
@@ -153,6 +170,27 @@ impl Agent {
     where
         T: DeserializeOwned + JsonSchema,
     {
+        Ok(self.run_turn_as_observed(call, |_| {}).await?.value)
+    }
+
+    /// Runs one turn constrained to `T`'s JSON Schema, forwards every progress
+    /// event to `on_event`, and returns the parsed value with the usage of both
+    /// the initial turn and any repair turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Turn`] when the provider fails,
+    /// [`AgentError::Output`] when the model refuses, is truncated, or still
+    /// does not match the schema after one repair turn (with cumulative usage),
+    /// and [`AgentError::Schema`] when the schema cannot be serialized.
+    pub async fn run_turn_as_observed<T>(
+        &self,
+        call: TurnCall<'_>,
+        mut on_event: impl FnMut(AgentEvent),
+    ) -> Result<StructuredTurn<T>, AgentError>
+    where
+        T: DeserializeOwned + JsonSchema,
+    {
         let TurnCall {
             session,
             context,
@@ -161,35 +199,60 @@ impl Agent {
         } = call;
         let schema = schema_for::<T>()?;
         let first = self
-            .run_turn_to_completion(TurnCall {
-                session: &mut *session,
-                context,
-                prompt: prompt.clone(),
-                output_schema: Some(&schema),
-            })
+            .run_turn_to_completion_observed(
+                TurnCall {
+                    session: &mut *session,
+                    context,
+                    prompt: prompt.clone(),
+                    output_schema: Some(&schema),
+                },
+                &mut on_event,
+            )
             .await?;
         let first_usage = first.usage;
         match first.parse::<T>() {
-            Ok(value) => Ok(value),
+            Ok(value) => Ok(StructuredTurn {
+                value,
+                usage: first_usage,
+            }),
             Err(StructuredOutputError::InvalidJson { message }) => {
                 let repair = repair_prompt(message.as_str())?;
                 let mut result = self
-                    .run_turn_to_completion(TurnCall {
-                        session: &mut *session,
-                        context,
-                        prompt: repair,
-                        output_schema: Some(&schema),
-                    })
+                    .run_turn_to_completion_observed(
+                        TurnCall {
+                            session: &mut *session,
+                            context,
+                            prompt: repair,
+                            output_schema: Some(&schema),
+                        },
+                        &mut on_event,
+                    )
                     .await
-                    .map_err(|error| error.with_added_usage(first_usage))?;
+                    .map_err(|error| AgentError::Turn(error.with_added_usage(first_usage)))?;
                 // A repair turn runs in the same session; report both turns'
                 // token usage so callers do not lose the first attempt.
                 result.usage += first_usage;
-                Ok(result.parse::<T>()?)
+                let usage = result.usage;
+                let value = result
+                    .parse::<T>()
+                    .map_err(|source| AgentError::Output { source, usage })?;
+                Ok(StructuredTurn { value, usage })
             }
-            Err(error) => Err(error.into()),
+            Err(source) => Err(AgentError::Output {
+                source,
+                usage: first_usage,
+            }),
         }
     }
+}
+
+/// A parsed structured result together with the usage spent producing it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructuredTurn<T> {
+    /// The parsed final answer.
+    pub value: T,
+    /// Token usage across the turn and any repair turn.
+    pub usage: Usage,
 }
 
 /// Builds an [`Agent`], accumulating layers as a nested type.
@@ -263,8 +326,14 @@ pub enum AgentError {
     #[error(transparent)]
     Turn(#[from] TurnError),
     /// The final text did not satisfy the requested output shape.
-    #[error(transparent)]
-    Output(#[from] StructuredOutputError),
+    #[error("{source}")]
+    Output {
+        /// The structured-output failure.
+        #[source]
+        source: StructuredOutputError,
+        /// Token usage accumulated across the turn and any repair turn.
+        usage: Usage,
+    },
     /// The repair prompt could not be constructed.
     #[error(transparent)]
     Prompt(#[from] PromptError),
@@ -274,6 +343,36 @@ pub enum AgentError {
         /// The serialization failure.
         message: Text,
     },
+}
+
+impl AgentError {
+    /// Token usage accumulated before the failure.
+    #[must_use]
+    pub fn usage(&self) -> Usage {
+        match self {
+            Self::Turn(error) => error.usage(),
+            Self::Output { usage, .. } => *usage,
+            Self::Prompt(_) | Self::Schema { .. } => Usage::default(),
+        }
+    }
+
+    /// Whether retrying the whole call may succeed.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Turn(error) => error.is_retryable(),
+            Self::Output { .. } | Self::Prompt(_) | Self::Schema { .. } => false,
+        }
+    }
+}
+
+impl From<StructuredOutputError> for AgentError {
+    fn from(source: StructuredOutputError) -> Self {
+        Self::Output {
+            source,
+            usage: Usage::default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -605,6 +704,126 @@ mod tests {
             }
         );
         assert_eq!(session.history().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn structured_turn_observed_reports_combined_usage_and_events() {
+        let provider = MockProvider::with_responses([
+            text_with_usage("not json", 1, 2),
+            text_with_usage(r#"{"city":"Paris","temperature_c":21.5}"#, 3, 4),
+        ]);
+        let agent = Agent::builder(Arc::new(provider), config()).build();
+        let context = RequestContext::new();
+        let mut session = TurnSession::in_memory();
+        let mut events = Vec::new();
+        let structured = agent
+            .run_turn_as_observed::<Weather>(call(&mut session, &context, "weather?"), |event| {
+                events.push(event)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(structured.value.city, "Paris");
+        assert_eq!(
+            structured.usage,
+            Usage {
+                input_tokens: 4,
+                output_tokens: 6,
+            }
+        );
+        let usage_events = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Usage { .. }))
+            .count();
+        assert_eq!(usage_events, 2);
+    }
+
+    #[tokio::test]
+    async fn structured_output_failure_carries_cumulative_usage() {
+        let provider = MockProvider::with_responses([
+            text_with_usage("not json", 1, 2),
+            text_with_usage("still not json", 3, 4),
+        ]);
+        let agent = Agent::builder(Arc::new(provider), config()).build();
+        let context = RequestContext::new();
+        let mut session = TurnSession::in_memory();
+        let error = agent
+            .run_turn_as::<Weather>(call(&mut session, &context, "weather?"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.usage(),
+            Usage {
+                input_tokens: 4,
+                output_tokens: 6,
+            }
+        );
+        assert!(matches!(
+            error,
+            AgentError::Output {
+                source: StructuredOutputError::InvalidJson { .. },
+                usage: Usage {
+                    input_tokens: 4,
+                    output_tokens: 6,
+                },
+            }
+        ));
+        assert!(!error.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn structured_refusal_preserves_first_turn_usage() {
+        let provider = MockProvider::with_responses([CompletionResponse {
+            content: vec![ContentBlock::Text {
+                text: Text::from("no"),
+            }],
+            stop_reason: StopReason::Refusal,
+            usage: Usage {
+                input_tokens: 5,
+                output_tokens: 6,
+            },
+        }]);
+        let agent = Agent::builder(Arc::new(provider), config()).build();
+        let context = RequestContext::new();
+        let mut session = TurnSession::in_memory();
+        let error = agent
+            .run_turn_as::<Weather>(call(&mut session, &context, "weather?"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            AgentError::Output {
+                source: StructuredOutputError::Refused,
+                usage: Usage {
+                    input_tokens: 5,
+                    output_tokens: 6,
+                },
+            }
+        ));
+    }
+
+    #[test]
+    fn agent_error_classifies_retryability_and_usage() {
+        let usage = Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+        };
+        let retryable = AgentError::from(TurnError::Stalled { after_ms: 1, usage });
+        assert!(retryable.is_retryable());
+        assert_eq!(retryable.usage(), usage);
+
+        let cancelled = AgentError::from(TurnError::Cancelled { usage });
+        assert!(!cancelled.is_retryable());
+        assert_eq!(cancelled.usage(), usage);
+
+        let output = AgentError::Output {
+            source: StructuredOutputError::Refused,
+            usage,
+        };
+        assert!(!output.is_retryable());
+        assert_eq!(output.usage(), usage);
     }
 
     #[tokio::test]

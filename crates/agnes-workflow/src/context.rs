@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use agnes_agent::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentFactory, Cancellation, KernelAgentFactory,
-    Prompt, RequestContext, StructuredOutputError, SubagentConfig, SystemOverride, TurnCall,
-    TurnError, TurnResult, TurnSession, drive_turn, repair_prompt, schema_for,
+    Prompt, RequestContext, SubagentConfig, SystemOverride, TurnCall, TurnError, TurnSession,
 };
 use agnes_provider::{ModelId, Provider, ProviderFactory, Usage};
 use futures_util::stream::{self, StreamExt};
@@ -302,10 +301,17 @@ impl WorkflowContext {
             let context = call.context();
             async move {
                 let mut session = TurnSession::in_memory();
-                let result =
-                    run_stream_capture(&agent, &mut session, &context, prompt, None, saw_tool)
-                        .await
-                        .map_err(AgentCallError::from)?;
+                let result = agent
+                    .run_turn_to_completion_observed(
+                        TurnCall {
+                            session: &mut session,
+                            context: &context,
+                            prompt,
+                            output_schema: None,
+                        },
+                        |event| record_tool_start(&saw_tool, &event),
+                    )
+                    .await?;
                 Ok((result.final_text.to_string(), result.usage))
             }
         };
@@ -333,44 +339,19 @@ impl WorkflowContext {
             let prompt = prompt.clone();
             let context = call.context();
             async move {
-                let schema = schema_for::<T>()?;
                 let mut session = TurnSession::in_memory();
-                let first = run_stream_capture(
-                    &agent,
-                    &mut session,
-                    &context,
-                    prompt,
-                    Some(&schema),
-                    Arc::clone(&saw_tool),
-                )
-                .await
-                .map_err(AgentCallError::from)?;
-                let first_usage = first.usage;
-                match first.parse::<T>() {
-                    Ok(value) => Ok((value, first_usage)),
-                    Err(StructuredOutputError::InvalidJson { message }) => {
-                        let repair =
-                            repair_prompt(message.as_str()).map_err(AgentCallError::from)?;
-                        let mut second = run_stream_capture(
-                            &agent,
-                            &mut session,
-                            &context,
-                            repair,
-                            Some(&schema),
-                            saw_tool,
-                        )
-                        .await
-                        .map_err(|error| {
-                            AgentCallError::from(error.with_added_usage(first_usage))
-                        })?;
-                        second.usage += first_usage;
-                        let value = second
-                            .parse::<T>()
-                            .map_err(|error| AgentCallError::from(AgentError::from(error)))?;
-                        Ok((value, second.usage))
-                    }
-                    Err(error) => Err(AgentCallError::from(AgentError::from(error))),
-                }
+                let structured = agent
+                    .run_turn_as_observed::<T>(
+                        TurnCall {
+                            session: &mut session,
+                            context: &context,
+                            prompt,
+                            output_schema: None,
+                        },
+                        |event| record_tool_start(&saw_tool, &event),
+                    )
+                    .await?;
+                Ok((structured.value, structured.usage))
             }
         };
         self.run_turn(&started, turn).await
@@ -503,12 +484,12 @@ impl WorkflowContext {
                 Ok(value) => return self.settle(started, Ok(value), failed_usage),
                 Err(error)
                     if attempt < max_attempts
-                        && is_retryable(&error)
+                        && error.is_retryable()
                         && !saw_tool.load(Ordering::SeqCst) =>
                 {
                     // Count what the failed attempt consumed before retrying,
                     // so the call's usage covers every attempt.
-                    failed_usage += error_usage(&error);
+                    failed_usage += error.usage();
                     let delay = self.retry_delay(started.seq, attempt);
                     self.record_retry(started, attempt, delay, &error);
                     if self.sleep(delay).await.is_err() {
@@ -617,7 +598,7 @@ impl WorkflowContext {
                     AgentStatus::Failed
                 };
                 let mut total = failed_usage;
-                total += error_usage(&error);
+                total += error.usage();
                 self.finish(started, status, total, Some(error.to_string()));
                 Err(error)
             }
@@ -744,37 +725,9 @@ impl WorkflowContext {
     }
 }
 
-async fn run_stream_capture<'a>(
-    agent: &'a Agent,
-    session: &'a mut TurnSession,
-    context: &'a RequestContext,
-    prompt: Prompt,
-    schema: Option<&'a serde_json::Value>,
-    saw_tool: Arc<AtomicBool>,
-) -> Result<TurnResult, TurnError> {
-    let mut stream = agent
-        .run_turn(TurnCall {
-            session,
-            context,
-            prompt,
-            output_schema: schema,
-        })
-        .await?;
-    drive_turn(&mut stream, |event| {
-        if matches!(event, AgentEvent::ToolStarted { .. }) {
-            saw_tool.store(true, Ordering::SeqCst);
-        }
-    })
-    .await
-}
-
-fn error_usage(error: &AgentCallError) -> Usage {
-    match error {
-        AgentCallError::Turn(error) | AgentCallError::Agent(AgentError::Turn(error)) => {
-            error.usage()
-        }
-        AgentCallError::RetriesExhausted { source, .. } => error_usage(source),
-        _ => Usage::default(),
+fn record_tool_start(saw_tool: &AtomicBool, event: &AgentEvent) {
+    if matches!(event, AgentEvent::ToolStarted { .. }) {
+        saw_tool.store(true, Ordering::SeqCst);
     }
 }
 
@@ -788,24 +741,6 @@ fn is_turn_deadline(error: &AgentCallError) -> bool {
         AgentCallError::Turn(TurnError::DeadlineExceeded { .. })
             | AgentCallError::Agent(AgentError::Turn(TurnError::DeadlineExceeded { .. }))
     )
-}
-
-fn is_retryable(error: &AgentCallError) -> bool {
-    match error {
-        AgentCallError::Timeout { .. } => true,
-        AgentCallError::Turn(error) | AgentCallError::Agent(AgentError::Turn(error)) => {
-            is_retryable_turn(error)
-        }
-        _ => false,
-    }
-}
-
-fn is_retryable_turn(error: &TurnError) -> bool {
-    match error {
-        TurnError::Stalled { .. } => true,
-        TurnError::Provider { source, .. } => source.is_retryable(),
-        _ => false,
-    }
 }
 
 impl fmt::Debug for WorkflowContext {
@@ -835,42 +770,74 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::{Value, json};
 
-    use super::{AgentOpts, WorkflowContext, is_retryable_turn};
+    use super::{AgentOpts, WorkflowContext};
     use crate::{AgentCallError, WorkflowLimits};
 
     #[test]
     fn retry_classification_matches_kernel_errors() {
-        use agnes_agent::{BudgetLimit, TurnError};
+        use agnes_agent::{AgentError, BudgetLimit, TurnError};
 
         let status = |code| ProviderError::Status {
             status: code,
             body: Text::from(""),
             retry_after: None,
         };
-        assert!(is_retryable_turn(&TurnError::Stalled {
-            after_ms: 1,
-            usage: Usage::default(),
-        }));
-        assert!(is_retryable_turn(&TurnError::Provider {
-            source: status(429),
-            usage: Usage::default(),
-        }));
+        assert!(
+            TurnError::Stalled {
+                after_ms: 1,
+                usage: Usage::default(),
+            }
+            .is_retryable()
+        );
+        assert!(
+            TurnError::Provider {
+                source: status(429),
+                usage: Usage::default(),
+            }
+            .is_retryable()
+        );
         // 501 is not retryable in the kernel's classification, even though it
         // is a 5xx, so the workflow must not widen the set.
-        assert!(!is_retryable_turn(&TurnError::Provider {
-            source: status(501),
-            usage: Usage::default(),
-        }));
-        assert!(!is_retryable_turn(&TurnError::Cancelled {
-            usage: Usage::default(),
-        }));
-        assert!(!is_retryable_turn(&TurnError::DeadlineExceeded {
-            usage: Usage::default(),
-        }));
-        assert!(!is_retryable_turn(&TurnError::BudgetExceeded {
-            limit: BudgetLimit::Tokens,
-            usage: Usage::default(),
-        }));
+        assert!(
+            !TurnError::Provider {
+                source: status(501),
+                usage: Usage::default(),
+            }
+            .is_retryable()
+        );
+        assert!(
+            !TurnError::Cancelled {
+                usage: Usage::default(),
+            }
+            .is_retryable()
+        );
+        assert!(
+            !TurnError::DeadlineExceeded {
+                usage: Usage::default(),
+            }
+            .is_retryable()
+        );
+        assert!(
+            !TurnError::BudgetExceeded {
+                limit: BudgetLimit::Tokens,
+                usage: Usage::default(),
+            }
+            .is_retryable()
+        );
+
+        assert!(
+            AgentError::from(TurnError::Stalled {
+                after_ms: 1,
+                usage: Usage::default(),
+            })
+            .is_retryable()
+        );
+        assert!(
+            !AgentError::from(TurnError::Cancelled {
+                usage: Usage::default(),
+            })
+            .is_retryable()
+        );
     }
 
     struct CancelTool;

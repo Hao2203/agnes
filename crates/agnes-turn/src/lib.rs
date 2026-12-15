@@ -516,6 +516,27 @@ impl TurnError {
         }
         self
     }
+
+    /// Whether retrying the whole operation may succeed.
+    ///
+    /// A stall or a retryable provider failure is retryable. Deadlines,
+    /// cancellations, budgets, truncation, store or context failures, and
+    /// incomplete streams are not.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Stalled { .. } => true,
+            Self::Provider { source, .. } => source.is_retryable(),
+            Self::TooManyIterations { .. }
+            | Self::Truncated { .. }
+            | Self::DeadlineExceeded { .. }
+            | Self::Cancelled { .. }
+            | Self::BudgetExceeded { .. }
+            | Self::Store { .. }
+            | Self::Context { .. }
+            | Self::Incomplete { .. } => false,
+        }
+    }
 }
 
 #[cfg(test)]
