@@ -120,29 +120,29 @@ impl Transcript {
     }
 
     /// Reduces the successful terminal result.
-    pub(crate) fn finished(&mut self, result: &TurnResult) -> Option<Output> {
+    pub(crate) fn finished(&mut self, result: &TurnResult) -> Output {
         self.streaming = None;
         if self.streamed {
-            Some(Output::Newline)
+            Output::Newline
         } else {
             let text = result.final_text.as_str().to_owned();
             self.entries.push(Entry::Assistant(text.clone()));
-            Some(Output::Final(text))
+            Output::Final(text)
         }
     }
 
     /// Reduces a terminal failure message.
-    pub(crate) fn failed(&mut self, message: &str) -> Option<Output> {
+    pub(crate) fn failed(&mut self, message: &str) -> Output {
         self.streaming = None;
         let line = format!("error: {message}");
         self.entries.push(Entry::Error(line.clone()));
-        Some(Output::StderrLine(line))
+        Output::StderrLine(line)
     }
 
     /// Reduces a host notice line.
-    pub(crate) fn notice(&mut self, message: String) -> Option<Output> {
+    pub(crate) fn notice(&mut self, message: String) -> Output {
         self.entries.push(Entry::Notice(message.clone()));
-        Some(Output::StderrLine(message))
+        Output::StderrLine(message)
     }
 }
 
@@ -175,7 +175,7 @@ mod tests {
 
         assert_eq!(first, Some(Output::Delta("hel".to_owned())));
         assert_eq!(second, Some(Output::Delta("lo".to_owned())));
-        assert_eq!(finished, Some(Output::Newline));
+        assert_eq!(finished, Output::Newline);
         assert_eq!(
             transcript.entries(),
             &[Entry::Assistant("hello".to_owned())]
@@ -187,7 +187,7 @@ mod tests {
         let mut transcript = Transcript::new();
         transcript.begin_turn();
         let output = transcript.finished(&result("hello"));
-        assert_eq!(output, Some(Output::Final("hello".to_owned())));
+        assert_eq!(output, Output::Final("hello".to_owned()));
         assert_eq!(
             transcript.entries(),
             &[Entry::Assistant("hello".to_owned())]
@@ -264,7 +264,7 @@ mod tests {
         transcript.begin_turn();
         assert_eq!(
             transcript.finished(&result("final")),
-            Some(Output::Final("final".to_owned()))
+            Output::Final("final".to_owned())
         );
         assert_eq!(
             transcript.entries(),
@@ -280,11 +280,11 @@ mod tests {
         let mut transcript = Transcript::new();
         assert_eq!(
             transcript.failed("provider error"),
-            Some(Output::StderrLine("error: provider error".to_owned()))
+            Output::StderrLine("error: provider error".to_owned())
         );
         assert_eq!(
             transcript.notice("turn cancelled".to_owned()),
-            Some(Output::StderrLine("turn cancelled".to_owned()))
+            Output::StderrLine("turn cancelled".to_owned())
         );
         assert_eq!(
             transcript.entries(),

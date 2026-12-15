@@ -521,20 +521,16 @@ async fn run_turn(
             }
         }
     } else {
-        loop {
-            tokio::select! {
-                outcome = drive_turn(&mut stream, |event| observer.event(event)) => {
-                    break outcome;
-                }
-                signal = tokio::signal::ctrl_c() => {
-                    signal.context("could not listen for Ctrl-C")?;
-                    cancellation.cancel();
-                    observer.notice("turn cancelled");
-                    // Drive the turn to its rollback before returning to the prompt.
-                    let _ = drive_turn(&mut stream, |event| observer.event(event)).await;
-                    observer.flush().await;
-                    return Ok(RunOutcome::Cancelled);
-                }
+        tokio::select! {
+            outcome = drive_turn(&mut stream, |event| observer.event(event)) => outcome,
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("could not listen for Ctrl-C")?;
+                cancellation.cancel();
+                observer.notice("turn cancelled");
+                // Drive the turn to its rollback before returning to the prompt.
+                let _ = drive_turn(&mut stream, |event| observer.event(event)).await;
+                observer.flush().await;
+                return Ok(RunOutcome::Cancelled);
             }
         }
     };

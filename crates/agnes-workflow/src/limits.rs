@@ -46,11 +46,11 @@ pub struct WorkflowLimits {
     /// Maximum wall-clock time for one attempt, if any.
     ///
     /// This is the workflow's sole wall-clock guard for a stuck attempt. A
-    /// timed-out attempt is dropped with [`AgentCallError::Timeout`], which is
+    /// timed-out attempt is dropped with [`crate::AgentCallError::Timeout`], which is
     /// retryable. It is independent of the turn engine's active-time
     /// `turn_timeout`: that timer is not injected into the subagent's
     /// [`RequestContext`](agnes_agent::RequestContext) as a deadline, and when
-    /// it fires the resulting [`TurnError::DeadlineExceeded`] is reported as-is
+    /// it fires the resulting [`crate::TurnError::DeadlineExceeded`] is reported as-is
     /// and is not retryable.
     ///
     /// This bounds a stuck turn; it is not a progress-based stall detector.

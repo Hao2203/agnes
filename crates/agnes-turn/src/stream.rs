@@ -41,6 +41,11 @@ pub type TurnStream<'a> =
 /// driving the stream to its terminal item so the session rolls back before
 /// reuse. The driver may be dropped and recreated between polls; the stream
 /// retains all state.
+///
+/// # Errors
+///
+/// Returns the stream's terminal [`TurnError`] when the turn fails, or
+/// [`TurnError::Incomplete`] when the stream ends without a terminal item.
 pub async fn drive_turn(
     stream: &mut TurnStream<'_>,
     mut on_event: impl FnMut(AgentEvent),
@@ -59,6 +64,11 @@ pub async fn drive_turn(
 /// Drives a turn stream to its terminal item, ignoring progress events.
 ///
 /// This is [`drive_turn`] with a no-op event callback.
+///
+/// # Errors
+///
+/// Returns the stream's terminal [`TurnError`] when the turn fails, or
+/// [`TurnError::Incomplete`] when the stream ends without a terminal item.
 pub async fn drain_turn(stream: &mut TurnStream<'_>) -> Result<TurnResult, TurnError> {
     drive_turn(stream, |_| {}).await
 }

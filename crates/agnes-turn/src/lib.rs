@@ -51,7 +51,7 @@ pub use summary::SummaryHistoryPolicy;
 ///
 /// Claude Code's `--max-turns` has no limit by default, so neither does the
 /// engine; hosts that need a guard set one with
-/// [`TurnEngine::with_max_iterations`].
+/// [`TurnSettingsBuilder::with_max_iterations`].
 pub const DEFAULT_MAX_ITERATIONS: Option<usize> = None;
 
 /// Default cap on one tool result, in bytes.

@@ -718,7 +718,7 @@ mod tests {
         let mut events = Vec::new();
         let structured = agent
             .run_turn_as_observed::<Weather>(call(&mut session, &context, "weather?"), |event| {
-                events.push(event)
+                events.push(event);
             })
             .await
             .unwrap();

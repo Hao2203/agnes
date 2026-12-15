@@ -225,13 +225,13 @@ async fn render_loop(
 async fn render_output<W, E>(
     out: &mut W,
     err: &mut E,
-    output: Option<Output>,
+    output: impl Into<Option<Output>>,
 ) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
-    match output {
+    match output.into() {
         None => Ok(()),
         Some(Output::Delta(text)) => {
             out.write_all(text.as_bytes()).await?;
