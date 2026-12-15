@@ -5,6 +5,7 @@ mod keys;
 mod observer;
 mod policy;
 mod provider;
+mod transcript;
 mod tui;
 mod workflows;
 

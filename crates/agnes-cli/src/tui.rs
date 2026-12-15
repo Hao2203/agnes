@@ -38,6 +38,7 @@ use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthChar;
 
 use crate::policy::{ApprovalView, Decision, Prompter};
+use crate::transcript::{Entry, Transcript};
 
 /// How long the terminal thread sleeps between checks for queued updates.
 const POLL: Duration = Duration::from_millis(30);
@@ -355,16 +356,6 @@ fn run_terminal(
     restore_terminal(&mut terminal);
 }
 
-/// One line of the transcript.
-#[derive(Debug)]
-enum Entry {
-    User(String),
-    Assistant(String),
-    Tool(String),
-    Notice(String),
-    Error(String),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ExitState {
     #[default]
@@ -471,16 +462,11 @@ impl Input {
 #[derive(Debug)]
 struct App {
     model: String,
-    entries: Vec<Entry>,
-    /// Index of the assistant entry the current stream is appending to.
-    streaming: Option<usize>,
-    /// Whether any assistant text streamed during the current turn.
-    streamed: bool,
+    transcript: Transcript,
     input: Input,
     running: bool,
     exit: ExitState,
     pending: VecDeque<Approval>,
-    input_tokens: u32,
     /// Lines scrolled back from the bottom; zero follows the end.
     scroll_back: u16,
 }
@@ -489,60 +475,29 @@ impl App {
     fn new(model: String) -> Self {
         Self {
             model,
-            entries: Vec::new(),
-            streaming: None,
-            streamed: false,
+            transcript: Transcript::new(),
             input: Input::default(),
             running: false,
             exit: ExitState::Idle,
             pending: VecDeque::new(),
-            input_tokens: 0,
             scroll_back: 0,
         }
     }
 
     fn apply(&mut self, event: UiEvent) {
         match event {
-            UiEvent::Agent(AgentEvent::AssistantDelta { text }) => {
-                if self.streaming.is_none() {
-                    self.entries.push(Entry::Assistant(String::new()));
-                    self.streaming = Some(self.entries.len() - 1);
-                }
-                if let Some(index) = self.streaming
-                    && let Some(Entry::Assistant(current)) = self.entries.get_mut(index)
-                {
-                    current.push_str(text.as_str());
-                }
-                self.streamed = true;
+            UiEvent::Agent(event) => {
+                let _ = self.transcript.event(event);
             }
-            UiEvent::Agent(AgentEvent::ToolStarted { name, .. }) => {
-                self.streaming = None;
-                self.entries.push(Entry::Tool(format!("→ {name}")));
-            }
-            UiEvent::Agent(AgentEvent::ToolFinished {
-                name,
-                is_error: true,
-                ..
-            }) => {
-                self.streaming = None;
-                self.entries.push(Entry::Tool(format!("✗ {name} failed")));
-            }
-            UiEvent::Agent(AgentEvent::Usage { usage }) => {
-                self.input_tokens = usage.input_tokens;
-            }
-            UiEvent::Agent(_) => {}
             UiEvent::Finished(result) => {
-                if !self.streamed {
-                    self.entries
-                        .push(Entry::Assistant(result.final_text.as_str().to_owned()));
-                }
-                self.streaming = None;
+                let _ = self.transcript.finished(&result);
             }
             UiEvent::Failed(message) => {
-                self.streaming = None;
-                self.entries.push(Entry::Error(format!("error: {message}")));
+                let _ = self.transcript.failed(&message);
             }
-            UiEvent::Notice(message) => self.entries.push(Entry::Notice(message)),
+            UiEvent::Notice(message) => {
+                let _ = self.transcript.notice(message);
+            }
             UiEvent::Approval { view, responder } => {
                 if self.exit == ExitState::Leaving {
                     let _ = responder.send(Decision::Deny);
@@ -552,7 +507,7 @@ impl App {
             }
             UiEvent::TurnEnded => {
                 self.running = false;
-                self.streaming = None;
+                self.transcript.end_turn();
                 // A question left over from a cancelled turn has no one
                 // waiting for it.
                 while let Some(approval) = self.pending.pop_front() {
@@ -647,17 +602,16 @@ impl App {
             "" => None,
             "/exit" | "/quit" => Some(self.leave()),
             "/help" => {
-                self.entries.push(Entry::Notice(
-                    "commands: /exit, /quit; Esc interrupts; PgUp/PgDn scroll".to_owned(),
-                ));
+                let _ = self
+                    .transcript
+                    .notice("commands: /exit, /quit; Esc interrupts; PgUp/PgDn scroll".to_owned());
                 None
             }
             prompt => {
                 self.disable_exit();
                 self.scroll_back = 0;
-                self.entries.push(Entry::User(prompt.to_owned()));
-                self.streaming = None;
-                self.streamed = false;
+                self.transcript.push_user(prompt.to_owned());
+                self.transcript.begin_turn();
                 self.running = true;
                 Some(UiCommand::Submit(prompt.to_owned()))
             }
@@ -704,8 +658,9 @@ impl App {
             Span::styled(format!("· {}", self.model), Style::new().fg(Color::White)),
         ]);
         frame.render_widget(Paragraph::new(left).style(bar), area);
-        let tokens = if self.input_tokens > 0 {
-            format!("{} in tok ", self.input_tokens)
+        let input_tokens = self.transcript.input_tokens();
+        let tokens = if input_tokens > 0 {
+            format!("{input_tokens} in tok ")
         } else {
             String::new()
         };
@@ -776,7 +731,7 @@ impl App {
 
     fn transcript_lines(&self) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        for entry in &self.entries {
+        for entry in self.transcript.entries() {
             let (prefix, style, text) = match entry {
                 Entry::User(text) => (
                     "> ",
@@ -868,8 +823,9 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::oneshot;
 
-    use super::{App, Decision, Entry, UiCommand, UiEvent};
+    use super::{App, Decision, UiCommand, UiEvent};
     use crate::policy::ApprovalView;
+    use crate::transcript::Entry;
 
     fn finished(text: &str) -> UiEvent {
         UiEvent::Finished(TurnResult {
@@ -904,7 +860,7 @@ mod tests {
         typing(&mut app, "hi");
         let command = app.on_key(key(KeyCode::Enter));
         assert!(matches!(command, Some(UiCommand::Submit(ref text)) if text == "hi"));
-        assert!(matches!(app.entries[0], Entry::User(ref text) if text == "hi"));
+        assert!(matches!(app.transcript.entries()[0], Entry::User(ref text) if text == "hi"));
         assert!(app.running);
     }
 
@@ -994,15 +950,19 @@ mod tests {
             text: Text::from("lo"),
         }));
         app.apply(finished("hello"));
-        assert_eq!(app.entries.len(), 1);
-        assert!(matches!(app.entries[0], Entry::Assistant(ref text) if text == "hello"));
+        assert_eq!(app.transcript.entries().len(), 1);
+        assert!(
+            matches!(app.transcript.entries()[0], Entry::Assistant(ref text) if text == "hello")
+        );
     }
 
     #[test]
     fn a_result_without_deltas_is_shown() {
         let mut app = App::new("mock".to_owned());
         app.apply(finished("hello"));
-        assert!(matches!(app.entries[0], Entry::Assistant(ref text) if text == "hello"));
+        assert!(
+            matches!(app.transcript.entries()[0], Entry::Assistant(ref text) if text == "hello")
+        );
     }
 
     #[test]
@@ -1010,7 +970,7 @@ mod tests {
         let mut app = App::new("mock".to_owned());
         app.apply(UiEvent::Failed("provider error".to_owned()));
         assert!(
-            matches!(app.entries[0], Entry::Error(ref text) if text == "error: provider error")
+            matches!(app.transcript.entries()[0], Entry::Error(ref text) if text == "error: provider error")
         );
     }
 }

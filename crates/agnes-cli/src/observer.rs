@@ -1,16 +1,18 @@
 //! Rendering turn stream items to the terminal without blocking the turn task.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use agnes_agent::{AgentEvent, TurnError, TurnResult, Usage};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::OutputFormat;
+use crate::transcript::{Output, Transcript};
 use crate::tui::UiObserver;
 
 enum SinkItem {
+    BeginTurn,
     Event(AgentEvent),
     Finished(TurnResult),
     Failed { message: String, usage: Usage },
@@ -25,7 +27,6 @@ enum SinkItem {
 #[derive(Clone, Debug)]
 pub(crate) struct CliObserver {
     sender: mpsc::UnboundedSender<SinkItem>,
-    saw_delta: Arc<AtomicBool>,
     input_tokens: Arc<AtomicU32>,
 }
 
@@ -100,19 +101,17 @@ impl CliObserver {
     /// Starts the rendering task for `format`.
     pub(crate) fn spawn(format: OutputFormat) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let saw_delta = Arc::new(AtomicBool::new(false));
         let input_tokens = Arc::new(AtomicU32::new(0));
-        tokio::spawn(render_loop(receiver, format, Arc::clone(&saw_delta)));
+        tokio::spawn(render_loop(receiver, format, Arc::clone(&input_tokens)));
         Self {
             sender,
-            saw_delta,
             input_tokens,
         }
     }
 
-    /// Clears the per-turn "streamed text" flag.
+    /// Queues the start of a new turn.
     pub(crate) fn begin_turn(&self) {
-        self.saw_delta.store(false, Ordering::Relaxed);
+        let _ = self.sender.send(SinkItem::BeginTurn);
     }
 
     /// The input-token count reported by the most recent provider response.
@@ -125,18 +124,8 @@ impl CliObserver {
         let _ = self.sender.send(SinkItem::Notice(message.into()));
     }
 
-    /// Records streamed-text state and queues one progress event.
+    /// Queues one progress event.
     pub(crate) fn event(&self, event: AgentEvent) {
-        match &event {
-            AgentEvent::AssistantDelta { .. } => {
-                self.saw_delta.store(true, Ordering::Relaxed);
-            }
-            AgentEvent::Usage { usage } => {
-                self.input_tokens
-                    .store(usage.input_tokens, Ordering::Relaxed);
-            }
-            _ => {}
-        }
         let _ = self.sender.send(SinkItem::Event(event));
     }
 
@@ -165,22 +154,58 @@ impl CliObserver {
 async fn render_loop(
     mut receiver: mpsc::UnboundedReceiver<SinkItem>,
     format: OutputFormat,
-    saw_delta: Arc<AtomicBool>,
+    input_tokens: Arc<AtomicU32>,
 ) {
     let mut out = tokio::io::stdout();
     let mut err = tokio::io::stderr();
+    let mut transcript = Transcript::new();
     while let Some(item) = receiver.recv().await {
         let result = match item {
+            SinkItem::BeginTurn => {
+                transcript.begin_turn();
+                Ok(())
+            }
             SinkItem::Event(event) => {
-                render_event(&mut out, &mut err, format, &saw_delta, &event).await
+                let raw = match format {
+                    OutputFormat::StreamJson => encode_event(&event),
+                    OutputFormat::Text | OutputFormat::Json => None,
+                };
+                let output = transcript.event(event);
+                input_tokens.store(transcript.input_tokens(), Ordering::Relaxed);
+                match format {
+                    OutputFormat::StreamJson => write_optional_line(&mut out, raw).await,
+                    OutputFormat::Text => render_output(&mut out, &mut err, output).await,
+                    OutputFormat::Json => Ok(()),
+                }
             }
             SinkItem::Finished(result) => {
-                render_finished(&mut out, &mut err, format, &saw_delta, &result).await
+                let raw = match format {
+                    OutputFormat::StreamJson => encode_finished(&result),
+                    OutputFormat::Text | OutputFormat::Json => None,
+                };
+                let output = transcript.finished(&result);
+                match format {
+                    OutputFormat::StreamJson => write_optional_line(&mut out, raw).await,
+                    OutputFormat::Text => render_output(&mut out, &mut err, output).await,
+                    OutputFormat::Json => Ok(()),
+                }
             }
             SinkItem::Failed { message, usage } => {
-                render_failure(&mut out, &mut err, format, &message, usage).await
+                let raw = match format {
+                    OutputFormat::StreamJson => encode_failure(&message, usage),
+                    OutputFormat::Text | OutputFormat::Json => None,
+                };
+                let output = transcript.failed(&message);
+                match format {
+                    OutputFormat::StreamJson => write_optional_line(&mut out, raw).await,
+                    OutputFormat::Text => render_output(&mut out, &mut err, output).await,
+                    OutputFormat::Json => Ok(()),
+                }
             }
-            SinkItem::Notice(message) => write_line(&mut err, &message).await,
+            SinkItem::Notice(message) => {
+                let output = transcript.notice(message);
+                render_output(&mut out, &mut err, output).await
+            }
             SinkItem::Flush(done) => {
                 let result = async {
                     out.flush().await?;
@@ -197,88 +222,41 @@ async fn render_loop(
     }
 }
 
-async fn render_event<W, E>(
+async fn render_output<W, E>(
     out: &mut W,
     err: &mut E,
-    format: OutputFormat,
-    saw_delta: &AtomicBool,
-    event: &AgentEvent,
+    output: Option<Output>,
 ) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
-    match format {
-        OutputFormat::Json => Ok(()),
-        OutputFormat::StreamJson => match encode_event(event) {
-            Some(line) => write_line(out, &line).await,
-            None => Ok(()),
-        },
-        OutputFormat::Text => match event {
-            AgentEvent::AssistantDelta { text } => {
-                saw_delta.store(true, Ordering::Relaxed);
-                out.write_all(text.as_str().as_bytes()).await?;
-                out.flush().await
-            }
-            AgentEvent::ToolStarted { name, .. } => write_line(err, &format!("→ {name}")).await,
-            AgentEvent::ToolFinished {
-                name,
-                is_error: true,
-                ..
-            } => write_line(err, &format!("✗ {name} failed")).await,
-            _ => Ok(()),
-        },
-    }
-}
-
-async fn render_finished<W, E>(
-    out: &mut W,
-    err: &mut E,
-    format: OutputFormat,
-    saw_delta: &AtomicBool,
-    result: &TurnResult,
-) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-    E: AsyncWrite + Unpin,
-{
-    let _ = err;
-    match format {
-        OutputFormat::Json => Ok(()),
-        OutputFormat::StreamJson => match encode_finished(result) {
-            Some(line) => write_line(out, &line).await,
-            None => Ok(()),
-        },
-        OutputFormat::Text => {
-            if saw_delta.load(Ordering::Relaxed) {
-                out.write_all(b"\n").await?;
-            } else {
-                out.write_all(result.final_text.as_str().as_bytes()).await?;
-                out.write_all(b"\n").await?;
-            }
+    match output {
+        None => Ok(()),
+        Some(Output::Delta(text)) => {
+            out.write_all(text.as_bytes()).await?;
+            out.flush().await
+        }
+        Some(Output::StderrLine(line)) => write_line(err, &line).await,
+        Some(Output::Final(text)) => {
+            out.write_all(text.as_bytes()).await?;
+            out.write_all(b"\n").await?;
+            out.flush().await
+        }
+        Some(Output::Newline) => {
+            out.write_all(b"\n").await?;
             out.flush().await
         }
     }
 }
 
-async fn render_failure<W, E>(
-    out: &mut W,
-    err: &mut E,
-    format: OutputFormat,
-    message: &str,
-    usage: Usage,
-) -> std::io::Result<()>
+async fn write_optional_line<W>(writer: &mut W, line: Option<String>) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
-    E: AsyncWrite + Unpin,
 {
-    match format {
-        OutputFormat::Json => Ok(()),
-        OutputFormat::StreamJson => match encode_failure(message, usage) {
-            Some(line) => write_line(out, &line).await,
-            None => Ok(()),
-        },
-        OutputFormat::Text => write_line(err, &format!("error: {message}")).await,
+    match line {
+        Some(line) => write_line(writer, &line).await,
+        None => Ok(()),
     }
 }
 
