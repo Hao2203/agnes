@@ -325,7 +325,7 @@ impl fmt::Debug for TurnSettingsBuilder {
 #[derive(Debug, Error)]
 pub enum SettingsError {
     /// The output token budget must be positive.
-    #[error("max_output must be greater than zero")]
+    #[error("The max_output value must be greater than zero.")]
     InvalidMaxOutput,
 }
 

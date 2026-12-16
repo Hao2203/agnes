@@ -457,7 +457,7 @@ impl Provider for FailAfterToolProvider {
             return Ok(response);
         }
         Err(ProviderError::Transport {
-            message: Text::from("connection reset"),
+            source: Box::new(std::io::Error::other("connection reset")),
         })
     }
 
@@ -577,7 +577,7 @@ impl Provider for CompactingProvider {
         match self.responses.lock().unwrap().pop_front() {
             Some(response) => Ok(response),
             None if self.fail_when_empty => Err(ProviderError::Transport {
-                message: Text::from("offline"),
+                source: Box::new(std::io::Error::other("offline")),
             }),
             None => panic!("the provider ran out of scripted responses"),
         }

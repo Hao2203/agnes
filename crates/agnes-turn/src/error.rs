@@ -1,7 +1,6 @@
 //! Failures that abort a turn and failures that parse a structured result.
 
 use agnes_history::EventLogError;
-use agnes_message::Text;
 use agnes_provider::{ProviderError, Usage};
 use thiserror::Error;
 
@@ -13,16 +12,17 @@ use crate::turn::BudgetLimit;
 #[derive(Debug, Error)]
 pub enum StructuredOutputError {
     /// The model declined the request.
-    #[error("model refused the request")]
+    #[error("The model refused the request.")]
     Refused,
     /// The output token budget was exhausted before the JSON was complete.
-    #[error("output was truncated by max_tokens")]
+    #[error("The output was truncated by max_tokens.")]
     Truncated,
-    /// The final text was not JSON of the requested shape.
-    #[error("model output did not match the schema: {message}")]
+    /// The final text was not valid JSON.
+    #[error("The model output is not valid JSON.")]
     InvalidJson {
         /// The decoding failure.
-        message: Text,
+        #[source]
+        source: serde_json::Error,
     },
 }
 
@@ -34,7 +34,7 @@ pub enum StructuredOutputError {
 #[derive(Debug, Error)]
 pub enum TurnError {
     /// The provider could not complete the request.
-    #[error("provider error: {source}")]
+    #[error("The provider request failed.")]
     Provider {
         /// The underlying provider failure.
         #[source]
@@ -43,7 +43,7 @@ pub enum TurnError {
         usage: Usage,
     },
     /// A streamed response made no progress within the configured timeout.
-    #[error("provider stream made no progress for {after_ms} ms")]
+    #[error("The provider stream made no progress for {after_ms} ms.")]
     Stalled {
         /// The configured stall timeout in milliseconds.
         after_ms: u64,
@@ -51,7 +51,7 @@ pub enum TurnError {
         usage: Usage,
     },
     /// The model kept requesting tools without finishing.
-    #[error("gave up after {limit} model round trips without a final answer")]
+    #[error("The model did not produce a final answer after {limit} round trips.")]
     TooManyIterations {
         /// The configured round-trip cap.
         limit: usize,
@@ -60,25 +60,25 @@ pub enum TurnError {
     },
     /// The model reached the per-response token budget before finishing a
     /// plain-text answer.
-    #[error("output was truncated by max_tokens")]
+    #[error("The output was truncated by max_tokens.")]
     Truncated {
         /// Tokens consumed before the truncation.
         usage: Usage,
     },
     /// The turn deadline expired before the turn finished.
-    #[error("turn deadline exceeded")]
+    #[error("The turn deadline was exceeded.")]
     DeadlineExceeded {
         /// Tokens consumed before the deadline.
         usage: Usage,
     },
     /// The caller cancelled the turn.
-    #[error("turn was cancelled")]
+    #[error("The turn was cancelled.")]
     Cancelled {
         /// Tokens consumed before cancellation.
         usage: Usage,
     },
     /// A turn budget was exhausted.
-    #[error("turn budget exceeded: {limit:?}")]
+    #[error("The turn budget for {limit} was exceeded.")]
     BudgetExceeded {
         /// Which budget ran out.
         limit: BudgetLimit,
@@ -86,7 +86,7 @@ pub enum TurnError {
         usage: Usage,
     },
     /// The event log could not be written or read.
-    #[error("event store error: {source}")]
+    #[error("The event store failed.")]
     Store {
         /// The underlying store failure.
         #[source]
@@ -95,7 +95,7 @@ pub enum TurnError {
         usage: Usage,
     },
     /// The context policy could not materialize a read model.
-    #[error("context error: {source}")]
+    #[error("The context update failed.")]
     Context {
         /// The underlying policy or store failure.
         #[source]
@@ -104,7 +104,7 @@ pub enum TurnError {
         usage: Usage,
     },
     /// A turn stream ended without a terminal result or error.
-    #[error("turn stream ended without a result")]
+    #[error("The turn stream ended without a result.")]
     Incomplete {
         /// Tokens consumed before the stream ended.
         usage: Usage,
@@ -169,5 +169,27 @@ impl TurnError {
             | Self::Context { .. }
             | Self::Incomplete { .. } => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use agnes_provider::{ProviderError, Usage};
+
+    use super::TurnError;
+
+    #[test]
+    fn display_omits_the_source_and_source_keeps_it() {
+        let error = TurnError::Provider {
+            source: ProviderError::Transport {
+                source: Box::new(std::io::Error::other("offline")),
+            },
+            usage: Usage::default(),
+        };
+        assert_eq!(error.to_string(), "The provider request failed.");
+        assert!(!error.to_string().contains("offline"));
+        assert!(error.source().is_some());
     }
 }

@@ -102,10 +102,10 @@ impl<'de> Deserialize<'de> for ToolId {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ToolIdError {
     /// The identifier was empty.
-    #[error("tool id is empty")]
+    #[error("The tool id is empty.")]
     Empty,
     /// The identifier exceeded [`ToolId::MAX_LEN`].
-    #[error("tool id is {len} bytes, maximum is {max}")]
+    #[error("The tool id is {len} bytes, above the maximum of {max} bytes.")]
     TooLong {
         /// Maximum accepted length.
         max: usize,
@@ -113,7 +113,7 @@ pub enum ToolIdError {
         len: usize,
     },
     /// The identifier contained a non-graphic character.
-    #[error("tool id contains invalid character {ch:?} at byte {index}")]
+    #[error("The tool id contains invalid character {ch:?} at byte {index}.")]
     InvalidChar {
         /// The offending character.
         ch: char,

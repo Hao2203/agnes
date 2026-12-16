@@ -95,9 +95,7 @@ impl Tool for Bash {
         let BashInput {
             command,
             timeout_ms,
-        } = serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
-            message: Text::from(error.to_string()),
-        })?;
+        } = super::decode_input(input)?;
         if command.trim().is_empty() {
             return Err(ToolError::InvalidInput {
                 message: Text::from("command must not be empty"),

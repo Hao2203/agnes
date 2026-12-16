@@ -82,9 +82,7 @@ impl Tool for Read {
             path,
             offset,
             limit,
-        } = serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
-            message: Text::from(error.to_string()),
-        })?;
+        } = super::decode_input(input)?;
         let offset = offset.unwrap_or(1);
         if offset == 0 {
             return Err(ToolError::InvalidInput {
@@ -111,8 +109,9 @@ impl Tool for Read {
         let bytes = tokio::fs::read(&resolved)
             .await
             .map_err(|error| io_error(&display_path, error))?;
-        let content = String::from_utf8(bytes).map_err(|error| ToolError::InvalidInput {
-            message: Text::from(format!("{display_path} is not valid UTF-8: {error}")),
+        let content = String::from_utf8(bytes).map_err(|source| ToolError::NotUtf8 {
+            path: display_path,
+            source,
         })?;
 
         let mut buffer = String::new();

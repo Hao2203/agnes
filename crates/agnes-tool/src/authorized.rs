@@ -50,13 +50,13 @@ impl fmt::Debug for AuthorizedCall {
 #[derive(Debug, Error)]
 pub enum AuthorizeError {
     /// No tool with this name is registered.
-    #[error("unknown tool `{name}`")]
+    #[error("The tool `{name}` is unknown.")]
     UnknownTool {
         /// The requested name.
         name: ToolName,
     },
     /// The approval policy denied the call.
-    #[error("permission denied: {reason}")]
+    #[error("Permission was denied: {reason}.")]
     Denied {
         /// Why the policy denied it.
         reason: Text,

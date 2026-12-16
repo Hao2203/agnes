@@ -1,3 +1,5 @@
+use std::error::Error as StdError;
+
 use agnes_message::Text;
 use thiserror::Error;
 
@@ -8,7 +10,7 @@ use crate::skill_name::{SkillName, SkillNameError};
 #[derive(Debug, Error)]
 pub enum SkillError {
     /// Reading a path failed.
-    #[error("failed to access {location}: {source}")]
+    #[error("The skill at {location} could not be accessed.")]
     Io {
         /// Path or source label involved.
         location: Text,
@@ -17,61 +19,61 @@ pub enum SkillError {
         source: std::io::Error,
     },
     /// The skill file was not valid UTF-8.
-    #[error("{location} is not valid UTF-8: {source}")]
+    #[error("The skill at {location} is not valid UTF-8.")]
     NotUtf8 {
         /// Path or source label involved.
         location: Text,
         /// The decoding failure.
         #[source]
-        source: anyhow::Error,
+        source: std::string::FromUtf8Error,
     },
     /// The path was neither a file nor a directory.
-    #[error("{location} is not a file or directory")]
+    #[error("The skill path {location} is not a file or directory.")]
     NotAFileOrDirectory {
         /// Path involved.
         location: Text,
     },
     /// A skill directory did not contain `SKILL.md`.
-    #[error("{location} contains no SKILL.md")]
+    #[error("The skill directory {location} contains no SKILL.md.")]
     MissingSkillFile {
         /// Directory involved.
         location: Text,
     },
     /// The file did not start with a `---` frontmatter block.
-    #[error("{location} has no `---` frontmatter block")]
+    #[error("The skill at {location} has no `---` frontmatter block.")]
     MissingFrontmatter {
         /// Path or source label involved.
         location: Text,
     },
     /// The frontmatter block never closed.
-    #[error("{location} has an unterminated frontmatter block")]
+    #[error("The skill at {location} has an unterminated frontmatter block.")]
     UnterminatedFrontmatter {
         /// Path or source label involved.
         location: Text,
     },
     /// The frontmatter was not valid YAML for the expected fields.
-    #[error("invalid frontmatter in {location}: {source}")]
+    #[error("The frontmatter in {location} is invalid.")]
     MalformedFrontmatter {
         /// Path or source label involved.
         location: Text,
         /// The deserialization failure.
         #[source]
-        source: anyhow::Error,
+        source: Box<dyn StdError + Send + Sync>,
     },
     /// The frontmatter omitted a `name` and no path name was available.
-    #[error("missing name in {location}")]
+    #[error("The skill at {location} is missing a name.")]
     MissingName {
         /// Path or source label involved.
         location: Text,
     },
     /// The frontmatter omitted a `description`, or it was blank.
-    #[error("missing description in {location}")]
+    #[error("The skill at {location} is missing a description.")]
     MissingDescription {
         /// Path or source label involved.
         location: Text,
     },
     /// The description exceeded the accepted size.
-    #[error("description in {location} is {len} bytes, maximum is {max}")]
+    #[error("The description in {location} is {len} bytes, above the maximum of {max} bytes.")]
     DescriptionTooLong {
         /// Path or source label involved.
         location: Text,
@@ -81,13 +83,13 @@ pub enum SkillError {
         len: usize,
     },
     /// The Markdown body was blank.
-    #[error("skill body in {location} is empty")]
+    #[error("The skill body in {location} is empty.")]
     EmptyBody {
         /// Path or source label involved.
         location: Text,
     },
     /// The skill file exceeded the accepted size.
-    #[error("{location} is larger than the {limit} byte limit")]
+    #[error("The skill at {location} is larger than the {limit} byte limit.")]
     TooLarge {
         /// Path involved.
         location: Text,
@@ -95,7 +97,7 @@ pub enum SkillError {
         limit: usize,
     },
     /// The declared name was not a valid [`SkillName`].
-    #[error("invalid skill name {name:?}: {source}")]
+    #[error("The skill name {name:?} is invalid.")]
     InvalidName {
         /// The offending name.
         name: Text,
@@ -104,7 +106,7 @@ pub enum SkillError {
         source: SkillNameError,
     },
     /// The declared name did not match the directory or file name.
-    #[error("skill name {declared} does not match its directory or file name {directory:?}")]
+    #[error("The skill name {declared} does not match its directory or file name {directory:?}.")]
     NameMismatch {
         /// The name declared in the frontmatter.
         declared: SkillName,
@@ -118,7 +120,7 @@ pub enum SkillError {
 #[derive(Debug, Error)]
 pub enum SkillSetError {
     /// Two skills share the same name.
-    #[error("duplicate skill name `{name}`")]
+    #[error("The skill name `{name}` is duplicated.")]
     DuplicateName {
         /// The repeated name.
         name: SkillName,
@@ -130,7 +132,7 @@ pub enum SkillSetError {
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
     /// A skill root directory could not be read.
-    #[error("failed to read directory {path}: {source}")]
+    #[error("The skill root directory {path} could not be read.")]
     ReadDir {
         /// Directory involved.
         path: Text,
@@ -144,4 +146,29 @@ pub enum DiscoveryError {
     /// The discovered names were not unique.
     #[error(transparent)]
     Set(#[from] SkillSetError),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use agnes_message::Text;
+
+    use super::SkillError;
+
+    #[test]
+    fn display_omits_the_source_and_source_keeps_it() {
+        let error = SkillError::Io {
+            location: Text::from("demo/SKILL.md"),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "The skill at demo/SKILL.md could not be accessed."
+        );
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some("missing")
+        );
+    }
 }

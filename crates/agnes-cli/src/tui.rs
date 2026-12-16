@@ -164,7 +164,7 @@ pub(crate) async fn run(
     mut commands: UnboundedReceiver<UiCommand>,
 ) -> Result<()> {
     let quit = Arc::new(AtomicBool::new(false));
-    let terminal = setup_terminal().context("could not start the terminal UI")?;
+    let terminal = setup_terminal().context("Could not start the terminal UI.")?;
     let ui_thread = std::thread::Builder::new()
         .name("agnes-tui".to_owned())
         .spawn({
@@ -172,7 +172,7 @@ pub(crate) async fn run(
             let commands = ui.commands.clone();
             move || run_terminal(terminal, events, &commands, &quit, model)
         })
-        .context("could not start the terminal UI thread")?;
+        .context("Could not start the terminal UI thread.")?;
 
     let mut outcome = Ok(());
     loop {
@@ -197,7 +197,7 @@ pub(crate) async fn run(
     quit.store(true, Ordering::Relaxed);
     if ui_thread.join().is_err() {
         outcome = Err(anyhow::anyhow!(
-            "the terminal UI thread stopped unexpectedly"
+            "The terminal UI thread stopped unexpectedly."
         ));
     }
     outcome

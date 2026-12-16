@@ -98,10 +98,10 @@ impl<'de> Deserialize<'de> for ModelId {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ModelIdError {
     /// The identifier was empty.
-    #[error("model id is empty")]
+    #[error("The model id is empty.")]
     Empty,
     /// The identifier exceeded [`ModelId::MAX_LEN`].
-    #[error("model id is {len} bytes, maximum is {max}")]
+    #[error("The model id is {len} bytes, above the maximum of {max} bytes.")]
     TooLong {
         /// Maximum accepted length.
         max: usize,
@@ -109,7 +109,7 @@ pub enum ModelIdError {
         len: usize,
     },
     /// The identifier contained whitespace or a control character.
-    #[error("model id contains invalid character {ch:?} at byte {index}")]
+    #[error("The model id contains invalid character {ch:?} at byte {index}.")]
     InvalidChar {
         /// The offending character.
         ch: char,

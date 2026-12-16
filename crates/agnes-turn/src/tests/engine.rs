@@ -275,6 +275,13 @@ async fn a_failed_turn_reports_usage_and_rolls_back_history() {
             ..
         }
     ));
+    match &stored.last().unwrap().event {
+        Event::TurnAborted { reason, .. } => {
+            let reason = reason.as_ref().expect("the abort carries a detail");
+            assert!(reason.as_str().contains("connection reset"));
+        }
+        other => panic!("unexpected last event: {other:?}"),
+    }
     assert!(
         events
             .iter()

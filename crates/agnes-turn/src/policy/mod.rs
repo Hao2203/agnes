@@ -399,30 +399,49 @@ impl HistoryPolicyHandle {
 #[derive(Debug, Error)]
 pub enum ContextError {
     /// Reading the event log failed.
-    #[error("event log failed: {message}")]
+    #[error("The event log failed.")]
     Store {
-        /// Description of the problem.
-        message: Text,
+        /// The underlying store failure.
+        #[source]
+        source: EventLogError,
     },
     /// The policy returned an invalid projection.
-    #[error("invalid context projection: {message}")]
+    #[error("The context projection is invalid: {message}.")]
     InvalidProjection {
         /// Description of the problem.
         message: Text,
     },
     /// The policy itself failed.
-    #[error("context policy failed: {message}")]
+    #[error("The context policy failed: {message}.")]
     Policy {
         /// Description of the problem.
         message: Text,
     },
+    /// The summarizer failed.
+    #[error("The summarizer failed.")]
+    Summarizer {
+        /// The underlying summarizer failure.
+        #[source]
+        source: crate::summarizer::SummarizeError,
+    },
+    /// The compaction checkpoint could not be encoded.
+    #[error("The compaction checkpoint could not be encoded.")]
+    Encode {
+        /// The serialization failure.
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
 impl From<EventLogError> for ContextError {
-    fn from(error: EventLogError) -> Self {
-        Self::Store {
-            message: Text::from(error.to_string()),
-        }
+    fn from(source: EventLogError) -> Self {
+        Self::Store { source }
+    }
+}
+
+impl From<crate::summarizer::SummarizeError> for ContextError {
+    fn from(source: crate::summarizer::SummarizeError) -> Self {
+        Self::Summarizer { source }
     }
 }
 

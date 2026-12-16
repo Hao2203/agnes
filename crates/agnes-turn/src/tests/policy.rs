@@ -600,9 +600,7 @@ impl HistoryPolicy for BeforeRequestUsagePolicy {
                 idempotency_key: "before-request",
             })
             .await
-            .map_err(|error| ContextError::Policy {
-                message: Text::from(error.to_string()),
-            })?;
+            .map_err(ContextError::from)?;
         let latest = reader.latest_seq().await?;
         let mut projection = projection_from_history(history, latest);
         projection.usage = summary.usage;
@@ -1293,9 +1291,8 @@ impl HistoryPolicy for CustomCheckpointPolicy {
             superseded: superseded.clone(),
             replacements,
         };
-        let payload = serde_json::to_value(&checkpoint).map_err(|error| ContextError::Policy {
-            message: Text::from(error.to_string()),
-        })?;
+        let payload =
+            serde_json::to_value(&checkpoint).map_err(|source| ContextError::Encode { source })?;
         let entries = history
             .entries()
             .iter()

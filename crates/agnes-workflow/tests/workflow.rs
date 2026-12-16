@@ -65,7 +65,7 @@ impl Provider for EchoProvider {
         let value = prompt_text(&request);
         if value == "fail" {
             return Err(ProviderError::Transport {
-                message: Text::from("boom"),
+                source: Box::new(std::io::Error::other("boom")),
             });
         }
         Ok(text_response(value, self.usage))
@@ -256,7 +256,7 @@ impl Provider for FlakyProvider {
         if self.remaining_failures.load(Ordering::SeqCst) > 0 {
             self.remaining_failures.fetch_sub(1, Ordering::SeqCst);
             return Err(ProviderError::Transport {
-                message: Text::from("flaky"),
+                source: Box::new(std::io::Error::other("flaky")),
             });
         }
         let value = self
@@ -972,7 +972,7 @@ async fn the_agent_budget_rejects_later_calls() {
     }
     let (seq, error) = rejection.expect("the rejection is reported as an event");
     assert_eq!(seq, 2);
-    assert!(error.contains("at most 1 agent calls"));
+    assert!(error.contains("AgentBudgetExceeded"));
 }
 
 #[tokio::test]
@@ -1112,7 +1112,7 @@ async fn a_queued_call_rechecks_the_token_budget() {
         .find(|event| matches!(event, WorkflowEvent::AgentRejected { .. }));
     match rejection {
         Some(WorkflowEvent::AgentRejected { error, .. }) => {
-            assert!(error.contains("token budget"));
+            assert!(error.contains("TokenBudgetExceeded"));
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -1233,7 +1233,7 @@ impl Provider for ToolThenFailProvider {
             });
         }
         Err(ProviderError::Transport {
-            message: Text::from("connection reset"),
+            source: Box::new(std::io::Error::other("connection reset")),
         })
     }
 
@@ -1333,7 +1333,7 @@ impl Provider for FreshSessionProvider {
             .push(request.messages.iter().count());
         if call == 0 {
             Err(ProviderError::Transport {
-                message: Text::from("connection reset"),
+                source: Box::new(std::io::Error::other("connection reset")),
             })
         } else {
             Ok(text_response("done", Usage::default()))

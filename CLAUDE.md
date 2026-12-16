@@ -42,6 +42,12 @@ CI（`.github/workflows/ci.yml`）会执行 fmt 检查、带 `-D warnings` 的 c
 - **`agnes-workflow-preset`**：本仓库的预设工作流，以及显式的 `register_all(&mut WorkflowRegistry)` 入口。内置 `review-files`；新预设加在这里。
 - **`agnes-cli`**：组合根。`main.rs` 用 `AgentConfig::builder()` + `Agent::builder(provider, config)` 组装 provider、工具、审批策略、layer 与 `Agent`，宿主持有 `TurnSession::in_memory()`，并用 `drive_turn` 驱动流，取消时由宿主发 `Cancellation` 后继续驱动到终态；`workflows.rs` 持有 `WorkflowRunner`（经 `Arc<dyn AgentFactory>` 创建子代理，CLI factory 用 `TapLayer` 把子代理事件转发给主渲染器，工作流子命令静默）和主 agent 的 `Workflow` 工具（仅在 `--workflows` 时注册）；`config.rs` 持有分层配置；`provider.rs` 把环境映射到后端；`policy.rs` 的 `CliApprovalPolicy` 按 `ToolAccess` 实现权限模式，经 `Prompter` 询问（终端 UI 或 stdin）并在提示中显示工具描述与访问级别；`transcript.rs` 是与 ratatui/IO 无关的纯转录归约器（条目、流式文本标志、最新 input_tokens），统一助手增量、工具行、失败/提示行与无增量终态正文回退；`observer.rs` 是文本/stream-json adapter，文本输出把归约结果写 stdout/stderr，stream-json 保留 `AgentEvent` 行加终态 `{"type":"finished",...}` 或 `{"type":"error",...}` 行的原始编码。交互式 text 会话默认使用 `tui.rs` 的 ratatui 全屏界面（转录区、输入行、状态栏）：App 只保留输入、审批、退出、滚动状态并渲染归约条目，turn 事件经 channel 送达终端线程，终态结果与终态错误映射为终态 UI 事件，审批以居中模态框等待 `[y]` 本次 / `[s]` 本会话 / `[n]` 拒绝，Esc 取消当前 turn（先发 `Cancellation` 再把流驱动到终态），空闲时第一次 Ctrl-C 提示、第二次退出。`keys.rs` 的行 REPL 保留给 `--output-format json/stream-json`：在 turn 内临时切换终端按键模式，审批提示通过共享 stdin gate 暂停按键读取并临时恢复行编辑；`--print`/stdin 一次性运行把取消当作错误退出。
 
+### 错误约定
+
+- 错误类型用 `thiserror`；每个变体的 `Display` 只写本错误自己的完整英文句子（首字母大写、句末句号），不把 `#[source]` 原因拼进文案。
+- 真正的底层原因通过 `#[source]` 字段暴露；纯转发变体用 `#[error(transparent)]` 或自带说明文案，二选一。
+- 调试/排查输出（如工作流 run log 的 error 字段）用 `Debug`（`{error:?}`），面向用户的输出用 `Display`。
+
 ### 值得了解的轮次语义
 
 - 轮次失败会把历史回滚到轮次起点；工具副作用不会撤销。

@@ -126,23 +126,26 @@ pub struct StoredEvent {
 #[derive(Debug, Error)]
 pub enum EventLogError {
     /// The store cannot currently be reached.
-    #[error("event log unavailable: {message}")]
+    #[error("The event log is unavailable: {message}.")]
     Unavailable {
         /// Description of the problem.
         message: Text,
     },
     /// An event could not be encoded or decoded.
-    #[error("event encoding failed: {message}")]
+    #[error("The event could not be encoded: {message}.")]
     Encoding {
         /// Description of the problem.
         message: Text,
     },
     /// The backing store failed.
-    #[error("event log backend failed: {message}")]
+    #[error("The event log backend failed: {message}.")]
     Backend {
         /// Description of the problem.
         message: Text,
     },
+    /// A lock protecting the event log was poisoned by a failed writer.
+    #[error("The event log lock is poisoned.")]
+    Poisoned,
 }
 
 /// A boxed stream of stored events.
@@ -338,9 +341,7 @@ impl InMemoryEventLog {
 }
 
 fn lock_error() -> EventLogError {
-    EventLogError::Backend {
-        message: Text::from("event log mutex poisoned"),
-    }
+    EventLogError::Poisoned
 }
 
 impl InMemoryEventLog {

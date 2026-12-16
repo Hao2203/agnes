@@ -89,12 +89,9 @@ impl Tool for SkillTool {
 
     async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let Input { name } =
-            serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
-                message: Text::from(error.to_string()),
-            })?;
-        let name = SkillName::try_from(name).map_err(|error| ToolError::InvalidInput {
-            message: Text::from(format!("invalid skill name: {error}")),
-        })?;
+            serde_json::from_value(input).map_err(|source| ToolError::InvalidJson { source })?;
+        let name =
+            SkillName::try_from(name).map_err(|source| ToolError::Wrapped(Box::new(source)))?;
         let Some(skill) = self.skills.get(&name) else {
             return Err(ToolError::InvalidInput {
                 message: Text::from(format!("unknown skill `{name}`")),

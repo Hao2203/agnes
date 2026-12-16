@@ -105,10 +105,10 @@ impl<'de> Deserialize<'de> for ToolName {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ToolNameError {
     /// The name was empty.
-    #[error("tool name is empty")]
+    #[error("The tool name is empty.")]
     Empty,
     /// The name exceeded [`ToolName::MAX_LEN`].
-    #[error("tool name is {len} bytes, maximum is {max}")]
+    #[error("The tool name is {len} bytes, above the maximum of {max} bytes.")]
     TooLong {
         /// Maximum accepted length.
         max: usize,
@@ -116,7 +116,7 @@ pub enum ToolNameError {
         len: usize,
     },
     /// The name contained a character outside the accepted set.
-    #[error("tool name contains invalid character {ch:?} at byte {index}")]
+    #[error("The tool name contains invalid character {ch:?} at byte {index}.")]
     InvalidChar {
         /// The offending character.
         ch: char,

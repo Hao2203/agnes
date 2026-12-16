@@ -165,5 +165,9 @@ async fn backend_errors_are_displayable() {
     let error = EventLogError::Backend {
         message: Text::from("down"),
     };
-    assert!(error.to_string().contains("down"));
+    assert_eq!(error.to_string(), "The event log backend failed: down.");
+    assert_eq!(
+        EventLogError::Poisoned.to_string(),
+        "The event log lock is poisoned."
+    );
 }

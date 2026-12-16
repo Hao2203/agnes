@@ -83,10 +83,10 @@ impl fmt::Debug for ApiKey {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApiKeyError {
     /// The key was empty.
-    #[error("api key is empty")]
+    #[error("The API key is empty.")]
     Empty,
     /// The key exceeded [`ApiKey::MAX_LEN`].
-    #[error("api key is {len} bytes, maximum is {max}")]
+    #[error("The API key is {len} bytes, above the maximum of {max} bytes.")]
     TooLong {
         /// Maximum accepted length.
         max: usize,
@@ -94,7 +94,7 @@ pub enum ApiKeyError {
         len: usize,
     },
     /// The key contained a non-printable character.
-    #[error("api key contains invalid character at byte {index}")]
+    #[error("The API key contains an invalid character at byte {index}.")]
     InvalidChar {
         /// The offending character.
         ch: char,

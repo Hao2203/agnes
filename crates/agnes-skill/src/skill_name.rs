@@ -88,10 +88,10 @@ impl AsRef<str> for SkillName {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SkillNameError {
     /// The name was empty.
-    #[error("skill name is empty")]
+    #[error("The skill name is empty.")]
     Empty,
     /// The name exceeded [`SkillName::MAX_LEN`].
-    #[error("skill name is {len} bytes, maximum is {max}")]
+    #[error("The skill name is {len} bytes, above the maximum of {max} bytes.")]
     TooLong {
         /// Maximum accepted length.
         max: usize,
@@ -99,7 +99,7 @@ pub enum SkillNameError {
         len: usize,
     },
     /// The name contained a character outside the accepted set.
-    #[error("skill name contains invalid character {ch:?} at byte {index}")]
+    #[error("The skill name contains invalid character {ch:?} at byte {index}.")]
     InvalidChar {
         /// The offending character.
         ch: char,
@@ -107,7 +107,7 @@ pub enum SkillNameError {
         index: usize,
     },
     /// The name started or ended with a hyphen.
-    #[error("skill name must not start or end with a hyphen")]
+    #[error("The skill name must not start or end with a hyphen.")]
     EdgeHyphen,
 }
 

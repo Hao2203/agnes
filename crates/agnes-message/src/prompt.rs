@@ -106,10 +106,10 @@ impl<'de> Deserialize<'de> for Prompt {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PromptError {
     /// The prompt was empty.
-    #[error("prompt is empty")]
+    #[error("The prompt is empty.")]
     Empty,
     /// The prompt exceeded [`Prompt::MAX_LEN`].
-    #[error("prompt is {len} bytes, maximum is {max}")]
+    #[error("The prompt is {len} bytes, above the maximum of {max} bytes.")]
     TooLong {
         /// Maximum accepted length.
         max: usize,

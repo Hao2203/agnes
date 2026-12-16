@@ -217,9 +217,10 @@ impl Agent {
                 value,
                 usage: first_usage,
             }),
-            Err(StructuredOutputError::InvalidJson { message }) => {
+            Err(StructuredOutputError::InvalidJson { source }) => {
+                let problem = source.to_string();
                 let repair =
-                    build_repair_prompt(message.as_str()).map_err(|source| AgentError::Prompt {
+                    build_repair_prompt(&problem).map_err(|source| AgentError::Prompt {
                         source,
                         usage: first_usage,
                     })?;
@@ -307,9 +308,7 @@ where
 ///
 /// Returns [`AgentError::Schema`] when the schema cannot be serialized.
 pub fn schema_for<T: JsonSchema>() -> Result<Value, AgentError> {
-    schema::for_type::<T>().map_err(|error| AgentError::Schema {
-        message: Text::from(error.to_string()),
-    })
+    schema::for_type::<T>().map_err(|source| AgentError::Schema { source })
 }
 
 /// Builds the repair prompt for a structured output that failed to parse.
@@ -336,7 +335,7 @@ pub enum AgentError {
     #[error(transparent)]
     Turn(#[from] TurnError),
     /// The final text did not satisfy the requested output shape.
-    #[error("{source}")]
+    #[error("The agent could not produce the requested structured output.")]
     Output {
         /// The structured-output failure.
         #[source]
@@ -345,7 +344,7 @@ pub enum AgentError {
         usage: Usage,
     },
     /// The repair prompt could not be constructed.
-    #[error("{source}")]
+    #[error("The repair prompt could not be built.")]
     Prompt {
         /// The prompt construction failure.
         #[source]
@@ -354,10 +353,11 @@ pub enum AgentError {
         usage: Usage,
     },
     /// The JSON Schema could not be serialized.
-    #[error("could not serialize the JSON schema: {message}")]
+    #[error("The JSON schema could not be serialized.")]
     Schema {
         /// The serialization failure.
-        message: Text,
+        #[source]
+        source: serde_json::Error,
     },
 }
 
@@ -955,6 +955,28 @@ mod tests {
         async fn call(&self, _context: &RequestContext, _input: Value) -> Result<Text, ToolError> {
             Ok(Text::from("pong"))
         }
+    }
+
+    #[test]
+    fn agent_error_display_omits_the_source_and_source_keeps_it() {
+        let error = AgentError::Schema {
+            source: serde_json::from_str::<u32>("nope").unwrap_err(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "The JSON schema could not be serialized."
+        );
+        assert!(std::error::Error::source(&error).is_some());
+
+        let error = AgentError::Output {
+            source: StructuredOutputError::Refused,
+            usage: Usage::default(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "The agent could not produce the requested structured output."
+        );
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[test]

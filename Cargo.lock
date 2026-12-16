@@ -103,7 +103,6 @@ name = "agnes-skill"
 version = "0.1.0"
 dependencies = [
  "agnes-message",
- "anyhow",
  "cold-string",
  "serde",
  "thiserror 2.0.21",

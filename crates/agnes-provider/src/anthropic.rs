@@ -265,12 +265,12 @@ impl StreamAccumulator {
         while let Some(end) = find_double_newline(buffer) {
             let block: Vec<u8> = buffer.drain(..end + 2).collect();
             let text = std::str::from_utf8(&block[..end])
-                .map_err(|error| malformed(format!("stream is not valid UTF-8: {error}")))?;
+                .map_err(|source| ProviderError::InvalidUtf8 { source })?;
             let Some(data) = parse_sse_data(text) else {
                 continue;
             };
             let payload: Value = serde_json::from_str(&data)
-                .map_err(|error| malformed(format!("could not decode stream event: {error}")))?;
+                .map_err(|source| ProviderError::InvalidJson { source })?;
             self.ingest(&payload, pending)?;
         }
         Ok(())
@@ -437,17 +437,14 @@ impl StreamAccumulator {
                     let input = if input.trim().is_empty() {
                         Value::Object(serde_json::Map::default())
                     } else {
-                        serde_json::from_str(&input).map_err(|error| {
-                            malformed(format!("tool input is not valid JSON: {error}"))
-                        })?
+                        serde_json::from_str(&input)
+                            .map_err(|source| ProviderError::InvalidJson { source })?
                     };
                     content.push(ContentBlock::ToolUse {
-                        id: ToolId::try_from(id.as_str()).map_err(|error| {
-                            malformed(format!("invalid tool id in stream: {error}"))
-                        })?,
-                        name: ToolName::try_from(name.as_str()).map_err(|error| {
-                            malformed(format!("invalid tool name in stream: {error}"))
-                        })?,
+                        id: ToolId::try_from(id.as_str())
+                            .map_err(|source| ProviderError::InvalidToolId { source })?,
+                        name: ToolName::try_from(name.as_str())
+                            .map_err(|source| ProviderError::InvalidToolName { source })?,
                         input,
                     });
                 }
@@ -533,10 +530,8 @@ impl Provider for AnthropicProvider {
         }
 
         let bytes = response.bytes().await.map_err(http::transport_error)?;
-        let wire: WireResponse =
-            serde_json::from_slice(&bytes).map_err(|error| ProviderError::MalformedResponse {
-                message: Text::from(error.to_string()),
-            })?;
+        let wire: WireResponse = serde_json::from_slice(&bytes)
+            .map_err(|source| ProviderError::InvalidJson { source })?;
         let stop_reason = wire
             .stop_reason
             .as_deref()

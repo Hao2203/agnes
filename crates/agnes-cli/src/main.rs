@@ -150,9 +150,13 @@ enum WorkflowCommand {
 )]
 #[tokio::main]
 async fn main() -> Result<()> {
-    dotenvy::dotenv()?;
+    if let Err(error) = dotenvy::dotenv()
+        && !error.not_found()
+    {
+        return Err(error).context("Could not load the .env file.");
+    }
     let cli = Cli::parse();
-    let cwd = std::env::current_dir().context("could not determine the working directory")?;
+    let cwd = std::env::current_dir().context("Could not determine the working directory.")?;
     let settings = resolve_settings(&cli, &cwd)?;
 
     let provider: Arc<dyn Provider> =
@@ -162,7 +166,7 @@ async fn main() -> Result<()> {
     let workspace = Workspace::with_roots(
         std::iter::once(cwd.clone()).chain(settings.add_dirs.iter().cloned()),
     )
-    .context("could not open the workspace")?;
+    .context("Could not open the workspace.")?;
     let base_tools = toolset(workspace);
 
     let prompting = if !cli.print && std::io::stdin().is_terminal() {
@@ -201,7 +205,7 @@ async fn main() -> Result<()> {
     ));
 
     let mut registry = WorkflowRegistry::new();
-    agnes_workflow_preset::register_all(&mut registry).context("could not register workflows")?;
+    agnes_workflow_preset::register_all(&mut registry).context("Could not register workflows.")?;
     // Workflow subcommands print only their outcome; the main agent streams
     // subagent progress through the renderer.
     let subagent_config = build_config(
@@ -348,12 +352,12 @@ fn build_config(
     }
     if let Some(system) = &settings.system {
         builder = builder.with_system_prompt(
-            Prompt::try_from(system.as_str()).context("the system prompt is too long")?,
+            Prompt::try_from(system.as_str()).context("The system prompt is too long.")?,
         );
     }
     builder
         .build()
-        .context("could not build the agent configuration")
+        .context("Could not build the agent configuration.")
 }
 
 async fn handle_command(command: Command, runner: &Arc<WorkflowRunner>, cwd: &Path) -> Result<()> {
@@ -416,12 +420,12 @@ fn list_workflows(runner: &WorkflowRunner) {
 fn parse_workflow_args(raw: Option<&str>, file: Option<&Path>) -> Result<Value> {
     if let Some(path) = file {
         let content = std::fs::read_to_string(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
+            .with_context(|| format!("Could not read {}.", path.display()))?;
         return serde_json::from_str(&content)
-            .with_context(|| format!("invalid JSON in {}", path.display()));
+            .with_context(|| format!("Invalid JSON in {}.", path.display()));
     }
     match raw {
-        Some(text) => serde_json::from_str(text).context("could not parse --args as JSON"),
+        Some(text) => serde_json::from_str(text).context("Could not parse --args as JSON."),
         None => Ok(serde_json::json!({})),
     }
 }
@@ -449,8 +453,8 @@ enum RunOutcome {
 fn finish_once(outcome: RunOutcome) -> Result<()> {
     match outcome {
         RunOutcome::Completed => Ok(()),
-        RunOutcome::Cancelled => anyhow::bail!("turn cancelled"),
-        RunOutcome::Exit => anyhow::bail!("interrupted"),
+        RunOutcome::Cancelled => anyhow::bail!("The turn was cancelled."),
+        RunOutcome::Exit => anyhow::bail!("The turn was interrupted."),
     }
 }
 
@@ -469,7 +473,7 @@ async fn run_turn(
     warned: &mut bool,
 ) -> Result<RunOutcome> {
     observer.begin_turn();
-    let prompt = Prompt::try_from(prompt).context("the prompt is too long")?;
+    let prompt = Prompt::try_from(prompt).context("The prompt is too long.")?;
     let cancellation = Cancellation::new();
     let context = RequestContext::new().with_cancellation(cancellation.clone());
     let mut stream = agent
@@ -484,13 +488,13 @@ async fn run_turn(
     // On a terminal, Esc interrupts and a second Ctrl-C exits; the terminal
     // sends keys instead of signals while the mode guard is alive.
     let interactive = if prompting == Prompting::Interactive {
-        TerminalMode::enable(stdin).context("could not switch the terminal to key input")?
+        TerminalMode::enable(stdin).context("Could not switch the terminal to key input.")?
     } else {
         None
     };
     let outcome: Result<TurnResult, TurnError> = if let Some(_mode) = interactive {
         let Some(mut keys) = TurnKeyReader::start(stdin) else {
-            anyhow::bail!("could not start reading terminal keys");
+            anyhow::bail!("Could not start reading terminal keys.");
         };
         loop {
             tokio::select! {
@@ -500,7 +504,7 @@ async fn run_turn(
                 key = keys.next() => match key {
                     TurnKey::Cancel => {
                         cancellation.cancel();
-                        observer.notice("turn cancelled");
+                        observer.notice("The turn was cancelled.");
                         // Drive the turn to its rollback before returning
                         // to the prompt.
                         let _ = drive_turn(&mut stream, |event| observer.event(event)).await;
@@ -524,9 +528,9 @@ async fn run_turn(
         tokio::select! {
             outcome = drive_turn(&mut stream, |event| observer.event(event)) => outcome,
             signal = tokio::signal::ctrl_c() => {
-                signal.context("could not listen for Ctrl-C")?;
+                signal.context("Could not listen for Ctrl-C.")?;
                 cancellation.cancel();
-                observer.notice("turn cancelled");
+                observer.notice("The turn was cancelled.");
                 // Drive the turn to its rollback before returning to the prompt.
                 let _ = drive_turn(&mut stream, |event| observer.event(event)).await;
                 observer.flush().await;
@@ -539,7 +543,7 @@ async fn run_turn(
             let encoded = if settings.output_format == OutputFormat::Json {
                 Some(
                     serde_json::to_string(&result)
-                        .context("could not serialize the turn result")?,
+                        .context("Could not serialize the turn result.")?,
                 )
             } else {
                 None
@@ -569,17 +573,17 @@ async fn repl(
     warned: &mut bool,
 ) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut interrupt = Interrupt::listen().context("could not listen for Ctrl-C")?;
+    let mut interrupt = Interrupt::listen().context("Could not listen for Ctrl-C.")?;
     let mut exit_armed = false;
     loop {
         eprint!("> ");
         std::io::stderr()
             .flush()
-            .context("could not write the prompt")?;
+            .context("Could not write the prompt.")?;
         let line = tokio::select! {
             line = lines.next_line() => {
                 exit_armed = false;
-                line.context("could not read stdin")?
+                line.context("Could not read stdin.")?
             }
             () = interrupt.next() => {
                 if exit_armed {
@@ -637,10 +641,10 @@ async fn read_stdin() -> Result<String> {
     tokio::io::stdin()
         .read_to_string(&mut input)
         .await
-        .context("could not read stdin")?;
+        .context("Could not read stdin.")?;
     let input = input.trim_end_matches(['\n', '\r']).to_owned();
     if input.trim().is_empty() {
-        anyhow::bail!("no prompt provided on stdin");
+        anyhow::bail!("No prompt was provided on stdin.");
     }
     Ok(input)
 }
@@ -649,7 +653,7 @@ fn load_skills(directories: &[PathBuf]) -> Result<SkillSet> {
     if directories.is_empty() {
         return Ok(SkillSet::default());
     }
-    SkillSet::discover_all(directories).context("could not load skills")
+    SkillSet::discover_all(directories).context("Could not load skills.")
 }
 
 fn warn_if_context_is_large(observer: &MainObserver, settings: &Settings, warned: &mut bool) {

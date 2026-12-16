@@ -8,8 +8,14 @@ use serde::{Deserialize, Serialize, Serializer};
 ///
 /// Clones are cheap and share the backing allocation. The concrete
 /// representation is private; callers only see `&str`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Text(ArcColdString);
+
+impl fmt::Debug for Text {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), formatter)
+    }
+}
 
 impl Text {
     /// Creates a text value from any string-like input.

@@ -69,10 +69,7 @@ impl Tool for Glob {
     }
 
     async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
-        let GlobInput { pattern, path } =
-            serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
-                message: Text::from(error.to_string()),
-            })?;
+        let GlobInput { pattern, path } = super::decode_input(input)?;
         if pattern.is_empty() {
             return Err(ToolError::InvalidInput {
                 message: Text::from("pattern must not be empty"),
@@ -88,11 +85,7 @@ impl Tool for Glob {
             });
         }
         let workspace = self.workspace.clone();
-        tokio::task::spawn_blocking(move || collect(&workspace, &base, &pattern))
-            .await
-            .map_err(|error| ToolError::InvalidInput {
-                message: Text::from(format!("glob search failed: {error}")),
-            })?
+        super::run_search(move || collect(&workspace, &base, &pattern)).await
     }
 }
 
@@ -102,9 +95,11 @@ fn collect(workspace: &Workspace, base: &Path, pattern: &str) -> Result<Text, To
     } else {
         base.join(pattern)
     };
-    let entries = glob::glob(&full.to_string_lossy()).map_err(|error| ToolError::InvalidInput {
-        message: Text::from(format!("invalid glob pattern `{pattern}`: {error}")),
-    })?;
+    let entries =
+        glob::glob(&full.to_string_lossy()).map_err(|source| ToolError::InvalidGlobPattern {
+            pattern: Text::from(pattern),
+            source: Box::new(source),
+        })?;
 
     let mut paths = BTreeSet::new();
     let mut truncated = false;
@@ -201,6 +196,6 @@ mod tests {
             .call(&RequestContext::new(), json!({"pattern": "["}))
             .await
             .unwrap_err();
-        assert!(matches!(error, crate::ToolError::InvalidInput { .. }));
+        assert!(matches!(error, crate::ToolError::InvalidGlobPattern { .. }));
     }
 }

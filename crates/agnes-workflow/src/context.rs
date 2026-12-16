@@ -420,7 +420,7 @@ impl WorkflowContext {
                     &started,
                     AgentStatus::Failed,
                     Usage::default(),
-                    Some(error.to_string()),
+                    Some(format!("{error:?}")),
                 );
                 return Err(error);
             }
@@ -547,7 +547,7 @@ impl WorkflowContext {
             phase: self.phase.to_vec(),
             attempt,
             delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-            error: error.to_string(),
+            error: format!("{error:?}"),
         });
     }
 
@@ -572,7 +572,7 @@ impl WorkflowContext {
                 };
                 let mut total = failed_usage;
                 total += error.usage();
-                self.finish(started, status, total, Some(error.to_string()));
+                self.finish(started, status, total, Some(format!("{error:?}")));
                 Err(error)
             }
         }
@@ -636,7 +636,7 @@ impl WorkflowContext {
             seq,
             label: label.to_owned(),
             phase: self.phase.to_vec(),
-            error: error.to_string(),
+            error: format!("{error:?}"),
         });
     }
 

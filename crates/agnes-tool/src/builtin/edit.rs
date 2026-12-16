@@ -119,10 +119,7 @@ impl Tool for Edit {
     }
 
     async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
-        let request: EditInput =
-            serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
-                message: Text::from(error.to_string()),
-            })?;
+        let request: EditInput = super::decode_input(input)?;
         let (resolved, _, after) = self.plan(&request).await?;
         tokio::fs::write(&resolved, after.as_bytes())
             .await

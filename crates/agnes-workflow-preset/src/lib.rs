@@ -198,6 +198,9 @@ mod tests {
             )
             .await
             .expect_err("an empty review is a usage error");
-        assert!(error.to_string().contains("at least one path"));
+        assert_eq!(
+            error.to_string(),
+            "The workflow failed: `files` must contain at least one path."
+        );
     }
 }

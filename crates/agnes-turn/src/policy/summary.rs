@@ -194,9 +194,10 @@ async fn summarize_with_overflow(
         Err(SummarizeError::Overflow { .. }) => {
             let drop_count = messages.len() / 2;
             if drop_count == 0 {
-                return Err(policy_error(&SummarizeError::Overflow {
+                return Err(SummarizeError::Overflow {
                     message: Text::from("a single message exceeds the summarizer window"),
-                }));
+                }
+                .into());
             }
             messages.drain(..drop_count);
             summarize(
@@ -207,9 +208,9 @@ async fn summarize_with_overflow(
                 idempotency_key,
             )
             .await
-            .map_err(|error| policy_error(&error))
+            .map_err(ContextError::from)
         }
-        Err(error) => Err(policy_error(&error)),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -258,11 +259,8 @@ async fn build_compaction(
         trigger: Text::from(request.trigger.as_str()),
         idempotency_key: Text::from(idempotency_key),
     };
-    let payload = serde_json::to_value(&checkpoint).map_err(|error| ContextError::Policy {
-        message: Text::from(format!(
-            "could not encode the compaction checkpoint: {error}"
-        )),
-    })?;
+    let payload =
+        serde_json::to_value(&checkpoint).map_err(|source| ContextError::Encode { source })?;
     let materialized_through = reader.latest_seq().await?;
     Ok(Projection {
         entries,
@@ -314,12 +312,6 @@ async fn summarize(
             message: Text::from("summary cancelled"),
         }),
         result = call => result,
-    }
-}
-
-fn policy_error(error: &SummarizeError) -> ContextError {
-    ContextError::Policy {
-        message: Text::from(error.to_string()),
     }
 }
 
@@ -847,7 +839,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, ContextError::Policy { .. }));
+        assert!(matches!(error, ContextError::Summarizer { .. }));
     }
 
     #[tokio::test]

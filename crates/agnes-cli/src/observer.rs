@@ -230,7 +230,7 @@ async fn render_items<W, E>(
             }
         };
         if let Err(error) = result {
-            let _ = write_line(err, &format!("could not write output: {error}")).await;
+            let _ = write_line(err, &format!("Could not write output: {error}.")).await;
         }
         transcript.clear_entries();
     }

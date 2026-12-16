@@ -134,7 +134,7 @@ impl WorkflowRunner {
                 })
             }
             Err(error) => {
-                let message = error.to_string();
+                let message = format!("{error:?}");
                 let run_status = if matches!(error, WorkflowError::Cancelled) {
                     RunStatus::Cancelled
                 } else {
@@ -239,13 +239,15 @@ pub(crate) struct WorkflowOutcome {
 #[derive(Debug, Error)]
 pub(crate) enum WorkflowRunError {
     /// No registered workflow has that name.
-    #[error("unknown workflow `{0}`; run `agnes workflow list` to see the registered names")]
+    #[error(
+        "The workflow `{0}` is unknown; run `agnes workflow list` to see the registered names."
+    )]
     Unknown(String),
     /// The workflow returned an error.
     #[error(transparent)]
     Workflow(#[from] WorkflowError),
     /// The run log could not be written.
-    #[error("could not write the run log: {0}")]
+    #[error("The run log could not be written.")]
     Log(#[from] std::io::Error),
 }
 
@@ -320,9 +322,7 @@ impl Tool for WorkflowTool {
 
     async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
         let Input { name, args } =
-            serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
-                message: Text::from(error.to_string()),
-            })?;
+            serde_json::from_value(input).map_err(|source| ToolError::InvalidJson { source })?;
         let args = if args.is_null() { json!({}) } else { args };
         let outcome = self
             .runner
@@ -333,13 +333,9 @@ impl Tool for WorkflowTool {
                     message: Text::from(message),
                 },
                 WorkflowRunError::Workflow(WorkflowError::InvalidArgs { source }) => {
-                    ToolError::InvalidInput {
-                        message: Text::from(source.to_string()),
-                    }
+                    ToolError::InvalidJson { source }
                 }
-                other => ToolError::CommandFailed {
-                    message: Text::from(other.to_string()),
-                },
+                other => ToolError::Wrapped(Box::new(other)),
             })?;
         let rendered = json!({
             "output": outcome.output,
@@ -347,10 +343,8 @@ impl Tool for WorkflowTool {
             "run_id": outcome.run_id,
             "log": outcome.log_dir,
         });
-        let rendered =
-            serde_json::to_string_pretty(&rendered).map_err(|error| ToolError::CommandFailed {
-                message: Text::from(error.to_string()),
-            })?;
+        let rendered = serde_json::to_string_pretty(&rendered)
+            .map_err(|source| ToolError::Serialization { source })?;
         Ok(Text::from(rendered))
     }
 }
@@ -445,7 +439,7 @@ mod tests {
             )
             .await
             .expect_err("`files` is required");
-        assert!(matches!(error, ToolError::InvalidInput { .. }));
+        assert!(matches!(error, ToolError::InvalidJson { .. }));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

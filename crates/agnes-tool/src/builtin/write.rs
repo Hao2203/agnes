@@ -70,10 +70,7 @@ impl Tool for Write {
     }
 
     async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
-        let WriteInput { path, content } =
-            serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
-                message: Text::from(error.to_string()),
-            })?;
+        let WriteInput { path, content } = super::decode_input(input)?;
         if content.len() > MAX_WRITE_BYTES {
             return Err(ToolError::TooLarge {
                 path: Text::from(path.display().to_string()),

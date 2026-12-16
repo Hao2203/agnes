@@ -79,7 +79,7 @@ where
                     state.terminated = true;
                     return Some((
                         Err(ProviderError::Transport {
-                            message: Text::from(error.to_string()),
+                            source: Box::new(error),
                         }),
                         state,
                     ));

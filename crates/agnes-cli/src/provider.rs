@@ -272,19 +272,21 @@ fn parse_headers(raw: &str) -> Result<Vec<(Text, Text)>, ProviderConfigError> {
 #[derive(Debug, Error)]
 pub(crate) enum ProviderConfigError {
     /// `AGNES_PROVIDER` held an unsupported value.
-    #[error("unknown AGNES_PROVIDER value {value:?}; expected `mock`, `anthropic`, or `openai`")]
+    #[error(
+        "The AGNES_PROVIDER value {value:?} is unknown; expected `mock`, `anthropic`, or `openai`."
+    )]
     UnknownProvider {
         /// The offending value.
         value: Text,
     },
     /// Anthropic was requested but neither credential variable was set.
-    #[error("AGNES_PROVIDER=anthropic requires ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN")]
+    #[error("AGNES_PROVIDER=anthropic requires ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN.")]
     MissingCredentials,
     /// `OpenAI` was requested without any model id.
-    #[error("AGNES_PROVIDER=openai requires OPENAI_MODEL or AGNES_MODEL")]
+    #[error("AGNES_PROVIDER=openai requires OPENAI_MODEL or AGNES_MODEL.")]
     MissingOpenAiModel,
     /// The configured model id was invalid.
-    #[error("invalid model id {value:?}: {source}")]
+    #[error("The model id {value:?} is invalid.")]
     InvalidModel {
         /// The offending value.
         value: Text,
@@ -293,10 +295,10 @@ pub(crate) enum ProviderConfigError {
         source: ModelIdError,
     },
     /// The configured API key was invalid.
-    #[error("invalid api key: {0}")]
+    #[error("The API key is invalid.")]
     InvalidKey(#[source] ApiKeyError),
     /// A custom header line was not `Name: value`.
-    #[error("invalid custom header line {value:?}")]
+    #[error("The custom header line {value:?} is invalid.")]
     InvalidHeaderLine {
         /// The offending line.
         value: Text,
@@ -406,12 +408,13 @@ mod tests {
 
     #[test]
     fn invalid_model_is_reported() {
-        assert!(matches!(
-            ProviderConfig::from_lookup(lookup(&[
-                ("ANTHROPIC_API_KEY", "sk-test"),
-                ("AGNES_MODEL", "bad model"),
-            ])),
-            Err(ProviderConfigError::InvalidModel { .. })
-        ));
+        let error = ProviderConfig::from_lookup(lookup(&[
+            ("ANTHROPIC_API_KEY", "sk-test"),
+            ("AGNES_MODEL", "bad model"),
+        ]))
+        .expect_err("the model id is invalid");
+        assert!(matches!(error, ProviderConfigError::InvalidModel { .. }));
+        assert_eq!(error.to_string(), "The model id \"bad model\" is invalid.");
+        assert!(std::error::Error::source(&error).is_some());
     }
 }

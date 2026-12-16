@@ -39,19 +39,33 @@ pub struct Summary {
 #[derive(Debug, Error)]
 pub enum SummarizeError {
     /// The summarizer is not available.
-    #[error("summarizer unavailable: {message}")]
+    #[error("The summarizer is unavailable: {message}.")]
     Unavailable {
         /// Description of the problem.
         message: Text,
     },
     /// The summarizer failed.
-    #[error("summarizer failed: {message}")]
+    #[error("The summarizer failed: {message}.")]
     Failed {
         /// Description of the problem.
         message: Text,
     },
+    /// The summarizer model id was invalid.
+    #[error("The summarizer model id is invalid.")]
+    InvalidModel {
+        /// Why validation failed.
+        #[source]
+        source: agnes_provider::ModelIdError,
+    },
+    /// The provider request made by the summarizer failed.
+    #[error("The summarizer's provider request failed.")]
+    Provider {
+        /// The provider failure.
+        #[source]
+        source: ProviderError,
+    },
     /// The summarizer returned unusable output.
-    #[error("summarizer returned invalid output: {message}")]
+    #[error("The summarizer returned invalid output: {message}.")]
     InvalidOutput {
         /// Description of the problem.
         message: Text,
@@ -60,7 +74,7 @@ pub enum SummarizeError {
     ///
     /// Policies may retry with less input; the kernel has no other use for
     /// this category.
-    #[error("summarizer context overflow: {message}")]
+    #[error("The summarizer context overflowed: {message}.")]
     Overflow {
         /// Description of the problem.
         message: Text,
@@ -168,9 +182,8 @@ where
     P: Provider + ?Sized + 'static,
 {
     async fn summarize(&self, request: SummarizeRequest<'_>) -> Result<Summary, SummarizeError> {
-        let model = ModelId::try_from(request.model).map_err(|error| SummarizeError::Failed {
-            message: Text::from(format!("invalid model id {:?}: {error}", request.model)),
-        })?;
+        let model = ModelId::try_from(request.model)
+            .map_err(|source| SummarizeError::InvalidModel { source })?;
         let system = [SystemBlock::new(SUMMARY_SYSTEM_PROMPT)];
         let completion = self
             .provider
@@ -183,7 +196,7 @@ where
                 output_schema: None,
             })
             .await
-            .map_err(|error| provider_error(&error))?;
+            .map_err(|source| SummarizeError::Provider { source })?;
         let mut text = String::new();
         for block in &completion.content {
             if let ContentBlock::Text { text: block } = block {
@@ -203,12 +216,6 @@ where
             model: Text::from(request.model),
             usage: completion.usage,
         })
-    }
-}
-
-fn provider_error(error: &ProviderError) -> SummarizeError {
-    SummarizeError::Failed {
-        message: Text::from(error.to_string()),
     }
 }
 
@@ -286,7 +293,7 @@ mod tests {
             match &self.response {
                 Ok(response) => Ok(response.clone()),
                 Err(error) => Err(ProviderError::Transport {
-                    message: Text::from(error.to_string()),
+                    source: Box::new(std::io::Error::other(error.to_string())),
                 }),
             }
         }
@@ -364,9 +371,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maps_provider_errors_to_failed() {
+    async fn maps_provider_errors_to_provider() {
         let provider = RecordingProvider::failing(ProviderError::Transport {
-            message: Text::from("offline"),
+            source: Box::new(std::io::Error::other("offline")),
         });
         let summarizer = ProviderSummarizer::new(provider);
         let messages = [message(Role::User, "hello")];
@@ -381,8 +388,12 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, SummarizeError::Failed { .. }));
-        assert!(error.to_string().contains("offline"));
+        assert!(matches!(error, SummarizeError::Provider { .. }));
+        assert_eq!(
+            error.to_string(),
+            "The summarizer's provider request failed."
+        );
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[tokio::test]
@@ -401,6 +412,6 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, SummarizeError::Failed { .. }));
+        assert!(matches!(error, SummarizeError::InvalidModel { .. }));
     }
 }

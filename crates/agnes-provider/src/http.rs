@@ -73,13 +73,9 @@ pub(crate) fn parse_headers(
         .collect()
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "passed to `Result::map_err`, which supplies the error by value"
-)]
 pub(crate) fn transport_error(error: reqwest::Error) -> ProviderError {
     ProviderError::Transport {
-        message: Text::from(error.to_string()),
+        source: Box::new(error),
     }
 }
 

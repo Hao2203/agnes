@@ -400,16 +400,15 @@ fn parse_arguments(raw: &str) -> Result<Value, ProviderError> {
     if raw.trim().is_empty() {
         return Ok(Value::Object(serde_json::Map::new()));
     }
-    serde_json::from_str(raw)
-        .map_err(|error| malformed(format!("tool arguments are not valid JSON: {error}")))
+    serde_json::from_str(raw).map_err(|source| ProviderError::InvalidJson { source })
 }
 
 fn tool_use(wire: &WireResponseToolCall) -> Result<ContentBlock, ProviderError> {
     Ok(ContentBlock::ToolUse {
         id: ToolId::try_from(wire.id.as_str())
-            .map_err(|error| malformed(format!("invalid tool id in response: {error}")))?,
+            .map_err(|source| ProviderError::InvalidToolId { source })?,
         name: ToolName::try_from(wire.function.name.as_str())
-            .map_err(|error| malformed(format!("invalid tool name in response: {error}")))?,
+            .map_err(|source| ProviderError::InvalidToolName { source })?,
         input: parse_arguments(&wire.function.arguments)?,
     })
 }
@@ -448,7 +447,7 @@ impl StreamAccumulator {
         while let Some(end) = find_double_newline(buffer) {
             let block: Vec<u8> = buffer.drain(..end + 2).collect();
             let text = std::str::from_utf8(&block[..end])
-                .map_err(|error| malformed(format!("stream is not valid UTF-8: {error}")))?;
+                .map_err(|source| ProviderError::InvalidUtf8 { source })?;
             let Some(data) = parse_sse_data(text) else {
                 continue;
             };
@@ -460,7 +459,7 @@ impl StreamAccumulator {
                 continue;
             }
             let payload: Value = serde_json::from_str(&data)
-                .map_err(|error| malformed(format!("could not decode stream event: {error}")))?;
+                .map_err(|source| ProviderError::InvalidJson { source })?;
             self.ingest(&payload, pending)?;
         }
         Ok(())
@@ -652,8 +651,8 @@ impl Provider for OpenAiProvider {
             });
         }
         let bytes = response.bytes().await.map_err(http::transport_error)?;
-        let wire: WireResponse =
-            serde_json::from_slice(&bytes).map_err(|error| malformed(error.to_string()))?;
+        let wire: WireResponse = serde_json::from_slice(&bytes)
+            .map_err(|source| ProviderError::InvalidJson { source })?;
         let choice = wire
             .choices
             .into_iter()

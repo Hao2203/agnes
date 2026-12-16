@@ -1,7 +1,7 @@
 //! Layered CLI settings: flags override the environment, which overrides the
 //! project file, which overrides defaults.
 
-use std::fmt::Display;
+use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -254,9 +254,9 @@ pub(crate) fn load(
         return Ok((FileConfig::default(), None));
     };
     let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("could not read config {}", path.display()))?;
+        .with_context(|| format!("Could not read config {}.", path.display()))?;
     let config =
-        toml::from_str(&raw).with_context(|| format!("invalid config in {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("Invalid config in {}.", path.display()))?;
     Ok((config, Some(path)))
 }
 
@@ -282,13 +282,13 @@ fn env_string(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<Str
 fn env_parsed<T>(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Result<Option<T>>
 where
     T: FromStr,
-    T::Err: Display,
+    T::Err: StdError + Send + Sync + 'static,
 {
     env_string(lookup, key)
         .map(|value| {
             value
-                .parse()
-                .map_err(|error| anyhow::anyhow!("invalid {key} value {value:?}: {error}"))
+                .parse::<T>()
+                .with_context(|| format!("The {key} value {value:?} is invalid."))
         })
         .transpose()
 }
@@ -316,7 +316,7 @@ fn parse_permission(value: &str) -> Result<PermissionMode> {
         "workspace-write" => Ok(PermissionMode::WorkspaceWrite),
         "danger" => Ok(PermissionMode::Danger),
         other => bail!(
-            "invalid AGNES_PERMISSION_MODE value {other:?}; expected plan, read-only, workspace-write, or danger"
+            "The AGNES_PERMISSION_MODE value {other:?} is invalid; expected plan, read-only, workspace-write, or danger."
         ),
     }
 }
@@ -327,7 +327,7 @@ fn parse_format(value: &str) -> Result<OutputFormat> {
         "json" => Ok(OutputFormat::Json),
         "stream-json" => Ok(OutputFormat::StreamJson),
         other => bail!(
-            "invalid AGNES_OUTPUT_FORMAT value {other:?}; expected text, json, or stream-json"
+            "The AGNES_OUTPUT_FORMAT value {other:?} is invalid; expected text, json, or stream-json."
         ),
     }
 }
@@ -428,7 +428,11 @@ mod tests {
             &[("AGNES_MAX_OUTPUT", "many")],
         )
         .unwrap_err();
-        assert!(error.to_string().contains("AGNES_MAX_OUTPUT"));
+        assert_eq!(
+            error.to_string(),
+            "The AGNES_MAX_OUTPUT value \"many\" is invalid."
+        );
+        assert!(error.source().is_some());
     }
 
     #[test]
@@ -472,7 +476,7 @@ mod tests {
         let root = temp_root("missing");
         let path = root.join("nope.toml");
         let error = load(Some(&path), &root, &lookup(&[])).unwrap_err();
-        assert!(error.to_string().contains("could not read config"));
+        assert!(error.to_string().contains("Could not read config"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -91,10 +91,7 @@ impl Tool for Grep {
     }
 
     async fn call(&self, _context: &RequestContext, input: Value) -> Result<Text, ToolError> {
-        let request: GrepInput =
-            serde_json::from_value(input).map_err(|error| ToolError::InvalidInput {
-                message: Text::from(error.to_string()),
-            })?;
+        let request: GrepInput = super::decode_input(input)?;
         if request.pattern.is_empty() {
             return Err(ToolError::InvalidInput {
                 message: Text::from("pattern must not be empty"),
@@ -110,11 +107,7 @@ impl Tool for Grep {
             });
         }
         let workspace = self.workspace.clone();
-        tokio::task::spawn_blocking(move || collect(&workspace, &base, &request))
-            .await
-            .map_err(|error| ToolError::InvalidInput {
-                message: Text::from(format!("grep search failed: {error}")),
-            })?
+        super::run_search(move || collect(&workspace, &base, &request)).await
     }
 }
 
@@ -125,8 +118,9 @@ fn collect(workspace: &Workspace, base: &Path, request: &GrepInput) -> Result<Te
         .as_deref()
         .map(Pattern::new)
         .transpose()
-        .map_err(|error| ToolError::InvalidInput {
-            message: Text::from(format!("invalid include pattern: {error}")),
+        .map_err(|source| ToolError::InvalidGlobPattern {
+            pattern: Text::from(request.include.as_deref().unwrap_or_default()),
+            source: Box::new(source),
         })?;
 
     let walker = WalkDir::new(base)
@@ -196,8 +190,9 @@ fn build_regex(request: &GrepInput) -> Result<Regex, ToolError> {
     RegexBuilder::new(&request.pattern)
         .case_insensitive(request.ignore_case)
         .build()
-        .map_err(|error| ToolError::InvalidInput {
-            message: Text::from(format!("invalid regex `{}`: {error}", request.pattern)),
+        .map_err(|source| ToolError::InvalidRegex {
+            pattern: Text::from(request.pattern.as_str()),
+            source: Box::new(source),
         })
 }
 
@@ -298,6 +293,6 @@ mod tests {
             .call(&RequestContext::new(), json!({"pattern": "("}))
             .await
             .unwrap_err();
-        assert!(matches!(error, ToolError::InvalidInput { .. }));
+        assert!(matches!(error, ToolError::InvalidRegex { .. }));
     }
 }

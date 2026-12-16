@@ -58,7 +58,7 @@ pub(crate) fn parse(raw: &str, location: &Text) -> Result<Parsed, SkillError> {
     } else {
         yaml_serde::from_str(&yaml).map_err(|error| SkillError::MalformedFrontmatter {
             location: location.clone(),
-            source: error.into(),
+            source: Box::new(error),
         })?
     };
 

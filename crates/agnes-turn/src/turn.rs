@@ -368,7 +368,7 @@ impl<'a> TurnExecution<'a> {
                     .append(Event::TurnAborted {
                         turn_start,
                         category: Some(abort_category(error)),
-                        reason: Some(Text::from(error.to_string())),
+                        reason: Some(Text::from(format!("{error:?}"))),
                     })
                     .await;
                 let _ = self.session.flush().await;
@@ -895,6 +895,15 @@ pub enum BudgetLimit {
     ToolCalls,
 }
 
+impl fmt::Display for BudgetLimit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tokens => formatter.write_str("tokens"),
+            Self::ToolCalls => formatter.write_str("tool calls"),
+        }
+    }
+}
+
 /// One tool invocation requested by the model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
@@ -955,11 +964,8 @@ impl TurnResult {
             StopReason::MaxTokens => return Err(StructuredOutputError::Truncated),
             _ => {}
         }
-        serde_json::from_str(self.final_text.as_str()).map_err(|error| {
-            StructuredOutputError::InvalidJson {
-                message: Text::from(error.to_string()),
-            }
-        })
+        serde_json::from_str(self.final_text.as_str())
+            .map_err(|source| StructuredOutputError::InvalidJson { source })
     }
 }
 

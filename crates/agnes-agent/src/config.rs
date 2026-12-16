@@ -372,7 +372,7 @@ impl fmt::Debug for AgentConfigBuilder {
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     /// The output token budget must be positive.
-    #[error("max_output must be greater than zero")]
+    #[error("The max_output value must be greater than zero.")]
     InvalidMaxOutput,
     /// A tool name was invalid or duplicated.
     #[error(transparent)]
