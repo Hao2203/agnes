@@ -1,26 +1,29 @@
 //! One turn's execution state, lifecycle, and provider/tool loop.
 
+use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agnes_history::{AbortCategory, DownstreamEvent, Event, History, Seq};
-use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolName};
+use agnes_message::{ContentBlock, Message, Prompt, Role, Text, ToolId, ToolName};
 use agnes_provider::{
     CompletionRequest, CompletionResponse, ModelId, Provider, ProviderError, StopReason,
     StreamEvent, SystemBlock, Usage,
 };
 use agnes_runtime::RequestContext;
 use agnes_tool::{AuthorizeError, ToolRegistry};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::clock::ActiveClock;
-use crate::policy::{MaterializeRequest, Trigger};
+use crate::error::StructuredOutputError;
+use crate::policy::{MaterializeRequest, Trigger, under_pressure};
+use crate::settings::TurnSettings;
 use crate::stream::TurnStream;
-use crate::{
-    AgentEvent, BudgetLimit, Materialized, ToolCall, ToolCallRecord, TurnEngine, TurnError,
-    TurnResult, TurnSession,
-};
+use crate::{AgentEvent, Materialized, TurnError, TurnSession};
 
 const CACHE_SYSTEM_AFTER_BYTES: usize = 2_000;
 
@@ -385,13 +388,13 @@ impl<'a> TurnExecution<'a> {
         self.start_turn().await?;
 
         loop {
-            if let Some(limit) = self.engine.max_iterations() {
-                if self.round >= limit {
-                    return Err(TurnError::TooManyIterations {
-                        limit,
-                        usage: self.usage,
-                    });
-                }
+            if let Some(limit) = self.engine.max_iterations()
+                && self.round >= limit
+            {
+                return Err(TurnError::TooManyIterations {
+                    limit,
+                    usage: self.usage,
+                });
             }
             self.round += 1;
             let response = self.complete_round(provider, tools).await?;
@@ -457,13 +460,13 @@ impl<'a> TurnExecution<'a> {
                     usage: self.usage,
                 })?;
 
-            if let Some(limit) = self.engine.max_iterations() {
-                if self.round >= limit {
-                    return Err(TurnError::TooManyIterations {
-                        limit,
-                        usage: self.usage,
-                    });
-                }
+            if let Some(limit) = self.engine.max_iterations()
+                && self.round >= limit
+            {
+                return Err(TurnError::TooManyIterations {
+                    limit,
+                    usage: self.usage,
+                });
             }
             let trigger = if self.engine.under_pressure(self.session.last_input_tokens()) {
                 Trigger::BudgetPressure
@@ -757,13 +760,13 @@ impl<'a> TurnExecution<'a> {
                 self.engine.settings().max_tool_result_bytes(),
             );
             self.tool_calls += 1;
-            if let Some(limit) = self.engine.settings().turn_budget().max_tool_calls {
-                if self.tool_calls > limit {
-                    return Err(TurnError::BudgetExceeded {
-                        limit: BudgetLimit::ToolCalls,
-                        usage,
-                    });
-                }
+            if let Some(limit) = self.engine.settings().turn_budget().max_tool_calls
+                && self.tool_calls > limit
+            {
+                return Err(TurnError::BudgetExceeded {
+                    limit: BudgetLimit::ToolCalls,
+                    usage,
+                });
             }
             self.rt
                 .emit(AgentEvent::ToolFinished {
@@ -852,5 +855,333 @@ fn stalled_after(timeout: Duration, usage: Usage) -> TurnError {
     TurnError::Stalled {
         after_ms: duration_millis(timeout),
         usage,
+    }
+}
+
+/// Default cap on model round trips inside one turn.
+///
+/// Claude Code's `--max-turns` has no limit by default, so neither does the
+/// engine; hosts that need a guard set one with
+/// [`TurnSettingsBuilder::with_max_iterations`](crate::TurnSettingsBuilder::with_max_iterations).
+pub const DEFAULT_MAX_ITERATIONS: Option<usize> = None;
+
+/// Default cap on one tool result, in bytes.
+///
+/// A larger result is truncated at a character boundary before it is emitted,
+/// recorded, or written to the log.
+pub const DEFAULT_MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
+
+/// Token and tool-call limits for one turn.
+///
+/// Both limits are optional and independent. A turn that exceeds either fails
+/// with [`TurnError::BudgetExceeded`] and is rolled back like any other failed
+/// turn. Tool side effects are not undone.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnBudget {
+    /// Combined input and output tokens the whole turn may consume.
+    pub max_total_tokens: Option<u64>,
+    /// Number of tool calls the whole turn may make.
+    pub max_tool_calls: Option<usize>,
+}
+
+/// Which turn budget was exhausted.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetLimit {
+    /// [`TurnBudget::max_total_tokens`].
+    Tokens,
+    /// [`TurnBudget::max_tool_calls`].
+    ToolCalls,
+}
+
+/// One tool invocation requested by the model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    /// Identifier assigned by the provider.
+    pub id: ToolId,
+    /// Name of the requested tool.
+    pub name: ToolName,
+    /// Arguments supplied by the model.
+    pub input: Value,
+}
+
+/// The recorded outcome of one tool invocation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolCallRecord {
+    /// Name of the invoked tool.
+    pub name: ToolName,
+    /// Arguments supplied by the model.
+    pub input: Value,
+    /// What the tool returned, or the error it reported.
+    pub output: Text,
+    /// Whether the tool failed.
+    pub is_error: bool,
+    /// Whether `output` was shortened to fit the tool-result cap.
+    pub truncated: bool,
+}
+
+/// The outcome of one full turn.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TurnResult {
+    /// Text produced by the final model response.
+    pub final_text: Text,
+    /// Every tool invocation made during the turn, in order.
+    pub tool_calls: Vec<ToolCallRecord>,
+    /// Why the final response stopped.
+    pub stop_reason: StopReason,
+    /// Token usage summed over every provider round trip in the turn.
+    pub usage: Usage,
+}
+
+impl fmt::Display for TurnResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.final_text.as_str())
+    }
+}
+
+impl TurnResult {
+    /// Parses the final response text as JSON into `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructuredOutputError::Refused`] or
+    /// [`StructuredOutputError::Truncated`] when the stop reason means the
+    /// output cannot match the schema, and
+    /// [`StructuredOutputError::InvalidJson`] when the text cannot be decoded.
+    pub fn parse<T: DeserializeOwned>(&self) -> Result<T, StructuredOutputError> {
+        match self.stop_reason {
+            StopReason::Refusal => return Err(StructuredOutputError::Refused),
+            StopReason::MaxTokens => return Err(StructuredOutputError::Truncated),
+            _ => {}
+        }
+        serde_json::from_str(self.final_text.as_str()).map_err(|error| {
+            StructuredOutputError::InvalidJson {
+                message: Text::from(error.to_string()),
+            }
+        })
+    }
+}
+
+/// Runs turns against a provider with validated runtime settings.
+#[derive(Clone)]
+pub struct TurnEngine {
+    settings: TurnSettings,
+    model: Option<ModelId>,
+}
+
+impl fmt::Debug for TurnEngine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TurnEngine")
+            .field("settings", &self.settings)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl TurnEngine {
+    /// Creates an engine from validated settings.
+    #[must_use]
+    pub fn new(settings: TurnSettings) -> Self {
+        Self {
+            settings,
+            model: None,
+        }
+    }
+
+    /// The runtime settings this engine was created with.
+    #[must_use]
+    pub fn settings(&self) -> &TurnSettings {
+        &self.settings
+    }
+
+    /// Uses `model` for every request instead of the provider's own model.
+    ///
+    /// `None` clears the override.
+    #[must_use]
+    pub fn with_model(mut self, model: Option<ModelId>) -> Self {
+        self.model = model;
+        self
+    }
+
+    /// The earliest instant at which the turn must stop.
+    ///
+    /// Combines the caller's deadline with this engine's turn timeout.
+    #[must_use]
+    pub fn effective_deadline(&self, context: &RequestContext) -> Option<std::time::Instant> {
+        let turn_deadline = self
+            .settings
+            .turn_timeout()
+            .and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        match (context.deadline(), turn_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+            (None, None) => None,
+        }
+    }
+
+    fn check_token_budget(&self, usage: Usage) -> Result<(), TurnError> {
+        let Some(limit) = self.settings.turn_budget().max_total_tokens else {
+            return Ok(());
+        };
+        let total = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
+        if total > limit {
+            return Err(TurnError::BudgetExceeded {
+                limit: BudgetLimit::Tokens,
+                usage,
+            });
+        }
+        Ok(())
+    }
+
+    /// The effective input-token budget, if one is configured.
+    #[must_use]
+    pub fn context_budget(&self) -> Option<u64> {
+        self.settings.context_budget().or_else(|| {
+            self.settings
+                .context_window()
+                .map(|window| window.saturating_sub(u64::from(self.max_tokens())))
+        })
+    }
+
+    /// The model context window, if one is configured.
+    #[must_use]
+    pub fn context_window(&self) -> Option<u64> {
+        self.settings.context_window()
+    }
+
+    pub(crate) fn under_pressure(&self, last_input_tokens: Option<u64>) -> bool {
+        under_pressure(
+            self.settings.context_budget(),
+            self.settings.context_window(),
+            self.max_tokens(),
+            last_input_tokens,
+        )
+    }
+
+    /// The per-response output token budget.
+    #[must_use]
+    pub fn max_tokens(&self) -> u32 {
+        self.settings().max_output()
+    }
+
+    /// The round-trip cap, or `None` when the turn may run until the model
+    /// answers.
+    #[must_use]
+    pub fn max_iterations(&self) -> Option<usize> {
+        self.settings().max_iterations()
+    }
+
+    /// The maximum gap between provider events, if one is enforced.
+    #[must_use]
+    pub fn stall_timeout(&self) -> Option<Duration> {
+        self.settings().stall_timeout()
+    }
+
+    /// Runs one turn, appending every fact to `session`'s event log.
+    ///
+    /// The loop stops when the model answers without requesting tools, when
+    /// the provider fails, or after the configured iteration cap. There is no
+    /// cap by default.
+    ///
+    /// `context` carries tracing, deadlines, cancellation, and host extensions.
+    /// Tools, approval policies, observers, and context policies all receive
+    /// the same value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TurnError::Provider`] when the backend fails,
+    /// [`TurnError::Stalled`] when a streamed response stops making progress,
+    /// [`TurnError::TooManyIterations`] when the model keeps calling tools
+    /// without producing a final answer, [`TurnError::Store`] when the event
+    /// log cannot be written, and [`TurnError::Context`] when the history
+    /// policy cannot materialize the read model.
+    pub async fn run<P>(
+        &self,
+        provider: &P,
+        tools: &ToolRegistry,
+        session: &mut TurnSession,
+        context: &RequestContext,
+        system: Option<&Prompt>,
+        prompt: &Prompt,
+    ) -> Result<TurnResult, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
+        self.run_with_schema(provider, tools, session, context, system, prompt, None)
+            .await
+    }
+
+    /// Runs one turn and, when `output_schema` is set, asks the provider to
+    /// constrain the final response to that JSON Schema.
+    ///
+    /// The schema is sent with every request in the tool loop, so intermediate
+    /// tool calls stay available while the final answer remains constrained.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`TurnEngine::run`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the turn API threads the request context, system prompt, and output schema explicitly"
+    )]
+    pub async fn run_with_schema<P>(
+        &self,
+        provider: &P,
+        tools: &ToolRegistry,
+        session: &mut TurnSession,
+        context: &RequestContext,
+        system: Option<&Prompt>,
+        prompt: &Prompt,
+        output_schema: Option<&Value>,
+    ) -> Result<TurnResult, TurnError>
+    where
+        P: Provider + ?Sized,
+    {
+        run(
+            self,
+            provider,
+            tools,
+            session,
+            context,
+            TurnInput {
+                system,
+                prompt,
+                output_schema,
+            },
+        )
+        .await
+    }
+
+    /// Runs one turn and returns its event stream.
+    ///
+    /// The returned stream borrows only the session and context, never the
+    /// engine or provider, so callers may drop the service handle while the
+    /// stream is alive.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the stream entry point takes owned components plus the borrowed call"
+    )]
+    pub fn run_stream<'a>(
+        self,
+        provider: Arc<dyn Provider>,
+        tools: ToolRegistry,
+        session: &'a mut TurnSession,
+        context: &'a RequestContext,
+        system: Option<Prompt>,
+        prompt: Prompt,
+        output_schema: Option<Value>,
+    ) -> TurnStream<'a> {
+        run_stream(
+            self,
+            provider,
+            tools,
+            session,
+            context,
+            system,
+            prompt,
+            output_schema,
+        )
     }
 }

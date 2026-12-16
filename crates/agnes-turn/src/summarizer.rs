@@ -1,12 +1,139 @@
-//! A [`Summarizer`] backed by the same provider the agent uses.
+//! Summarization capability: the trait context policies call, its object-safe
+//! handle, and the provider-backed adapter.
 
+use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 
-use agnes_message::ContentBlock;
-use agnes_message::{Context, Text};
-use agnes_provider::{CompletionRequest, ModelId, Provider, ProviderError, SystemBlock};
+use agnes_message::{ContentBlock, Context, Message, Text};
+use agnes_provider::{CompletionRequest, ModelId, Provider, ProviderError, SystemBlock, Usage};
+use async_trait::async_trait;
+use thiserror::Error;
 
-use crate::policy::{SummarizeError, SummarizeRequest, Summarizer, Summary};
+/// A request to summarize messages.
+#[derive(Debug)]
+pub struct SummarizeRequest<'a> {
+    /// Messages to summarize.
+    pub messages: &'a [Message],
+    /// Model to ask.
+    pub model: &'a str,
+    /// Output token cap.
+    pub max_output_tokens: u32,
+    /// Stable key the host may use for caching.
+    pub idempotency_key: &'a str,
+}
+
+/// The result of a summarization request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    /// Summary text.
+    pub text: Text,
+    /// Model that produced it.
+    pub model: Text,
+    /// Tokens consumed.
+    pub usage: Usage,
+}
+
+/// Failures a summarizer can report.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum SummarizeError {
+    /// The summarizer is not available.
+    #[error("summarizer unavailable: {message}")]
+    Unavailable {
+        /// Description of the problem.
+        message: Text,
+    },
+    /// The summarizer failed.
+    #[error("summarizer failed: {message}")]
+    Failed {
+        /// Description of the problem.
+        message: Text,
+    },
+    /// The summarizer returned unusable output.
+    #[error("summarizer returned invalid output: {message}")]
+    InvalidOutput {
+        /// Description of the problem.
+        message: Text,
+    },
+    /// The provider rejected the request as exceeding its context window.
+    ///
+    /// Policies may retry with less input; the kernel has no other use for
+    /// this category.
+    #[error("summarizer context overflow: {message}")]
+    Overflow {
+        /// Description of the problem.
+        message: Text,
+    },
+}
+
+/// Produces summaries on behalf of a context policy.
+pub trait Summarizer: Send + Sync {
+    /// Summarizes `messages`.
+    fn summarize(
+        &self,
+        request: SummarizeRequest<'_>,
+    ) -> impl Future<Output = Result<Summary, SummarizeError>> + Send;
+}
+
+impl<T> Summarizer for Arc<T>
+where
+    T: Summarizer + ?Sized,
+{
+    async fn summarize(&self, request: SummarizeRequest<'_>) -> Result<Summary, SummarizeError> {
+        (**self).summarize(request).await
+    }
+}
+
+#[async_trait]
+trait DynSummarizer: Send + Sync {
+    async fn summarize(&self, request: SummarizeRequest<'_>) -> Result<Summary, SummarizeError>;
+}
+
+#[async_trait]
+impl<T> DynSummarizer for T
+where
+    T: Summarizer,
+{
+    async fn summarize(&self, request: SummarizeRequest<'_>) -> Result<Summary, SummarizeError> {
+        Summarizer::summarize(self, request).await
+    }
+}
+
+/// A cloneable, object-safe summarizer handle.
+#[derive(Clone)]
+pub struct SummarizerHandle(Arc<dyn DynSummarizer>);
+
+impl fmt::Debug for SummarizerHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SummarizerHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SummarizerHandle {
+    /// Wraps a summarizer for runtime-polymorphic use.
+    #[must_use]
+    pub fn new<T>(summarizer: T) -> Self
+    where
+        T: Summarizer + 'static,
+    {
+        Self(Arc::new(summarizer))
+    }
+
+    /// Summarizes `messages`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the summarizer's failure.
+    pub async fn summarize(
+        &self,
+        request: SummarizeRequest<'_>,
+    ) -> Result<Summary, SummarizeError> {
+        self.0.summarize(request).await
+    }
+}
 
 const SUMMARY_SYSTEM_PROMPT: &str =
     "Summarize the conversation for later context. Be concise and factual.";
@@ -96,7 +223,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::ProviderSummarizer;
-    use crate::policy::{SummarizeError, SummarizeRequest, Summarizer};
+    use super::{SummarizeError, SummarizeRequest, Summarizer};
 
     struct Captured {
         model: Option<String>,

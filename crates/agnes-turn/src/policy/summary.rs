@@ -14,10 +14,10 @@ use serde_json::Value;
 use crate::downstream::{COMPACTION_KIND, COMPACTION_VERSION, CompactionCheckpoint};
 use crate::policy::{
     ContextError, HistoryPolicy, MaterializeOutcome, MaterializeRequest, PolicyCapabilities,
-    ProjectedEntry, ProjectedSource, Projection, RestoreRequest, SeqRange, SummarizeError,
-    SummarizeRequest,
+    ProjectedEntry, ProjectedSource, Projection, RestoreRequest, SeqRange,
 };
 use crate::scan::{CommittedDownstream, raw_projection, scan_log};
+use crate::summarizer::{SummarizeError, SummarizeRequest};
 
 /// The `policy` marker this policy writes into its checkpoints.
 pub const SUMMARY_POLICY_ID: &str = "summary@v1";
@@ -175,12 +175,12 @@ fn prior_messages(history: &History, turn_start: Seq) -> Vec<Message> {
 }
 
 async fn summarize_with_overflow(
-    summarizer: &crate::policy::SummarizerHandle,
+    summarizer: &crate::summarizer::SummarizerHandle,
     mut messages: Vec<Message>,
     request: &MaterializeRequest<'_>,
     capabilities: &PolicyCapabilities<'_>,
     idempotency_key: &str,
-) -> Result<crate::policy::Summary, ContextError> {
+) -> Result<crate::summarizer::Summary, ContextError> {
     match summarize(
         summarizer,
         &messages,
@@ -217,7 +217,7 @@ async fn build_compaction(
     history: &History,
     reader: &EventReaderHandle,
     request: MaterializeRequest<'_>,
-    summary: crate::policy::Summary,
+    summary: crate::summarizer::Summary,
     last_prior_seq: Seq,
     idempotency_key: String,
 ) -> Result<Projection, ContextError> {
@@ -278,12 +278,12 @@ async fn build_compaction(
 }
 
 async fn summarize(
-    summarizer: &crate::policy::SummarizerHandle,
+    summarizer: &crate::summarizer::SummarizerHandle,
     messages: &[Message],
     request: &MaterializeRequest<'_>,
     capabilities: &PolicyCapabilities<'_>,
     idempotency_key: &str,
-) -> Result<crate::policy::Summary, SummarizeError> {
+) -> Result<crate::summarizer::Summary, SummarizeError> {
     if capabilities.cancellation.is_cancelled() {
         return Err(SummarizeError::Failed {
             message: Text::from("summary cancelled"),
@@ -369,8 +369,10 @@ mod tests {
     use crate::downstream::{COMPACTION_KIND, CompactionCheckpoint};
     use crate::policy::{
         ContextError, HistoryPolicy, MaterializeOutcome, MaterializeRequest, PolicyCapabilities,
-        ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange, SummarizeError,
-        SummarizeRequest, Summarizer, SummarizerHandle, Summary, Trigger,
+        ProjectedSource, Projection, RawHistoryPolicy, RestoreRequest, SeqRange, Trigger,
+    };
+    use crate::summarizer::{
+        SummarizeError, SummarizeRequest, Summarizer, SummarizerHandle, Summary,
     };
 
     use super::SummaryHistoryPolicy;

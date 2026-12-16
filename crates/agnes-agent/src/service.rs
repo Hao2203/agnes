@@ -1,8 +1,7 @@
-//! The default [`TurnService`] and its object-safe adapter.
+//! The default [`TurnService`].
 
 use std::fmt;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use agnes_message::Prompt;
@@ -71,25 +70,5 @@ impl TurnService for KernelService {
                 schema,
             ))
         }
-    }
-}
-
-/// Object-safe adapter used by [`crate::Agent`].
-pub(crate) trait DynTurnService: Send + Sync {
-    fn run_turn<'a>(
-        &'a self,
-        call: TurnCall<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<TurnStream<'a>, TurnError>> + Send + 'a>>;
-}
-
-impl<S> DynTurnService for S
-where
-    S: TurnService + 'static,
-{
-    fn run_turn<'a>(
-        &'a self,
-        call: TurnCall<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<TurnStream<'a>, TurnError>> + Send + 'a>> {
-        Box::pin(TurnService::run_turn(self, call))
     }
 }

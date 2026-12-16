@@ -1219,7 +1219,7 @@ impl Provider for ToolThenFailProvider {
         _request: CompletionRequest<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        if call % 2 == 0 {
+        if call.is_multiple_of(2) {
             let id = format!("call_{call}");
             return Ok(CompletionResponse {
                 content: vec![ContentBlock::ToolUse {

@@ -17,9 +17,10 @@ use futures_util::StreamExt;
 use crate::downstream::{USAGE_KIND, UsagePayload};
 use crate::policy::{
     ContextError, HistoryPolicy, HistoryPolicyHandle, MaterializeRequest, PolicyCapabilities,
-    RawHistoryPolicy, RestoreRequest, SummarizerHandle,
+    RawHistoryPolicy, RestoreRequest,
 };
 use crate::projection::{self, Materialized};
+use crate::summarizer::SummarizerHandle;
 
 /// A session's event store and materialized history.
 ///
@@ -256,11 +257,11 @@ async fn latest_input_tokens(reader: &EventReaderHandle) -> Option<u64> {
     let mut stream = reader.stream_reverse(None).await.ok()?;
     while let Some(item) = stream.next().await {
         let stored = item.ok()?;
-        if let Event::Downstream(downstream) = stored.event {
-            if downstream.kind.as_str() == USAGE_KIND {
-                let payload: UsagePayload = serde_json::from_value(downstream.payload).ok()?;
-                return Some(u64::from(payload.input_tokens));
-            }
+        if let Event::Downstream(downstream) = stored.event
+            && downstream.kind.as_str() == USAGE_KIND
+        {
+            let payload: UsagePayload = serde_json::from_value(downstream.payload).ok()?;
+            return Some(u64::from(payload.input_tokens));
         }
     }
     None

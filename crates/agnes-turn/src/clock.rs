@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 /// Largest timeout we arm; prevents instant overflow on absurd budgets.
-const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const MAX_TIMEOUT: Duration = Duration::from_hours(8760);
 
 #[derive(Clone)]
 pub(crate) struct ActiveClock {

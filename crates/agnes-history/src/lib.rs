@@ -333,10 +333,7 @@ impl InMemoryEventLog {
     /// Returns a snapshot of every stored event.
     #[must_use]
     pub fn events(&self) -> Vec<StoredEvent> {
-        self.events
-            .lock()
-            .map(|events| events.clone())
-            .unwrap_or_default()
+        self.events.lock().map_or_default(|events| events.clone())
     }
 }
 

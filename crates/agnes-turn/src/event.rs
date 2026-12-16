@@ -1,4 +1,4 @@
-//! Observing a turn while it runs.
+//! The event payloads a turn emits while it runs.
 //!
 //! [`AgentEvent`] is the stable, serializable view of a turn. Hosts that need
 //! a machine-readable stream serialize one event per line; interactive hosts

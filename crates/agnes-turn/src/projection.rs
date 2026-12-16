@@ -96,10 +96,10 @@ pub(crate) async fn apply(
         })
         .collect::<Vec<_>>();
     let mut through = projection.materialized_through;
-    if let (Some(first), Some(last)) = (appended_seqs.first(), appended_seqs.last()) {
-        if first.get() == through.get() + 1 {
-            through = *last;
-        }
+    if let (Some(first), Some(last)) = (appended_seqs.first(), appended_seqs.last())
+        && first.get() == through.get() + 1
+    {
+        through = *last;
     }
     let mut new_history = History::from_entries(entries, Some(through));
     new_history.set_summarized_through(projection.summarized_through);
@@ -399,18 +399,17 @@ fn validate_current_turn(
         }
     }
     for entry in &projection.entries {
-        if let ProjectedSource::Event(seq) = entry.source {
-            if seq > current.turn_start
-                && !current
-                    .messages
-                    .iter()
-                    .any(|(known, message)| *known == seq && *message == entry.message)
-            {
-                return Err(invalid(format!(
-                    "current-turn entry {seq} does not match the log",
-                    seq = seq.get()
-                )));
-            }
+        if let ProjectedSource::Event(seq) = entry.source
+            && seq > current.turn_start
+            && !current
+                .messages
+                .iter()
+                .any(|(known, message)| *known == seq && *message == entry.message)
+        {
+            return Err(invalid(format!(
+                "current-turn entry {seq} does not match the log",
+                seq = seq.get()
+            )));
         }
     }
     for (seq, _) in current.messages {

@@ -45,7 +45,7 @@ pub use config::{AgentConfig, AgentConfigBuilder, BuildError};
 pub use factory::{AgentFactory, KernelAgentFactory, SubagentConfig, SystemOverride};
 pub use service::KernelService;
 
-use crate::service::DynTurnService;
+use agnes_turn::DynTurnService;
 
 /// A configured, stateless, type-erased agent.
 ///

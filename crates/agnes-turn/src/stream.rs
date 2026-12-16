@@ -6,13 +6,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use agnes_message::Prompt;
-use agnes_runtime::RequestContext;
+use agnes_provider::Usage;
 use futures_util::{Stream, StreamExt};
 use tokio::sync::mpsc;
 
 use crate::clock::ActiveClock;
-use crate::{AgentEvent, TurnError, TurnResult, TurnSession, Usage};
+use crate::{AgentEvent, TurnError, TurnResult};
 
 /// One item in a turn's event stream.
 ///
@@ -75,40 +74,6 @@ pub async fn drive_turn(
 /// [`TurnError::Incomplete`] when the stream ends without a terminal item.
 pub async fn drain_turn(stream: &mut TurnStream<'_>) -> Result<TurnResult, TurnError> {
     drive_turn(stream, |_| {}).await
-}
-
-/// Everything one turn invocation needs from the host.
-#[derive(Debug)]
-pub struct TurnCall<'a> {
-    /// The host-owned session the turn appends facts to.
-    pub session: &'a mut TurnSession,
-    /// Per-request tracing, deadline, cancellation, and host extensions.
-    pub context: &'a RequestContext,
-    /// The user prompt that starts the turn.
-    pub prompt: Prompt,
-    /// Optional JSON Schema constraining the final answer.
-    pub output_schema: Option<&'a serde_json::Value>,
-}
-
-/// The turn-level seam layers wrap.
-pub trait TurnService: Send + Sync {
-    /// Runs one turn and returns its event stream.
-    ///
-    /// The stream borrows the session and context from `call`; it does not
-    /// borrow `self`, so a service can be shared while sessions are exclusive.
-    fn run_turn<'a>(
-        &'a self,
-        call: TurnCall<'a>,
-    ) -> impl Future<Output = Result<TurnStream<'a>, TurnError>> + Send + 'a;
-}
-
-/// Wraps a turn service with additional behavior.
-pub trait Layer<S> {
-    /// The wrapped service this layer produces.
-    type Service: TurnService;
-
-    /// Wraps `inner`.
-    fn layer(&self, inner: S) -> Self::Service;
 }
 
 pub(crate) fn boxed_stream<'a>(
@@ -177,17 +142,17 @@ impl Stream for TurnStreamDriver<'_> {
                 Poll::Pending => {}
             }
 
-            if this.terminal.is_none() {
-                if let Some(future) = this.future.as_mut() {
-                    match future.as_mut().poll(cx) {
-                        Poll::Ready(result) => {
-                            this.future = None;
-                            this.terminal = Some(result);
-                            // Loop to drain events produced before completion.
-                            continue;
-                        }
-                        Poll::Pending => {}
+            if this.terminal.is_none()
+                && let Some(future) = this.future.as_mut()
+            {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(result) => {
+                        this.future = None;
+                        this.terminal = Some(result);
+                        // Loop to drain events produced before completion.
+                        continue;
                     }
+                    Poll::Pending => {}
                 }
             }
 
