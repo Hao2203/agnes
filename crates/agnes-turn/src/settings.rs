@@ -321,6 +321,7 @@ impl fmt::Debug for TurnSettingsBuilder {
 }
 
 /// Failures returned when validating runtime settings.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum SettingsError {
     /// The output token budget must be positive.

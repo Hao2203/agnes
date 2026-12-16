@@ -79,6 +79,13 @@ impl Transcript {
         self.streaming = None;
     }
 
+    /// Drops retained display entries; streaming adapters only need the
+    /// turn-level flags and the latest token count.
+    pub(crate) fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.streaming = None;
+    }
+
     /// Reduces one progress event into entries and an optional display effect.
     pub(crate) fn event(&mut self, event: AgentEvent) -> Option<Output> {
         match event {
@@ -293,5 +300,25 @@ mod tests {
                 Entry::Notice("turn cancelled".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn clear_entries_preserves_turn_flags_and_usage() {
+        let mut transcript = Transcript::new();
+        transcript.begin_turn();
+        transcript.event(AgentEvent::AssistantDelta {
+            text: Text::from("draft"),
+        });
+        transcript.event(AgentEvent::Usage {
+            usage: Usage {
+                input_tokens: 42,
+                output_tokens: 1,
+            },
+        });
+        transcript.clear_entries();
+
+        assert_eq!(transcript.entries(), []);
+        assert_eq!(transcript.input_tokens(), 42);
+        assert_eq!(transcript.finished(&result("draft")), Output::Newline);
     }
 }

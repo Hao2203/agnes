@@ -152,12 +152,25 @@ impl CliObserver {
 }
 
 async fn render_loop(
-    mut receiver: mpsc::UnboundedReceiver<SinkItem>,
+    receiver: mpsc::UnboundedReceiver<SinkItem>,
     format: OutputFormat,
     input_tokens: Arc<AtomicU32>,
 ) {
     let mut out = tokio::io::stdout();
     let mut err = tokio::io::stderr();
+    render_items(&mut out, &mut err, receiver, format, input_tokens).await;
+}
+
+async fn render_items<W, E>(
+    out: &mut W,
+    err: &mut E,
+    mut receiver: mpsc::UnboundedReceiver<SinkItem>,
+    format: OutputFormat,
+    input_tokens: Arc<AtomicU32>,
+) where
+    W: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+{
     let mut transcript = Transcript::new();
     while let Some(item) = receiver.recv().await {
         let result = match item {
@@ -173,8 +186,8 @@ async fn render_loop(
                 let output = transcript.event(event);
                 input_tokens.store(transcript.input_tokens(), Ordering::Relaxed);
                 match format {
-                    OutputFormat::StreamJson => write_optional_line(&mut out, raw).await,
-                    OutputFormat::Text => render_output(&mut out, &mut err, output).await,
+                    OutputFormat::StreamJson => write_optional_line(out, raw).await,
+                    OutputFormat::Text => render_output(out, err, output).await,
                     OutputFormat::Json => Ok(()),
                 }
             }
@@ -185,8 +198,8 @@ async fn render_loop(
                 };
                 let output = transcript.finished(&result);
                 match format {
-                    OutputFormat::StreamJson => write_optional_line(&mut out, raw).await,
-                    OutputFormat::Text => render_output(&mut out, &mut err, output).await,
+                    OutputFormat::StreamJson => write_optional_line(out, raw).await,
+                    OutputFormat::Text => render_output(out, err, output).await,
                     OutputFormat::Json => Ok(()),
                 }
             }
@@ -197,14 +210,14 @@ async fn render_loop(
                 };
                 let output = transcript.failed(&message);
                 match format {
-                    OutputFormat::StreamJson => write_optional_line(&mut out, raw).await,
-                    OutputFormat::Text => render_output(&mut out, &mut err, output).await,
+                    OutputFormat::StreamJson => write_optional_line(out, raw).await,
+                    OutputFormat::Text => render_output(out, err, output).await,
                     OutputFormat::Json => Ok(()),
                 }
             }
             SinkItem::Notice(message) => {
                 let output = transcript.notice(message);
-                render_output(&mut out, &mut err, output).await
+                render_output(out, err, output).await
             }
             SinkItem::Flush(done) => {
                 let result = async {
@@ -217,8 +230,9 @@ async fn render_loop(
             }
         };
         if let Err(error) = result {
-            let _ = write_line(&mut err, &format!("could not write output: {error}")).await;
+            let _ = write_line(err, &format!("could not write output: {error}")).await;
         }
+        transcript.clear_entries();
     }
 }
 
@@ -293,11 +307,17 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use agnes_agent::{AgentEvent, StopReason, Text, TurnResult, Usage};
+    use tokio::sync::mpsc;
 
     use crate::config::OutputFormat;
 
-    use super::{CliObserver, encode_event, encode_failure, encode_finished};
+    use super::{
+        CliObserver, SinkItem, encode_event, encode_failure, encode_finished, render_items,
+    };
 
     #[tokio::test]
     async fn tracks_streamed_text_and_usage_per_turn() {
@@ -365,5 +385,67 @@ mod tests {
         assert_eq!(line["type"], "error");
         assert_eq!(line["message"], "provider error");
         assert_eq!(line["usage"]["output_tokens"], 2);
+    }
+
+    fn text_result(text: &str) -> TurnResult {
+        TurnResult {
+            final_text: Text::from(text),
+            tool_calls: Vec::new(),
+            stop_reason: StopReason::EndTurn,
+            usage: Usage::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn text_render_items_writes_streamed_fallback_and_stderr_output() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let input_tokens = Arc::new(AtomicU32::new(0));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        sender.send(SinkItem::BeginTurn).expect("receiver is open");
+        sender
+            .send(SinkItem::Event(AgentEvent::AssistantDelta {
+                text: Text::from("hi"),
+            }))
+            .expect("receiver is open");
+        sender
+            .send(SinkItem::Event(AgentEvent::Usage {
+                usage: Usage {
+                    input_tokens: 7,
+                    output_tokens: 1,
+                },
+            }))
+            .expect("receiver is open");
+        sender
+            .send(SinkItem::Finished(text_result("hi")))
+            .expect("receiver is open");
+        sender.send(SinkItem::BeginTurn).expect("receiver is open");
+        sender
+            .send(SinkItem::Finished(text_result("bye")))
+            .expect("receiver is open");
+        sender
+            .send(SinkItem::Notice("warn".to_owned()))
+            .expect("receiver is open");
+        sender
+            .send(SinkItem::Failed {
+                message: "boom".to_owned(),
+                usage: Usage::default(),
+            })
+            .expect("receiver is open");
+        drop(sender);
+
+        render_items(
+            &mut out,
+            &mut err,
+            receiver,
+            OutputFormat::Text,
+            Arc::clone(&input_tokens),
+        )
+        .await;
+
+        assert_eq!(out, b"hi\nbye\n");
+        assert_eq!(err, b"warn\nerror: boom\n");
+        assert_eq!(input_tokens.load(Ordering::Relaxed), 7);
     }
 }

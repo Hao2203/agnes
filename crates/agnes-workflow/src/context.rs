@@ -266,11 +266,12 @@ impl WorkflowContext {
     /// [`WorkflowLimits::agent_timeout`], and [`AgentCallError::Turn`] when the
     /// provider or the tool loop fails.
     ///
-    /// Retryable failures are retried up to [`WorkflowLimits::max_attempts`];
-    /// when every attempt fails the returned error is
-    /// [`AgentCallError::RetriesExhausted`] wrapping the last failure. A retry
-    /// reruns the whole turn from a fresh history, so tools may run more than
-    /// once.
+    /// Retryable failures are retried up to [`WorkflowLimits::max_attempts`]
+    /// as long as the attempt has not started any tool; once a tool starts,
+    /// the failure is returned without retrying because rerunning the turn
+    /// could repeat its side effects. When every attempt fails the returned
+    /// error is [`AgentCallError::RetriesExhausted`] wrapping the last failure.
+    /// Each retry starts from a fresh history.
     pub async fn agent(&self, prompt: Prompt, opts: AgentOpts) -> Result<String, AgentCallError> {
         let Applied { started, agent } = self.begin(opts).await?;
         let cancellation = self.inner.cancellation.clone();
@@ -306,9 +307,13 @@ impl WorkflowContext {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`WorkflowContext::agent`], plus
-    /// [`AgentCallError::Agent`] when the model cannot produce a value matching
-    /// `T`.
+    /// Returns [`AgentCallError::Agent`] for every structured-call failure,
+    /// including nested [`agnes_agent::AgentError::Turn`] provider or engine
+    /// failures, and
+    /// [`AgentCallError::Timeout`] when an attempt exceeds the outer
+    /// [`WorkflowLimits::agent_timeout`]. Cancellation, workflow-limit, and
+    /// per-call config failures keep the same variants as
+    /// [`WorkflowContext::agent`].
     pub async fn agent_as<T>(&self, prompt: Prompt, opts: AgentOpts) -> Result<T, AgentCallError>
     where
         T: DeserializeOwned + JsonSchema,
@@ -467,14 +472,16 @@ impl WorkflowContext {
                     attempt += 1;
                 }
                 Err(error) => {
-                    let error = if attempt > 1 {
-                        AgentCallError::RetriesExhausted {
+                    if attempt > 1 {
+                        let mut usage = failed_usage;
+                        usage += error.usage();
+                        let error = AgentCallError::RetriesExhausted {
                             attempts: attempt,
+                            usage,
                             source: Box::new(error),
-                        }
-                    } else {
-                        error
-                    };
+                        };
+                        return self.settle(started, Err(error), Usage::default());
+                    }
                     return self.settle(started, Err(error), failed_usage);
                 }
             }
@@ -711,7 +718,7 @@ impl fmt::Debug for WorkflowContext {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use agnes_agent::{
@@ -727,6 +734,60 @@ mod tests {
 
     use super::{AgentOpts, WorkflowContext};
     use crate::{AgentCallError, WorkflowLimits};
+
+    #[tokio::test]
+    async fn retries_exhausted_reports_usage_from_every_attempt() {
+        use agnes_agent::TurnError;
+
+        let spec = AgentConfig::builder().build().expect("the spec builds");
+        let context = WorkflowContext::new(
+            Arc::new(MockProvider::new()),
+            spec,
+            WorkflowLimits::default()
+                .with_max_attempts(2)
+                .with_retry_base_delay(Duration::from_millis(1)),
+        );
+        let started = context.start(None).await.expect("the call starts");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+
+        let error = context
+            .run_turn(&started, move |_saw_tool| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                    let outcome: Result<((), Usage), AgentCallError> =
+                        Err(AgentCallError::Turn(TurnError::Stalled {
+                            after_ms: 1,
+                            usage: Usage {
+                                input_tokens: u32::try_from(attempt + 1)
+                                    .expect("the test attempt fits in u32"),
+                                output_tokens: 1,
+                            },
+                        }));
+                    outcome
+                }
+            })
+            .await
+            .expect_err("both attempts fail");
+
+        let expected = Usage {
+            input_tokens: 3,
+            output_tokens: 2,
+        };
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            &error,
+            AgentCallError::RetriesExhausted {
+                attempts: 2,
+                usage,
+                ..
+            } if *usage == expected
+        ));
+        assert_eq!(error.usage(), expected);
+        assert_eq!(context.stats().usage, expected);
+        assert_eq!(context.stats().agents_failed, 1);
+    }
 
     #[test]
     fn retry_classification_matches_kernel_errors() {
@@ -902,6 +963,42 @@ mod tests {
             matches!(error, AgentCallError::Timeout { .. }),
             "got {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_structured_engine_turn_timeout_is_nested_under_agent_error() {
+        use agnes_agent::{AgentError, TurnError};
+
+        let spec = AgentConfig::builder()
+            .with_turn_timeout(Duration::from_millis(5))
+            .build()
+            .expect("the spec builds");
+        let provider = Arc::new(SlowProvider {
+            model: ModelId::try_from("slow").expect("the test model id is valid"),
+        });
+        let context = WorkflowContext::new(
+            provider,
+            spec,
+            WorkflowLimits::default()
+                .with_max_attempts(2)
+                .with_agent_timeout(Duration::from_secs(10)),
+        );
+
+        let error = context
+            .agent_as::<Answer>(
+                Prompt::try_from("hi").expect("the prompt is valid"),
+                AgentOpts::new(),
+            )
+            .await
+            .expect_err("the engine turn timeout fires");
+        assert!(
+            matches!(
+                error,
+                AgentCallError::Agent(AgentError::Turn(TurnError::DeadlineExceeded { .. }))
+            ),
+            "got {error}"
+        );
+        assert_eq!(context.stats().retries, 0);
     }
 
     #[tokio::test]

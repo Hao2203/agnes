@@ -380,12 +380,16 @@ pub enum BuildError {
     /// The composed system prompt exceeded [`Prompt::MAX_LEN`].
     #[error(transparent)]
     SystemPrompt(#[from] PromptError),
+    /// Turn settings failed validation.
+    #[error(transparent)]
+    Settings(SettingsError),
 }
 
 impl From<SettingsError> for BuildError {
     fn from(error: SettingsError) -> Self {
         match error {
             SettingsError::InvalidMaxOutput => Self::InvalidMaxOutput,
+            other => Self::Settings(other),
         }
     }
 }

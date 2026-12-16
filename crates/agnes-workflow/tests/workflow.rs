@@ -687,7 +687,9 @@ async fn retries_stop_at_the_attempt_limit() {
         .await
         .expect_err("all attempts should fail");
     match error {
-        AgentCallError::RetriesExhausted { attempts, source } => {
+        AgentCallError::RetriesExhausted {
+            attempts, source, ..
+        } => {
             assert_eq!(attempts, 2);
             assert!(matches!(
                 *source,

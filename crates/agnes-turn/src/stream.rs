@@ -50,15 +50,19 @@ pub async fn drive_turn(
     stream: &mut TurnStream<'_>,
     mut on_event: impl FnMut(AgentEvent),
 ) -> Result<TurnResult, TurnError> {
+    let mut usage = Usage::default();
     while let Some(item) = stream.next().await {
         match item? {
-            TurnStreamEvent::Event(event) => on_event(event),
+            TurnStreamEvent::Event(event) => {
+                if let AgentEvent::Usage { usage: observed } = &event {
+                    usage += *observed;
+                }
+                on_event(event);
+            }
             TurnStreamEvent::Finished(result) => return Ok(result),
         }
     }
-    Err(TurnError::Incomplete {
-        usage: Usage::default(),
-    })
+    Err(TurnError::Incomplete { usage })
 }
 
 /// Drives a turn stream to its terminal item, ignoring progress events.
@@ -271,16 +275,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drive_turn_reports_incomplete_when_the_stream_ends_without_a_terminal() {
-        let mut stream: TurnStream<'_> = Box::pin(stream::iter(vec![Ok(TurnStreamEvent::Event(
-            AgentEvent::TurnFinished {
+    async fn drive_turn_incomplete_includes_observed_usage() {
+        let consumed = Usage {
+            input_tokens: 3,
+            output_tokens: 5,
+        };
+        let mut stream: TurnStream<'_> = Box::pin(stream::iter(vec![
+            Ok(TurnStreamEvent::Event(AgentEvent::Usage {
+                usage: consumed,
+            })),
+            Ok(TurnStreamEvent::Event(AgentEvent::TurnFinished {
                 stop_reason: StopReason::EndTurn,
-            },
-        ))]));
+            })),
+        ]));
         let result = drive_turn(&mut stream, |_| {}).await;
         assert!(matches!(
             result,
-            Err(TurnError::Incomplete { usage }) if usage == Usage::default()
+            Err(TurnError::Incomplete { usage }) if usage == consumed
         ));
     }
 

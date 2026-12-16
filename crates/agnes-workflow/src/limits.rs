@@ -26,17 +26,22 @@ pub struct WorkflowLimits {
     /// Checked when a call is admitted and again once it acquires a
     /// concurrency slot, using usage from completed calls. A call that is
     /// already talking to the provider can still push the total past the
-    /// limit. Failed or cancelled calls report no usage, so the accounted
+    /// limit. Failed calls may still report usage consumed before the failure,
+    /// and cancelled calls include earlier retried attempts, so the accounted
     /// total is a lower bound on backend usage.
     pub max_total_tokens: Option<u64>,
     /// Maximum attempts for one agent call, including the first.
     ///
-    /// Only transient failures are retried: transport errors, HTTP 429, HTTP
-    /// 5xx, and timeouts. A value of zero is treated as one.
+    /// Only retryable failures are retried, and only while the attempt has
+    /// not started any tool: retryable provider or turn errors (transport
+    /// failures, retryable HTTP statuses, and stalls) and the outer
+    /// [`Self::agent_timeout`]. An engine `turn_timeout` is not retried. A
+    /// value of zero is treated as one.
     ///
-    /// A retry reruns the whole turn from a fresh history, so tool calls that
-    /// already ran can run again and repeat their side effects. The call keeps
-    /// its concurrency slot during the backoff.
+    /// A retry reruns the whole turn from a fresh history. Once a tool starts,
+    /// the attempt is not retried, because rerunning the turn could repeat the
+    /// tool's side effects. The call keeps its concurrency slot during the
+    /// backoff.
     pub max_attempts: u32,
     /// Base delay for exponential retry backoff.
     ///
@@ -50,8 +55,10 @@ pub struct WorkflowLimits {
     /// retryable. It is independent of the turn engine's active-time
     /// `turn_timeout`: that timer is not injected into the subagent's
     /// [`RequestContext`](agnes_agent::RequestContext) as a deadline, and when
-    /// it fires the resulting [`crate::TurnError::DeadlineExceeded`] is reported as-is
-    /// and is not retryable.
+    /// it fires the resulting [`crate::TurnError::DeadlineExceeded`] is
+    /// [`crate::AgentCallError::Turn`] for text calls and nested under
+    /// [`crate::AgentCallError::Agent`] for structured calls; it is not
+    /// retryable.
     ///
     /// This bounds a stuck turn; it is not a progress-based stall detector.
     /// Zero is not special-cased: every attempt then times out immediately.

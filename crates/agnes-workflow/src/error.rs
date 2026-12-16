@@ -160,7 +160,7 @@ pub enum AgentCallError {
     /// The provider or the tool loop failed.
     #[error("{0}")]
     Turn(#[from] TurnError),
-    /// Structured output could not be produced.
+    /// A structured call failed, including any nested [`AgentError::Turn`].
     #[error("{0}")]
     Agent(#[from] AgentError),
     /// A per-call system prompt override was invalid.
@@ -177,6 +177,8 @@ pub enum AgentCallError {
     RetriesExhausted {
         /// Number of attempts made.
         attempts: u32,
+        /// Token usage accumulated across all attempts.
+        usage: Usage,
         /// The last attempt's failure.
         #[source]
         source: Box<AgentCallError>,
@@ -196,7 +198,7 @@ impl AgentCallError {
         match self {
             Self::Turn(error) => error.usage(),
             Self::Agent(error) => error.usage(),
-            Self::RetriesExhausted { source, .. } => source.usage(),
+            Self::RetriesExhausted { usage, .. } => *usage,
             Self::Cancelled
             | Self::Config(_)
             | Self::Prompt(_)
@@ -207,9 +209,10 @@ impl AgentCallError {
 
     /// Whether retrying the whole call may succeed.
     ///
-    /// A timeout or a retryable turn failure is retryable. Cancellation,
-    /// configuration, prompt, workflow-limit, and output-shape failures are
-    /// not.
+    /// An outer `agent_timeout` (`Timeout`) and retryable turn or agent
+    /// failures are retryable. Engine [`TurnError::DeadlineExceeded`],
+    /// cancellation, configuration, prompt, workflow-limit, and output-shape
+    /// failures are not.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -229,7 +232,7 @@ impl AgentCallError {
 mod tests {
     use std::error::Error as _;
 
-    use agnes_agent::{BuildError, PromptError, Text};
+    use agnes_agent::{BuildError, PromptError, Text, Usage};
 
     use super::{AgentCallError, NameProblem, WorkflowError};
 
@@ -320,6 +323,7 @@ mod tests {
         assert_eq!(
             AgentCallError::RetriesExhausted {
                 attempts: 3,
+                usage: Usage::default(),
                 source: Box::new(AgentCallError::Prompt(PromptError::Empty)),
             }
             .to_string(),
@@ -417,10 +421,11 @@ mod tests {
 
         let exhausted = AgentCallError::RetriesExhausted {
             attempts: 2,
+            usage,
             source: Box::new(AgentCallError::Timeout { after_ms: 1 }),
         };
         assert!(!exhausted.is_retryable());
-        assert_eq!(exhausted.usage(), Usage::default());
+        assert_eq!(exhausted.usage(), usage);
         assert!(AgentCallError::Timeout { after_ms: 1 }.is_retryable());
     }
 
@@ -434,6 +439,7 @@ mod tests {
     fn wrapped_failures_keep_their_source() {
         let error = AgentCallError::RetriesExhausted {
             attempts: 3,
+            usage: Usage::default(),
             source: Box::new(AgentCallError::Prompt(PromptError::Empty)),
         };
         assert_eq!(

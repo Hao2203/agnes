@@ -164,8 +164,9 @@ impl Agent {
     ///
     /// Returns [`AgentError::Turn`] when the provider fails,
     /// [`AgentError::Output`] when the model refuses, is truncated, or still
-    /// does not match the schema after one repair turn, and
-    /// [`AgentError::Schema`] when the schema cannot be serialized.
+    /// does not match the schema after one repair turn,
+    /// [`AgentError::Schema`] when the schema cannot be serialized, and
+    /// [`AgentError::Prompt`] when a repair prompt cannot be constructed.
     pub async fn run_turn_as<T>(&self, call: TurnCall<'_>) -> Result<T, AgentError>
     where
         T: DeserializeOwned + JsonSchema,
@@ -182,7 +183,8 @@ impl Agent {
     /// Returns [`AgentError::Turn`] when the provider fails,
     /// [`AgentError::Output`] when the model refuses, is truncated, or still
     /// does not match the schema after one repair turn (with cumulative usage),
-    /// and [`AgentError::Schema`] when the schema cannot be serialized.
+    /// [`AgentError::Schema`] when the schema cannot be serialized, and
+    /// [`AgentError::Prompt`] when a repair prompt cannot be constructed.
     pub async fn run_turn_as_observed<T>(
         &self,
         call: TurnCall<'_>,
@@ -216,7 +218,11 @@ impl Agent {
                 usage: first_usage,
             }),
             Err(StructuredOutputError::InvalidJson { message }) => {
-                let repair = repair_prompt(message.as_str())?;
+                let repair =
+                    build_repair_prompt(message.as_str()).map_err(|source| AgentError::Prompt {
+                        source,
+                        usage: first_usage,
+                    })?;
                 let mut result = self
                     .run_turn_to_completion_observed(
                         TurnCall {
@@ -312,10 +318,14 @@ pub fn schema_for<T: JsonSchema>() -> Result<Value, AgentError> {
 ///
 /// Returns [`AgentError::Prompt`] when the prompt cannot be constructed.
 pub fn repair_prompt(problem: &str) -> Result<Prompt, AgentError> {
+    build_repair_prompt(problem).map_err(AgentError::from)
+}
+
+fn build_repair_prompt(problem: &str) -> Result<Prompt, PromptError> {
     let message = format!(
         "上一次输出无法解析为要求的 JSON（{problem}）。请只输出符合 JSON Schema 的单个 JSON 值，不要包含解释或 Markdown 代码块。"
     );
-    Prompt::try_from(message).map_err(AgentError::from)
+    Prompt::try_from(message)
 }
 
 /// Failures returned by the structured turn methods.
@@ -335,8 +345,14 @@ pub enum AgentError {
         usage: Usage,
     },
     /// The repair prompt could not be constructed.
-    #[error(transparent)]
-    Prompt(#[from] PromptError),
+    #[error("{source}")]
+    Prompt {
+        /// The prompt construction failure.
+        #[source]
+        source: PromptError,
+        /// Token usage accumulated before the prompt failed.
+        usage: Usage,
+    },
     /// The JSON Schema could not be serialized.
     #[error("could not serialize the JSON schema: {message}")]
     Schema {
@@ -351,8 +367,8 @@ impl AgentError {
     pub fn usage(&self) -> Usage {
         match self {
             Self::Turn(error) => error.usage(),
-            Self::Output { usage, .. } => *usage,
-            Self::Prompt(_) | Self::Schema { .. } => Usage::default(),
+            Self::Output { usage, .. } | Self::Prompt { usage, .. } => *usage,
+            Self::Schema { .. } => Usage::default(),
         }
     }
 
@@ -361,7 +377,16 @@ impl AgentError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Turn(error) => error.is_retryable(),
-            Self::Output { .. } | Self::Prompt(_) | Self::Schema { .. } => false,
+            Self::Output { .. } | Self::Prompt { .. } | Self::Schema { .. } => false,
+        }
+    }
+}
+
+impl From<PromptError> for AgentError {
+    fn from(source: PromptError) -> Self {
+        Self::Prompt {
+            source,
+            usage: Usage::default(),
         }
     }
 }
@@ -669,6 +694,35 @@ mod tests {
         temperature_c: f64,
     }
 
+    #[derive(Debug, JsonSchema)]
+    struct HugeDeserializeFailure;
+
+    impl<'de> Deserialize<'de> for HugeDeserializeFailure {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct Visitor;
+
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = HugeDeserializeFailure;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("an object")
+                }
+
+                fn visit_map<A>(self, _map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    Err(serde::de::Error::custom("x".repeat(Prompt::MAX_LEN + 1)))
+                }
+            }
+
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+
     fn text_with_usage(text: &str, input_tokens: u32, output_tokens: u32) -> CompletionResponse {
         CompletionResponse {
             content: vec![ContentBlock::Text {
@@ -804,6 +858,37 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn repair_prompt_failure_preserves_first_turn_usage() {
+        let provider = MockProvider::with_responses([text_with_usage("{}", 5, 6)]);
+        let agent = Agent::builder(Arc::new(provider), config()).build();
+        let context = RequestContext::new();
+        let mut session = TurnSession::in_memory();
+
+        let error = agent
+            .run_turn_as::<HugeDeserializeFailure>(call(&mut session, &context, "parse?"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.usage(),
+            Usage {
+                input_tokens: 5,
+                output_tokens: 6,
+            }
+        );
+        assert!(matches!(
+            error,
+            AgentError::Prompt {
+                source: PromptError::TooLong { .. },
+                usage: Usage {
+                    input_tokens: 5,
+                    output_tokens: 6,
+                },
+            }
+        ));
+    }
+
     #[test]
     fn agent_error_classifies_retryability_and_usage() {
         let usage = Usage {
@@ -824,6 +909,13 @@ mod tests {
         };
         assert!(!output.is_retryable());
         assert_eq!(output.usage(), usage);
+
+        let prompt = AgentError::Prompt {
+            source: PromptError::Empty,
+            usage,
+        };
+        assert!(!prompt.is_retryable());
+        assert_eq!(prompt.usage(), usage);
     }
 
     #[tokio::test]
